@@ -1,0 +1,106 @@
+/** Core domain types for @shuind/dsh-memory. */
+
+export interface DialogueTurn {
+  readonly role: 'user' | 'assistant'
+  readonly text: string
+  readonly timestamp?: number
+}
+
+export interface PureDialogueDocument {
+  readonly sourceKey: string
+  readonly harness: string
+  readonly sessionId: string
+  readonly title?: string
+  readonly cwd?: string
+  readonly rawPath?: string
+  readonly startedAt?: number
+  readonly updatedAt: number
+  readonly turns: readonly DialogueTurn[]
+}
+
+export interface StoredDialogueMeta {
+  readonly sourceKey: string
+  readonly harness: string
+  readonly sessionId: string
+  readonly title: string
+  readonly cwd: string
+  readonly rawPath: string
+  readonly startedAt: number
+  readonly updatedAt: number
+  readonly turnCount: number
+  readonly rawChars: number
+  readonly compressedBytes: number
+  readonly watermark: string
+  readonly ingestedAt: number
+  readonly reviewedAt: number | null
+}
+
+export interface StoredDialogue extends StoredDialogueMeta {
+  readonly turns: readonly DialogueTurn[]
+}
+
+export interface RegisteredSource {
+  readonly name: string
+  readonly scriptPath: string
+  readonly command?: string
+  readonly enabled: boolean
+  readonly description?: string
+  readonly registeredAt: number
+  readonly lastRunAt: number | null
+  readonly lastError: string | null
+  readonly sessionCount: number
+}
+
+export interface SnapshotRecord {
+  readonly id: number
+  readonly reason: string
+  readonly createdAt: number
+  readonly files: readonly string[]
+  readonly compressedBytes: number
+}
+
+export interface MemorySpaceConfig {
+  id: string
+  label: string
+  path?: string
+  workspacePrefixes: string[]
+  memoryTokenLimit: number
+  maintainerSessionId?: string
+  maintainerPreset?: string
+  maintainerProvider?: string
+  maintainerModel?: string
+  maintainerEffort?: string
+}
+
+export interface MemorySettings {
+  enabled: boolean
+  rootDir: string
+  defaultSpace: string
+  autoMaintain: boolean
+  syncIntervalMinutes: number
+  idleThresholdMinutes: number
+  maintainIntervalMinutes: number
+  maxExportCacheBytes: number
+  spaces: MemorySpaceConfig[]
+}
+
+export interface MemorySpaceStatus {
+  readonly id: string
+  readonly label: string
+  readonly dir: string
+  readonly memoryPath: string
+  readonly libraryDir: string
+  readonly archiveDir: string
+  readonly memoryTokens: number
+  readonly memoryTokenLimit: number
+  readonly memoryBytes: number
+  readonly dialogueCount: number
+  readonly unreviewedCount: number
+  readonly dbBytes: number
+  readonly totalCompressedBytes: number
+  readonly totalRawChars: number
+  readonly maintainerSessionId?: string
+  readonly maintainerRunning: boolean
+  readonly sources: readonly RegisteredSource[]
+  readonly snapshots: readonly SnapshotRecord[]
+}

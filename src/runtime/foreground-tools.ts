@@ -1,0 +1,137 @@
+/**
+ * Foreground tools exposed to ordinary DSH sessions.
+ *
+ * Strictly TWO tools, ZERO system-prompt injection:
+ * - `recall()`: zero-parameter immediate read of the active space's MEMORY.md + paths.
+ * - `deeprecall({ query? })`: delegates deep recall to the space's Maintenance Session.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { MemoryRuntime } from './manager.ts'
+import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
+
+function readCallerCwd(exec: { agent?: unknown }): string | undefined {
+  const agent = exec.agent as { session?: { header?: { cwd?: unknown } } } | undefined
+  const cwd = agent?.session?.header?.cwd
+  return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
+}
+
+function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 4000): string | undefined {
+  type EventLike = { type?: string; data?: { message?: { content?: unknown; source?: { kind?: unknown } } } }
+  const agent = exec.agent as {
+    session?: {
+      events?: readonly EventLike[]
+    }
+  } | undefined
+  const events = agent?.session?.events
+  if (!Array.isArray(events) || events.length === 0) return undefined
+
+  const lines: string[] = []
+  for (const ev of events.slice(-24)) {
+    if (ev.type === 'user/message') {
+      const kind = ev.data?.message?.source?.kind
+      if (kind !== undefined && kind !== 'user' && kind !== 'human') continue
+      const text = extractTextBlocks(ev.data?.message?.content)
+      if (text) lines.push(`User: ${text}`)
+    } else if (ev.type === 'assistant/message') {
+      const text = extractTextBlocks(ev.data?.message?.content)
+      if (text) lines.push(`Assistant: ${text}`)
+    }
+  }
+  if (lines.length === 0) return undefined
+  const joined = lines.slice(-8).join('\n\n')
+  return joined.length > maxChars ? joined.slice(-maxChars) : joined
+}
+
+export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefinition[] {
+  const recallTool = defineTool({
+    name: 'recall',
+    description: 'Recall the user\'s current bounded memory (MEMORY.md) and get the paths to this memory space\'s library/. Call this with no arguments when prior experience, environment setup, preferences, or past decisions may help.',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          space: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          memory: { type: 'string', required: true },
+          tokens: { type: 'number', required: true },
+          limit: { type: 'number', required: true },
+          rootDir: { type: 'string', required: true },
+          memoryFile: { type: 'string', required: true },
+          libraryDir: { type: 'string', required: true },
+          archiveDir: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
+          `MEMORY.md: ${value.memoryFile}`,
+          `library/: ${value.libraryDir}`,
+          ``,
+          value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
+        ].join('\n'),
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(_args, exec) {
+      const cwd = readCallerCwd(exec)
+      return runtime.recall(cwd)
+    },
+  })
+
+  const deepRecallTool = defineTool({
+    name: 'deeprecall',
+    description: 'Ask the memory maintainer agent to deeply recall context across the memory space, library, archive, and cross-harness historical dialogues. Omit query to let it infer what historical context helps the current conversation.',
+    parameters: {
+      query: {
+        type: 'string',
+        description: 'Optional description of what you want to recall from past experience or cross-harness history.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          space: { type: 'string', required: true },
+          sessionId: { type: 'string', required: true },
+          answer: { type: 'string', required: true },
+          rootDir: { type: 'string', required: true },
+          memoryFile: { type: 'string', required: true },
+          libraryDir: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `${value.answer}\n\n[space=${value.space}, library=${value.libraryDir}]`,
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const cwd = readCallerCwd(exec)
+      const query = typeof args.query === 'string' && args.query.trim().length > 0 ? args.query.trim() : undefined
+      const callerRecentDialogue = readCallerRecentDialogue(exec)
+      return runtime.deepRecall({
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(query !== undefined ? { query } : {}),
+        ...(callerRecentDialogue !== undefined ? { callerRecentDialogue } : {}),
+        ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+      })
+    },
+  })
+
+  return [recallTool, deepRecallTool]
+}
+
+export function registerForegroundMemoryTools(ctx: Context, runtime: MemoryRuntime): () => void {
+  const tools = ctx.get('tools')
+  if (tools === undefined || typeof tools.register !== 'function') return () => {}
+  const disposers = buildForegroundMemoryTools(runtime).map(tool => tools.register(tool))
+  return () => {
+    for (const off of disposers.splice(0).reverse()) off()
+  }
+}

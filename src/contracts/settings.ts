@@ -1,0 +1,135 @@
+/** Configuration schema and defaults for @shuind/dsh-memory. */
+import type { Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import type { MemorySettings, MemorySpaceConfig } from './types.ts'
+
+export const MEMORY_SETTINGS_NAMESPACE = 'dsh-memory' as const
+
+export const DEFAULT_SPACE_CONFIG: MemorySpaceConfig = {
+  id: 'default',
+  label: '默认',
+  workspacePrefixes: [],
+  memoryTokenLimit: 1000,
+}
+
+export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
+  enabled: true,
+  rootDir: '',
+  defaultSpace: 'default',
+  autoMaintain: true,
+  syncIntervalMinutes: 5,
+  idleThresholdMinutes: 20,
+  maintainIntervalMinutes: 60,
+  maxExportCacheBytes: 20 * 1024 * 1024,
+  spaces: [DEFAULT_SPACE_CONFIG],
+}
+
+export const MEMORY_SPACE_SCHEMA: z<MemorySpaceConfig> = z.object({
+  id: z.string().default('default'),
+  label: z.string().default('默认'),
+  path: z.string().default(''),
+  workspacePrefixes: z.array(z.string()).default([]),
+  memoryTokenLimit: z.number().min(200).max(16000).default(1000),
+  maintainerSessionId: z.string().default(''),
+  maintainerPreset: z.string().default(''),
+  maintainerProvider: z.string().default(''),
+  maintainerModel: z.string().default(''),
+  maintainerEffort: z.string().default(''),
+})
+
+export const MEMORY_SETTINGS_SCHEMA: z<MemorySettings> = z.object({
+  enabled: z.boolean().default(true),
+  rootDir: z.string().default(''),
+  defaultSpace: z.string().default('default'),
+  autoMaintain: z.boolean().default(true),
+  syncIntervalMinutes: z.number().min(1).max(1440).default(5),
+  idleThresholdMinutes: z.number().min(1).max(1440).default(20),
+  maintainIntervalMinutes: z.number().min(5).max(10080).default(60),
+  maxExportCacheBytes: z.number().min(1024 * 1024).max(512 * 1024 * 1024).default(20 * 1024 * 1024),
+  spaces: z.array(MEMORY_SPACE_SCHEMA).default([DEFAULT_SPACE_CONFIG]),
+})
+
+export function normalizeMemorySettings(raw?: unknown): MemorySettings {
+  const obj = (raw !== null && typeof raw === 'object' ? raw : {}) as Partial<MemorySettings>
+  const merged = {
+    ...MEMORY_SETTINGS_DEFAULTS,
+    ...obj,
+  }
+  const rawSpaces = Array.isArray(merged.spaces) && merged.spaces.length > 0
+    ? merged.spaces
+    : [DEFAULT_SPACE_CONFIG]
+  const seen = new Set<string>()
+  const spaces: MemorySpaceConfig[] = []
+  for (const item of rawSpaces) {
+    const id = sanitizeSpaceId(item?.id)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    spaces.push({
+      id,
+      label: typeof item?.label === 'string' && item.label.trim().length > 0 ? item.label.trim() : id,
+      ...(typeof item?.path === 'string' && item.path.trim().length > 0 ? { path: item.path.trim() } : {}),
+      workspacePrefixes: Array.isArray(item?.workspacePrefixes)
+        ? (item.workspacePrefixes as unknown[])
+            .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            .map(p => p.trim())
+        : [],
+      memoryTokenLimit: clampInt(item?.memoryTokenLimit, 200, 16000, 1000),
+      ...(typeof item?.maintainerSessionId === 'string' && item.maintainerSessionId.trim().length > 0
+        ? { maintainerSessionId: item.maintainerSessionId.trim() }
+        : {}),
+      ...(typeof item?.maintainerPreset === 'string' && item.maintainerPreset.trim().length > 0
+        ? { maintainerPreset: item.maintainerPreset.trim() }
+        : {}),
+      ...(typeof item?.maintainerProvider === 'string' && item.maintainerProvider.trim().length > 0
+        ? { maintainerProvider: item.maintainerProvider.trim() }
+        : {}),
+      ...(typeof item?.maintainerModel === 'string' && item.maintainerModel.trim().length > 0
+        ? { maintainerModel: item.maintainerModel.trim() }
+        : {}),
+      ...(typeof item?.maintainerEffort === 'string' && item.maintainerEffort.trim().length > 0
+        ? { maintainerEffort: item.maintainerEffort.trim() }
+        : {}),
+    })
+  }
+  if (spaces.length === 0) spaces.push(DEFAULT_SPACE_CONFIG)
+  const defaultSpace = spaces.some(s => s.id === merged.defaultSpace)
+    ? merged.defaultSpace
+    : spaces[0]!.id
+  return {
+    enabled: typeof merged.enabled === 'boolean' ? merged.enabled : true,
+    rootDir: typeof merged.rootDir === 'string' ? merged.rootDir.trim() : '',
+    defaultSpace,
+    autoMaintain: typeof merged.autoMaintain === 'boolean' ? merged.autoMaintain : true,
+    syncIntervalMinutes: clampInt(merged.syncIntervalMinutes, 1, 1440, 5),
+    idleThresholdMinutes: clampInt(merged.idleThresholdMinutes, 1, 1440, 20),
+    maintainIntervalMinutes: clampInt(merged.maintainIntervalMinutes, 5, 10080, 60),
+    maxExportCacheBytes: clampInt(merged.maxExportCacheBytes, 1024 * 1024, 512 * 1024 * 1024, 20 * 1024 * 1024),
+    spaces,
+  }
+}
+
+export function sanitizeSpaceId(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.max(min, Math.min(max, Math.round(value)))
+}
+
+export function readHostSettings<T>(ctx: Context, ns: string): Partial<T> | undefined {
+  const settings = ctx.get('settings') as { describe?: () => Array<{ ns: string; value?: unknown }> } | undefined
+  if (settings === undefined || typeof settings.describe !== 'function') return undefined
+  try {
+    const entry = settings.describe().find(item => item.ns === ns)
+    return entry?.value as Partial<T> | undefined
+  } catch {
+    return undefined
+  }
+}

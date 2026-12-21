@@ -1,0 +1,359 @@
+/**
+ * Session-backed Maintenance Agent driver.
+ *
+ * The Maintenance Agent IS a real persisted DSH Session scoped to the memory space's
+ * directory (`cwd = space.rootDir`). Users can inspect it directly in DSH, switch its
+ * model/effort natively, chat with it, or reset/delete it anytime without losing memory.
+ *
+ * Anti-echo: every maintainer session ID is permanently recorded in `excluded_sessions`
+ * so DSH pure-dialogue sync never ingests the maintainer's own conversation.
+ */
+import { randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentHandle, AgentOptions } from '@deepseek-ai/dsh-agent'
+import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { MemorySpaceConfig } from '../contracts/types.ts'
+import type { SpacePaths } from '../storage/space-fs.ts'
+import { captureSpaceSnapshotFiles, ensureSpaceLayout } from '../storage/space-fs.ts'
+import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
+import { buildMaintainerTools } from './maintainer-tools.ts'
+import { buildMaintainerSystemPrompt } from './prompt.ts'
+
+const KV_MAINTAINER_SESSION_ID = 'maintainer_session_id'
+
+export interface MaintainerTurnRequest {
+  readonly prompt: string
+  readonly snapshotReason?: string
+  readonly signal?: AbortSignal
+  /** Skip silently when the maintainer session is already busy or has pending queued turns (used for background wakes). */
+  readonly skipIfQueued?: boolean
+}
+
+export interface MaintainerTurnResponse {
+  readonly sessionId: string
+  readonly reply: string
+  readonly skipped?: boolean
+}
+
+export interface MaintainerDriver {
+  readonly spaceId: string
+  getSessionId(): string | undefined
+  isRunning(): boolean
+  adoptAgent?(agent: Agent): void
+  runTurn(request: MaintainerTurnRequest): Promise<MaintainerTurnResponse>
+  resetSession(): Promise<void>
+  dispose(): Promise<void>
+}
+
+/** Driver backed by a real persisted DSH Session (`ctx.agents.create` / `resume`). */
+export class DshSessionMaintainer implements MaintainerDriver {
+  readonly spaceId: string
+  private readonly ctx: Context
+  private readonly getSpace: () => MemorySpaceConfig
+  private readonly paths: SpacePaths
+  private readonly store: MemorySqliteStore
+  private readonly syncNow: ((signal?: AbortSignal) => Promise<unknown>) | undefined
+  private handle: AgentHandle | undefined
+  private queue: Promise<unknown> = Promise.resolve()
+  private running = false
+
+  constructor(options: {
+    ctx: Context
+    getSpace: () => MemorySpaceConfig
+    paths: SpacePaths
+    store: MemorySqliteStore
+    syncNow?: (signal?: AbortSignal) => Promise<unknown>
+  }) {
+    this.ctx = options.ctx
+    this.getSpace = options.getSpace
+    this.paths = options.paths
+    this.store = options.store
+    this.syncNow = options.syncNow
+    this.spaceId = options.paths.id
+  }
+
+  getSessionId(): string | undefined {
+    const space = this.getSpace()
+    return space.maintainerSessionId ?? this.store.getKv(KV_MAINTAINER_SESSION_ID)
+  }
+
+  isRunning(): boolean {
+    return this.running
+  }
+
+  /** Adopt a live DSH Session opened directly by the user inside this memory space workspace. */
+  adoptAgent(agent: Agent): void {
+    const id = String(agent.id)
+    this.store.addExcludedSession(id, 'maintainer')
+    this.store.setKv(KV_MAINTAINER_SESSION_ID, id)
+    this.attachMaintainerCapabilities(agent.ctx)
+  }
+
+  async runTurn(request: MaintainerTurnRequest): Promise<MaintainerTurnResponse> {
+    const run = async (): Promise<MaintainerTurnResponse> => {
+      this.running = true
+      try {
+        ensureSpaceLayout(this.paths)
+        if (request.snapshotReason) {
+          this.store.saveSnapshot(request.snapshotReason, captureSpaceSnapshotFiles(this.paths))
+        }
+        const agent = await this.ensureLiveAgent(request.signal)
+        const sessionId = String(agent.id)
+        if (request.skipIfQueued === true) {
+          const pendingNextTurn = Array.isArray(agent.inbox?.nextTurn) ? agent.inbox.nextTurn.length : 0
+          if (agent.status === 'running' || pendingNextTurn > 0) {
+            return { sessionId, reply: '', skipped: true }
+          }
+        }
+        const startSeq = readSessionSeq(agent)
+
+        const message = createUserMessage({
+          content: [{ type: 'text', text: request.prompt }],
+          source: { kind: 'user' },
+        })
+        if (typeof agent.followup === 'function') {
+          agent.followup(message)
+        } else if (typeof agent.send === 'function') {
+          agent.send(message, 'next-turn', true)
+        } else {
+          agent.inbox.append('next-turn', message)
+        }
+
+        if (request.signal !== undefined) {
+          await waitIdleWithAbort(agent, request.signal)
+        } else {
+          await agent.whenIdle()
+        }
+
+        const reply = await extractLatestAssistantReply(agent, startSeq)
+        return { sessionId, reply }
+      } finally {
+        this.running = false
+      }
+    }
+
+    const next = this.queue.then(run, run)
+    this.queue = next.catch(() => {})
+    return next
+  }
+
+  async resetSession(): Promise<void> {
+    const existingId = this.getSessionId()
+    if (existingId) this.store.addExcludedSession(existingId, 'maintainer-retired')
+    if (this.handle !== undefined) {
+      const h = this.handle
+      this.handle = undefined
+      try { await h.dispose() } catch {}
+    }
+    this.store.setKv(KV_MAINTAINER_SESSION_ID, '')
+  }
+
+  async dispose(): Promise<void> {
+    if (this.handle !== undefined) {
+      const h = this.handle
+      this.handle = undefined
+      try { await h.dispose() } catch {}
+    }
+  }
+
+  private async ensureLiveAgent(signal?: AbortSignal): Promise<Agent> {
+    const agents = this.ctx.get('agents')
+    if (agents === undefined) {
+      throw new Error('DSH agents service is unavailable; cannot start maintainer session.')
+    }
+
+    const space = this.getSpace()
+    const savedId = this.getSessionId()?.trim()
+
+    // 1. Reuse already-live agent if present in ctx.agents (e.g. opened by user in Web UI).
+    if (savedId) {
+      const live = agents.get(savedId as SessionId)
+      if (live !== undefined) {
+        this.store.addExcludedSession(savedId, 'maintainer')
+        this.attachMaintainerCapabilities(live.ctx)
+        return live
+      }
+    }
+
+    const agentOptions = buildAgentOptions(space)
+    const setup = (agentCtx: Context): void => {
+      this.attachMaintainerCapabilities(agentCtx)
+    }
+
+    // 2. Try resuming the persisted maintainer session on disk.
+    if (savedId) {
+      try {
+        this.store.addExcludedSession(savedId, 'maintainer')
+        const handle = await agents.resume({
+          resumeSessionId: savedId as SessionId,
+          ...(agentOptions !== undefined ? { agentOptions } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+          setup,
+        })
+        this.handle = handle
+        return handle.agent
+      } catch {
+        // Session was deleted or corrupted by user — seamlessly create a fresh one!
+        // Memory persists independently of the agent session.
+      }
+    }
+
+    // Ensure this space appears in DSH's sidebar workspace list so the user can open/chat directly.
+    await ensureSpaceWorkspaceRegistered(this.ctx, this.paths.rootDir, space.label)
+
+    // 3. Create a brand-new persisted DSH Session scoped to the space rootDir.
+    const freshId = `memory-${this.spaceId}-${randomUUID()}` as SessionId
+    this.store.addExcludedSession(String(freshId), 'maintainer')
+    this.store.setKv(KV_MAINTAINER_SESSION_ID, String(freshId))
+
+    const handle = await agents.create({
+      sessionId: freshId,
+      meta: {
+        cwd: this.paths.rootDir,
+        ...(space.maintainerPreset !== undefined ? { agentPreset: space.maintainerPreset } : {}),
+      },
+      ...(agentOptions !== undefined ? { agentOptions } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      setup,
+    })
+    this.handle = handle
+    return handle.agent
+  }
+
+  private attachMaintainerCapabilities(agentCtx: Context): void {
+    const markerKey = '__dshMemoryMaintainerAttached__'
+    const bag = agentCtx as unknown as Record<string, unknown>
+    if (bag[markerKey] === true) return
+    bag[markerKey] = true
+
+    const space = this.getSpace()
+    const sysPrompt = agentCtx.get('systemPrompt')
+    if (sysPrompt !== undefined && typeof sysPrompt.section === 'function') {
+      sysPrompt.section({
+        name: 'dsh-memory:maintainer',
+        order: 5,
+        text: () => buildMaintainerSystemPrompt({
+          spaceId: space.id,
+          spaceLabel: space.label,
+          paths: this.paths,
+          tokenLimit: this.getSpace().memoryTokenLimit,
+        }),
+      })
+    }
+
+    const tools = agentCtx.get('tools')
+    if (tools !== undefined) {
+      if (typeof tools.restrict === 'function') {
+        tools.restrict({ deny: ['recall', 'deeprecall'] })
+      }
+      if (typeof tools.register === 'function') {
+        for (const def of buildMaintainerTools({
+          paths: this.paths,
+          store: this.store,
+          getTokenLimit: () => this.getSpace().memoryTokenLimit,
+          ...(this.syncNow !== undefined ? { syncNow: this.syncNow } : {}),
+        })) {
+          try {
+            tools.register(def)
+          } catch {
+            // Already registered on this live agent context.
+          }
+        }
+      }
+    }
+  }
+}
+
+export async function ensureSpaceWorkspaceRegistered(
+  ctx: Context | undefined,
+  dir: string,
+  label: string,
+): Promise<void> {
+  if (ctx === undefined) return
+  const registry = (ctx as unknown as {
+    get?: (key: string) => { create?: (path: string, title?: string) => Promise<unknown> } | undefined
+  }).get?.('workspaceRegistry')
+  if (registry === undefined || typeof registry.create !== 'function') return
+  try {
+    await registry.create(dir, `记忆 · ${label}`)
+  } catch {
+    // Non-fatal: workspace registration is optional on headless/test hosts.
+  }
+}
+
+function buildAgentOptions(space: MemorySpaceConfig): AgentOptions | undefined {
+  const opts: AgentOptions = {}
+  let hasAny = false
+  if (space.maintainerProvider) {
+    opts.provider = space.maintainerProvider
+    hasAny = true
+  }
+  if (space.maintainerModel) {
+    opts.model = space.maintainerModel
+    hasAny = true
+  }
+  if (space.maintainerEffort) {
+    opts.reasoningEffort = ReasoningEffortId(space.maintainerEffort)
+    hasAny = true
+  }
+  return hasAny ? opts : undefined
+}
+
+function readSessionSeq(agent: Agent): number {
+  const session = agent.session as unknown as { seq?: number; events?: readonly unknown[] } | undefined
+  if (typeof session?.seq === 'number') return session.seq
+  if (Array.isArray(session?.events)) return session.events.length
+  return 0
+}
+
+async function waitIdleWithAbort(agent: Agent, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    agent.cancel({ kind: 'user' })
+    throw new Error('Maintainer turn aborted')
+  }
+  const onAbort = () => {
+    try { agent.cancel({ kind: 'user' }) } catch {}
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    await agent.whenIdle()
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+  if (signal.aborted) throw new Error('Maintainer turn aborted')
+}
+
+async function extractLatestAssistantReply(agent: Agent, afterSeq: number): Promise<string> {
+  type EventLike = { seq?: number; type?: string; data?: { message?: { content?: unknown } } }
+  const session = agent.session as unknown as {
+    readEvents?: (fromSeq?: number) => Promise<readonly EventLike[]>
+    snapshotEvents?: (fromSeq?: number) => readonly EventLike[]
+    events?: readonly EventLike[]
+  } | undefined
+
+  let events: readonly EventLike[] = []
+  if (typeof session?.readEvents === 'function') {
+    try {
+      events = await session.readEvents(afterSeq)
+    } catch {}
+  }
+  if (events.length === 0 && typeof session?.snapshotEvents === 'function') {
+    try {
+      events = session.snapshotEvents(afterSeq)
+    } catch {}
+  }
+  if (events.length === 0 && Array.isArray(session?.events)) {
+    events = session.events.filter((ev, idx) => (typeof ev.seq === 'number' ? ev.seq : idx) >= afterSeq)
+  }
+
+  const replies: string[] = []
+  for (const ev of events) {
+    if (ev.type === 'assistant/message') {
+      const text = extractTextBlocks(ev.data?.message?.content)
+      if (text.length > 0) replies.push(text)
+    }
+  }
+  return replies.join('\n\n').trim()
+}

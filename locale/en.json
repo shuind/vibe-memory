@@ -1,0 +1,22 @@
+{
+  "settingsTabLabel": "Memory",
+  "bundleSummary": "Cross-harness persistent memory maintained by a dedicated DSH session, with zero-injection recall() and deeprecall().",
+  "bundlePath": "Open Settings -> Memory to manage spaces, maintainer session, and pure-dialogue exports.",
+  "spaceLabel": "Memory Space",
+  "newSpace": "New Space",
+  "autoMaintain": "Auto Maintenance",
+  "autoMaintainHint": "Wake the maintainer session periodically when new pure dialogues arrive.",
+  "maintainerSession": "Maintainer Session",
+  "resetSession": "New Session",
+  "runNow": "Maintain Now",
+  "memoryCapacity": "MEMORY.md Capacity",
+  "memoryEditor": "MEMORY.md",
+  "saveMemory": "Save MEMORY.md",
+  "sourcesTitle": "Registered Sources",
+  "sourcesHint": "DSH sessions sync natively. External harnesses are discovered and registered by the maintainer agent itself.",
+  "dialoguesTitle": "Pure Dialogues (zstd SQLite)",
+  "copyDialogue": "Copy Text",
+  "exportPath": "Export File Path",
+  "snapshotsTitle": "Rollback Snapshots",
+  "rollback": "Rollback"
+}

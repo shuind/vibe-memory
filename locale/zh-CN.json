@@ -1,0 +1,22 @@
+{
+  "settingsTabLabel": "记忆",
+  "bundleSummary": "由独立 DSH 会话持续维护的跨 Harness 长期记忆：零注入 recall() / deeprecall()，有限 MEMORY.md + 自建资料库 + zstd 压缩纯对话库。",
+  "bundlePath": "请在「设置 → 记忆」中管理记忆空间、维护会话与纯对话导出。",
+  "spaceLabel": "记忆空间",
+  "newSpace": "新建空间",
+  "autoMaintain": "后台自动维护",
+  "autoMaintainHint": "当有新的纯对话入库且会话静默后，自动唤醒维护会话。",
+  "maintainerSession": "维护会话",
+  "resetSession": "新建维护会话",
+  "runNow": "立即维护",
+  "memoryCapacity": "有限记忆容量",
+  "memoryEditor": "MEMORY.md（有限动态记忆）",
+  "saveMemory": "保存 MEMORY.md",
+  "sourcesTitle": "已登记的外部来源",
+  "sourcesHint": "DSH 会话原生同步；其他 Harness 由维护 Agent 自行探索、写提取脚本并登记，无需插件硬编码。",
+  "dialoguesTitle": "全 Harness 纯对话库（单 SQLite 按行 zstd 压缩）",
+  "copyDialogue": "复制纯对话",
+  "exportPath": "导出临时文件路径",
+  "snapshotsTitle": "维护快照与回退",
+  "rollback": "回退到此版本"
+}

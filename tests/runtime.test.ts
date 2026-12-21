@@ -1,0 +1,107 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { buildMaintainerTools } from '../src/agent/maintainer-tools.ts'
+import type { MaintainerDriver, MaintainerTurnRequest, MaintainerTurnResponse } from '../src/agent/session-maintainer.ts'
+import { normalizeMemorySettings } from '../src/contracts/settings.ts'
+import { MemoryRuntime } from '../src/runtime/manager.ts'
+import { MemoryBudgetError } from '../src/storage/space-fs.ts'
+
+const tempDirs: string[] = []
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mem-runtime-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollback, export)', () => {
+  it('runs zero-arg recall, deeprecall via maintainer session, budget enforcement, rollback, and pure-dialogue export', async () => {
+    const root = makeTempDir()
+    const seenPrompts: string[] = []
+    let sessionCounter = 1
+    let currentSessionId: string | undefined = 'memory-default-1'
+
+    const settings = normalizeMemorySettings({
+      rootDir: root,
+      spaces: [{ id: 'default', label: '默认', workspacePrefixes: [], memoryTokenLimit: 300 }],
+    })
+
+    const runtime = new MemoryRuntime({
+      getSettings: () => settings,
+      createMaintainer: ({ paths, store }) => {
+        const driver: MaintainerDriver = {
+          spaceId: paths.id,
+          getSessionId: () => currentSessionId,
+          isRunning: () => false,
+          async runTurn(req: MaintainerTurnRequest): Promise<MaintainerTurnResponse> {
+            seenPrompts.push(req.prompt)
+            const tools = buildMaintainerTools({
+              paths,
+              store,
+              getTokenLimit: () => 300,
+            })
+            const writeBrief = tools.find(t => t.name === 'memory_write_brief')!
+            await writeBrief.execute(
+              { content: 'Windows 开发环境，公司联调用 devctl。详见 library/company.md。', reason: 'update brief' },
+              {} as never,
+            )
+            fs.writeFileSync(path.join(paths.libraryDir, 'company.md'), '使用 devctl bind-lane 绑定泳道。', 'utf8')
+            currentSessionId ??= `memory-default-${++sessionCounter}`
+            return { sessionId: currentSessionId, reply: '已通过公司历史记录确认：使用 devctl bind-lane。' }
+          },
+          async resetSession() {
+            currentSessionId = undefined
+          },
+          async dispose() {},
+        }
+        return driver
+      },
+    })
+
+    try {
+      // 1. Initial recall() returns empty memory + space paths without calling any model.
+      const r0 = runtime.recall()
+      expect(r0.memory).toBe('')
+      expect(r0.libraryDir).toContain('library')
+      expect(seenPrompts).toHaveLength(0)
+
+      // 2. deeprecall with omitted query passes caller context to maintainer session.
+      const dr = await runtime.deepRecall({
+        callerCwd: 'C:/work/order',
+        callerRecentDialogue: 'User: 帮我把订单服务跑起来',
+      })
+      expect(dr.answer).toContain('devctl bind-lane')
+      expect(seenPrompts).toHaveLength(1)
+      expect(seenPrompts[0]).toContain('帮我把订单服务跑起来')
+
+      // 3. Subsequent recall() sees updated MEMORY.md immediately.
+      const r1 = runtime.recall()
+      expect(r1.memory).toContain('devctl')
+
+      // 4. Hard budget enforced on manual save as well.
+      expect(() => runtime.saveMemoryManual('default', '超长记忆内容'.repeat(300))).toThrow(MemoryBudgetError)
+
+      // 5. Rollback restores earlier snapshot cleanly.
+      const statusBefore = runtime.getSpaceStatus('default')
+      expect(statusBefore.snapshots.length).toBeGreaterThan(0)
+      const earliestSnap = statusBefore.snapshots[statusBefore.snapshots.length - 1]!
+      runtime.rollbackSnapshot('default', earliestSnap.id)
+      expect(runtime.recall().memory).toBe('')
+
+      // 6. Resetting maintainer session does NOT wipe memory files.
+      runtime.saveMemoryManual('default', '持久保留的核心记忆')
+      await runtime.resetMaintainerSession('default')
+      expect(runtime.getSpaceStatus('default').maintainerSessionId).toBeUndefined()
+      expect(runtime.recall().memory).toBe('持久保留的核心记忆')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+})

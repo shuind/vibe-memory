@@ -1,0 +1,299 @@
+/** Minimal dedicated tools mounted ONLY inside the Maintenance Agent's own DSH Session. */
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { SpacePaths } from '../storage/space-fs.ts'
+import {
+  captureSpaceSnapshotFiles,
+  MemoryBudgetError,
+  readMemoryText,
+  writeMemoryTextEnforced,
+} from '../storage/space-fs.ts'
+import { formatPureDialogueText, type MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { estimateTokens } from '../storage/tokens.ts'
+import { runRegisteredSourceScript } from '../sync/script-runner.ts'
+
+export interface MaintainerToolsDeps {
+  readonly paths: SpacePaths
+  readonly store: MemorySqliteStore
+  readonly getTokenLimit: () => number
+  readonly syncNow?: (signal?: AbortSignal) => Promise<unknown>
+}
+
+export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[] {
+  const writeBriefTool = defineTool({
+    name: 'memory_write_brief',
+    description: 'Write MEMORY.md for this memory space with automatic pre-write snapshot and strict token-budget enforcement. Rejected if content exceeds the configured token limit.',
+    parameters: {
+      content: {
+        type: 'string',
+        required: true,
+        description: 'Complete new contents for MEMORY.md.',
+      },
+      reason: {
+        type: 'string',
+        description: 'Short description of what changed (stored with the rollback snapshot).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          tokens: { type: 'number', required: true },
+          limit: { type: 'number', required: true },
+          bytes: { type: 'number', required: true },
+          path: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Saved MEMORY.md (${value.tokens} / ${value.limit} tokens, ${value.bytes} bytes) at ${value.path}`,
+      }],
+    },
+    async execute(args) {
+      const content = String(args.content ?? '')
+      const reason = typeof args.reason === 'string' && args.reason.trim().length > 0
+        ? args.reason.trim()
+        : 'maintainer update MEMORY.md'
+      const limit = deps.getTokenLimit()
+      const currentTokens = estimateTokens(content)
+      if (currentTokens > limit) {
+        const bytes = Buffer.byteLength(content, 'utf8')
+        throw new MemoryBudgetError(currentTokens, limit, bytes)
+      }
+      const before = captureSpaceSnapshotFiles(deps.paths)
+      const prevText = readMemoryText(deps.paths)
+      if (prevText !== content.replace(/\r\n/g, '\n')) {
+        deps.store.saveSnapshot(`before: ${reason}`, before)
+      }
+      const saved = writeMemoryTextEnforced(deps.paths, content, limit)
+      return {
+        ok: true,
+        tokens: saved.tokens,
+        limit,
+        bytes: saved.bytes,
+        path: deps.paths.memoryFile,
+      }
+    },
+  })
+
+  const dialoguesTool = defineTool({
+    name: 'memory_dialogues',
+    description: 'Sync, list, FTS-search, read (zstd-decompressed), or mark reviewed pure dialogues stored in this space SQLite database.',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['sync', 'list', 'search', 'read', 'mark_reviewed'],
+        description: 'Operation to perform on the pure-dialogue store. Use "sync" first to pull the latest DSH sessions and all enabled external sources.',
+      },
+      query: {
+        type: 'string',
+        description: 'Search text for action="search".',
+      },
+      harness: {
+        type: 'string',
+        description: 'Optional harness filter (e.g. "dsh" or a registered source name).',
+      },
+      sourceKey: {
+        type: 'string',
+        description: 'Target sourceKey (e.g. "dsh:<id>") for action="read".',
+      },
+      sourceKeys: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'List of sourceKeys for action="mark_reviewed".',
+      },
+      onlyUnreviewed: {
+        type: 'boolean',
+        description: 'When true with action="list", return only unreviewed dialogues.',
+      },
+      limit: {
+        type: 'number',
+        description: 'Max items to return (default 20).',
+      },
+      offset: {
+        type: 'number',
+        description: 'Offset for pagination (or turn offset for action="read").',
+      },
+      maxChars: {
+        type: 'number',
+        description: 'Max characters returned for action="read" (default 24000).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const action = String(args.action)
+      const harness = typeof args.harness === 'string' && args.harness.trim().length > 0 ? args.harness.trim() : undefined
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20
+      const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : 0
+
+      if (action === 'sync') {
+        const summary = deps.syncNow !== undefined
+          ? await deps.syncNow(exec.signal)
+          : { note: 'sync callback unavailable' }
+        const stats = deps.store.stats()
+        return { text: JSON.stringify({ synced: summary, stats }, null, 2) }
+      }
+
+      if (action === 'list') {
+        const items = deps.store.listDialogues({
+          ...(harness !== undefined ? { harness } : {}),
+          ...(args.onlyUnreviewed === true ? { onlyUnreviewed: true } : {}),
+          limit,
+          offset,
+        })
+        return { text: JSON.stringify({ count: items.length, items }, null, 2) }
+      }
+
+      if (action === 'search') {
+        const query = typeof args.query === 'string' ? args.query : ''
+        const hits = deps.store.searchDialogues(query, {
+          ...(harness !== undefined ? { harness } : {}),
+          limit,
+        })
+        return { text: JSON.stringify({ count: hits.length, hits }, null, 2) }
+      }
+
+      if (action === 'read') {
+        const sourceKey = typeof args.sourceKey === 'string' ? args.sourceKey.trim() : ''
+        if (!sourceKey) throw new Error('sourceKey is required for action="read"')
+        const dlg = deps.store.getDialogue(sourceKey)
+        if (!dlg) return { text: JSON.stringify({ found: false, sourceKey }) }
+        const startTurn = Math.max(0, Math.floor(offset))
+        const slicedTurns = dlg.turns.slice(startTurn)
+        const fullText = formatPureDialogueText({
+          title: dlg.title,
+          harness: dlg.harness,
+          sessionId: dlg.sessionId,
+          cwd: dlg.cwd,
+          turns: slicedTurns,
+        })
+        const maxChars = typeof args.maxChars === 'number' && args.maxChars > 0 ? Math.min(args.maxChars, 120_000) : 24_000
+        const truncated = fullText.length > maxChars
+        const body = truncated
+          ? `${fullText.slice(0, maxChars)}\n\n[truncated; pass a larger offset or maxChars to continue]`
+          : fullText
+        const header = [
+          `sourceKey: ${dlg.sourceKey}`,
+          `harness: ${dlg.harness}`,
+          `title: ${dlg.title}`,
+          dlg.cwd ? `cwd: ${dlg.cwd}` : '',
+          dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
+          `turns: ${dlg.turnCount} (showing from ${startTurn})`,
+        ].filter(Boolean).join('\n')
+        return { text: `${header}\n\n${body}` }
+      }
+
+      if (action === 'mark_reviewed') {
+        const keys = Array.isArray(args.sourceKeys)
+          ? args.sourceKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+          : typeof args.sourceKey === 'string' && args.sourceKey.trim().length > 0
+            ? [args.sourceKey.trim()]
+            : []
+        const updated = deps.store.markReviewed(keys)
+        return { text: JSON.stringify({ updated, keys }) }
+      }
+
+      throw new Error(`Unsupported memory_dialogues action: ${action}`)
+    },
+  })
+
+  const sourcesTool = defineTool({
+    name: 'memory_sources',
+    description: 'Manage external harness extractor scripts registered in this memory space. Use this after writing a small script in .meta/sources/ to pull clean pure dialogues from any harness.',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['list', 'register', 'toggle', 'remove', 'run'],
+        description: 'Source registry action.',
+      },
+      name: {
+        type: 'string',
+        description: 'Source / harness name (e.g. "codex", "claude-code", "company-cli").',
+      },
+      scriptPath: {
+        type: 'string',
+        description: 'Path to the extractor script (relative to space dir or absolute).',
+      },
+      command: {
+        type: 'string',
+        description: 'Optional interpreter command prefix (auto-detected for .js/.mjs/.py/.ps1/.sh when omitted).',
+      },
+      description: {
+        type: 'string',
+        description: 'Short description of what this source collects.',
+      },
+      enabled: {
+        type: 'boolean',
+        description: 'Enable/disable flag for action="register" or action="toggle".',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const action = String(args.action)
+      if (action === 'list') {
+        return { text: JSON.stringify({ sourcesDir: deps.paths.sourcesDir, sources: deps.store.listSources() }, null, 2) }
+      }
+      const name = typeof args.name === 'string' ? args.name.trim() : ''
+      if (!name) throw new Error('name is required')
+
+      if (action === 'register') {
+        const scriptPath = typeof args.scriptPath === 'string' ? args.scriptPath.trim() : ''
+        if (!scriptPath) throw new Error('scriptPath is required for action="register"')
+        const registered = deps.store.registerSource({
+          name,
+          scriptPath,
+          ...(typeof args.command === 'string' && args.command.trim().length > 0 ? { command: args.command.trim() } : {}),
+          ...(typeof args.description === 'string' && args.description.trim().length > 0 ? { description: args.description.trim() } : {}),
+          ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+        })
+        return { text: JSON.stringify({ registered }, null, 2) }
+      }
+
+      if (action === 'toggle') {
+        const enabled = args.enabled !== false
+        const updated = deps.store.setSourceEnabled(name, enabled)
+        return { text: JSON.stringify({ updated, name, enabled }) }
+      }
+
+      if (action === 'remove') {
+        const removed = deps.store.removeSource(name)
+        return { text: JSON.stringify({ removed, name }) }
+      }
+
+      if (action === 'run') {
+        const source = deps.store.listSources().find(s => s.name === name)
+        if (!source) throw new Error(`Unknown registered source: ${name}`)
+        const result = await runRegisteredSourceScript(source, deps.paths.rootDir, deps.store, {
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        })
+        return { text: JSON.stringify(result, null, 2) }
+      }
+
+      throw new Error(`Unsupported memory_sources action: ${action}`)
+    },
+  })
+
+  return [writeBriefTool, dialoguesTool, sourcesTool]
+}

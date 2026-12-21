@@ -1,0 +1,198 @@
+/** Shared Zod schemas and Typert RPC descriptors for Host <-> Client Settings UI. */
+import { z } from 'zod'
+import type { InvocationDescriptor, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+
+export const MEMORY_REMOTE_PACKAGE = '@shuind/dsh-memory'
+export const MEMORY_REMOTE_SERVICE = 'dshMemoryRemote'
+
+export const registeredSourceSchema = z.object({
+  name: z.string(),
+  scriptPath: z.string(),
+  command: z.string().optional(),
+  enabled: z.boolean(),
+  description: z.string().optional(),
+  registeredAt: z.number(),
+  lastRunAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+  sessionCount: z.number(),
+})
+
+export const snapshotRecordSchema = z.object({
+  id: z.number(),
+  reason: z.string(),
+  createdAt: z.number(),
+  files: z.array(z.string()),
+  compressedBytes: z.number(),
+})
+
+export const spaceStatusSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  dir: z.string(),
+  memoryPath: z.string(),
+  libraryDir: z.string(),
+  archiveDir: z.string(),
+  memoryTokens: z.number(),
+  memoryTokenLimit: z.number(),
+  memoryBytes: z.number(),
+  dialogueCount: z.number(),
+  unreviewedCount: z.number(),
+  dbBytes: z.number(),
+  totalCompressedBytes: z.number(),
+  totalRawChars: z.number(),
+  maintainerSessionId: z.string().optional(),
+  maintainerRunning: z.boolean(),
+  sources: z.array(registeredSourceSchema),
+  snapshots: z.array(snapshotRecordSchema),
+})
+
+export const overviewSchema = z.object({
+  spaces: z.array(spaceStatusSchema),
+})
+
+export const spaceIdInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+})
+
+export const memoryReadOutputSchema = z.object({
+  space: z.string(),
+  memory: z.string(),
+  tokens: z.number(),
+  limit: z.number(),
+})
+
+export const memorySaveInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  content: z.string().max(500_000),
+})
+
+export const memorySaveOutputSchema = z.object({
+  tokens: z.number(),
+  limit: z.number(),
+  bytes: z.number(),
+})
+
+export const maintainOutputSchema = z.object({
+  space: z.string(),
+  ran: z.boolean(),
+  sessionId: z.string().optional(),
+  reply: z.string().optional(),
+  syncedCount: z.number(),
+})
+
+export const rollbackInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  snapshotId: z.number().int().positive(),
+})
+
+export const rollbackOutputSchema = z.object({
+  restoredId: z.number(),
+  files: z.array(z.string()),
+})
+
+export const toggleSourceInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  name: z.string().min(1).max(128),
+  enabled: z.boolean(),
+})
+
+export const removeSourceInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  name: z.string().min(1).max(128),
+})
+
+export const okOutputSchema = z.object({
+  ok: z.boolean(),
+})
+
+export const listDialoguesInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  harness: z.string().optional(),
+  query: z.string().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+})
+
+export const dialogueHitSchema = z.object({
+  sourceKey: z.string(),
+  harness: z.string(),
+  sessionId: z.string(),
+  title: z.string(),
+  cwd: z.string(),
+  rawPath: z.string(),
+  startedAt: z.number(),
+  updatedAt: z.number(),
+  turnCount: z.number(),
+  rawChars: z.number(),
+  compressedBytes: z.number(),
+  watermark: z.string(),
+  ingestedAt: z.number(),
+  reviewedAt: z.number().nullable(),
+  snippet: z.string(),
+})
+
+export const listDialoguesOutputSchema = z.object({
+  items: z.array(dialogueHitSchema),
+})
+
+export const exportDialogueInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  sourceKey: z.string().min(1).max(512),
+})
+
+export const exportDialogueOutputSchema = z.object({
+  space: z.string(),
+  sourceKey: z.string(),
+  title: z.string(),
+  turnCount: z.number(),
+  filePath: z.string(),
+  text: z.string(),
+})
+
+function descriptor(
+  method: string,
+  parameter: string | undefined,
+  input: z.ZodType,
+  output: z.ZodType,
+): InvocationDescriptor {
+  const id = `${MEMORY_REMOTE_PACKAGE}#${MEMORY_REMOTE_SERVICE}/${method}`
+  const strictCodec = (typeSymbol: string, schema: z.ZodType) => ({
+    mode: 'strict' as const,
+    typeSymbol,
+    create: () => schema,
+  })
+  return {
+    id,
+    service: MEMORY_REMOTE_SERVICE,
+    namespace: MEMORY_REMOTE_SERVICE,
+    method,
+    invocation: { kind: 'direct' as const },
+    parameters: parameter === undefined ? [] : [{
+      name: parameter,
+      wire: parameter,
+      source: 'json' as const,
+      codec: strictCodec(`${id}:${parameter}`, input),
+    }],
+    result: strictCodec(`${id}:result`, output),
+  }
+}
+
+export function buildMemoryRemoteDescriptors(): readonly InvocationDescriptor[] {
+  return [
+    descriptor('overview', undefined, z.unknown(), overviewSchema),
+    descriptor('readMemory', 'input', spaceIdInputSchema, memoryReadOutputSchema),
+    descriptor('saveMemory', 'input', memorySaveInputSchema, memorySaveOutputSchema),
+    descriptor('syncSpace', 'input', spaceIdInputSchema, okOutputSchema),
+    descriptor('maintainNow', 'input', spaceIdInputSchema, maintainOutputSchema),
+    descriptor('resetSession', 'input', spaceIdInputSchema, okOutputSchema),
+    descriptor('rollback', 'input', rollbackInputSchema, rollbackOutputSchema),
+    descriptor('toggleSource', 'input', toggleSourceInputSchema, okOutputSchema),
+    descriptor('removeSource', 'input', removeSourceInputSchema, okOutputSchema),
+    descriptor('listDialogues', 'input', listDialoguesInputSchema, listDialoguesOutputSchema),
+    descriptor('exportDialogue', 'input', exportDialogueInputSchema, exportDialogueOutputSchema),
+  ]
+}
+
+export const memoryRemoteContribution = {
+  package: MEMORY_REMOTE_PACKAGE,
+  descriptors: buildMemoryRemoteDescriptors(),
+} satisfies TypertRemoteContribution
