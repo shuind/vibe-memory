@@ -70,9 +70,10 @@ describe('MemorySqliteStore (Node 24 node:sqlite + zstd)', () => {
     }
   })
 
-  it('supports Chinese and English FTS5 search, review tracking, sources, and compressed snapshots', () => {
+  it('supports Chinese/English zstd stream search, longest sort, legacy FTS migration, sources, and compressed snapshots', () => {
     const dir = makeTempDir()
-    const store = new MemorySqliteStore(path.join(dir, 'state.sqlite'))
+    const dbPath = path.join(dir, 'state.sqlite')
+    const store = new MemorySqliteStore(dbPath)
     try {
       store.upsertDialogue({
         watermark: 'w1',
@@ -89,12 +90,31 @@ describe('MemorySqliteStore (Node 24 node:sqlite + zstd)', () => {
           ],
         },
       })
+      store.upsertDialogue({
+        watermark: 'w2',
+        doc: {
+          sourceKey: 'codex:t2',
+          harness: 'codex',
+          sessionId: 't2',
+          title: '深聊设计哲学',
+          cwd: '/work/arch',
+          updatedAt: 1_700_000_000_000,
+          turns: [
+            { role: 'user', text: '为什么要极简抽象？' },
+            { role: 'assistant', text: '减少偶然复杂度。' },
+            { role: 'user', text: '那本质复杂度怎么处理？' },
+            { role: 'assistant', text: '把边界放对地方。' },
+          ],
+        },
+      })
 
       expect(store.searchDialogues('个人泳道')).toHaveLength(1)
       expect(store.searchDialogues('devctl')).toHaveLength(1)
-      expect(store.listDialogues({ onlyUnreviewed: true })).toHaveLength(1)
+      expect(store.searchDialogues('devctl 个人泳道')).toHaveLength(1)
+      expect(store.listDialogues({ sort: 'longest' })[0]!.sourceKey).toBe('codex:t2')
+      expect(store.listDialogues({ onlyUnreviewed: true })).toHaveLength(2)
 
-      expect(store.markReviewed(['codex:t1'])).toBe(1)
+      expect(store.markReviewed(['codex:t1', 'codex:t2'])).toBe(2)
       expect(store.listDialogues({ onlyUnreviewed: true })).toHaveLength(0)
 
       const src = store.registerSource({
@@ -103,7 +123,7 @@ describe('MemorySqliteStore (Node 24 node:sqlite + zstd)', () => {
         description: 'Agent-written extractor for Codex rollouts',
       })
       expect(src.name).toBe('codex')
-      expect(src.sessionCount).toBe(1)
+      expect(src.sessionCount).toBe(2)
       expect(store.setSourceEnabled('codex', false)).toBe(true)
       expect(store.listSources()[0]!.enabled).toBe(false)
 

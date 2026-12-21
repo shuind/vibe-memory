@@ -80,13 +80,18 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
 
   const dialoguesTool = defineTool({
     name: 'memory_dialogues',
-    description: 'Sync, list, FTS-search, read (zstd-decompressed), or mark reviewed pure dialogues stored in this space SQLite database.',
+    description: 'Sync, list, full-text search, read (zstd-decompressed), or mark reviewed pure dialogues stored in this space SQLite database.',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['sync', 'list', 'search', 'read', 'mark_reviewed'],
         description: 'Operation to perform on the pure-dialogue store. Use "sync" first to pull the latest DSH sessions and all enabled external sources.',
+      },
+      sort: {
+        type: 'string',
+        enum: ['recent', 'longest'],
+        description: 'Sort order for action="list" (default "recent"; use "longest" to find deep multi-turn discussions).',
       },
       query: {
         type: 'string',
@@ -147,13 +152,15 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       }
 
       if (action === 'list') {
+        const sort = args.sort === 'longest' ? 'longest' : 'recent'
         const items = deps.store.listDialogues({
           ...(harness !== undefined ? { harness } : {}),
           ...(args.onlyUnreviewed === true ? { onlyUnreviewed: true } : {}),
+          sort,
           limit,
           offset,
         })
-        return { text: JSON.stringify({ count: items.length, items }, null, 2) }
+        return { text: JSON.stringify({ count: items.length, sort, items }, null, 2) }
       }
 
       if (action === 'search') {

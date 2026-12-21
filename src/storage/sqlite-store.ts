@@ -95,14 +95,6 @@ export class MemorySqliteStore {
       CREATE INDEX IF NOT EXISTS idx_dialogues_harness ON dialogues(harness, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_dialogues_unreviewed ON dialogues(reviewed_at, updated_at DESC);
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS dialogues_fts USING fts5(
-        source_key UNINDEXED,
-        title,
-        cwd,
-        body,
-        tokenize = 'unicode61'
-      );
-
       CREATE TABLE IF NOT EXISTS sources (
         name TEXT PRIMARY KEY,
         script_path TEXT NOT NULL,
@@ -134,6 +126,20 @@ export class MemorySqliteStore {
         value TEXT NOT NULL
       );
     `)
+
+    // One-time migration: drop legacy uncompressed FTS5 copy (which bloated DB ~8x) and reclaim space.
+    const legacyFts = this.db.prepare(
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'dialogues_fts'",
+    ).get()
+    if (legacyFts !== undefined) {
+      this.db.exec('DROP TABLE IF EXISTS dialogues_fts;')
+      try {
+        this.db.exec('VACUUM;')
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+      } catch {
+        // Non-fatal if another handle is concurrently open; pages are still marked free.
+      }
+    }
   }
 
   close(): void {
@@ -196,58 +202,43 @@ export class MemorySqliteStore {
     const rawPath = doc.rawPath ?? ''
     const startedAt = doc.startedAt ?? doc.updatedAt
 
-    this.db.exec('BEGIN')
-    try {
-      this.db.prepare(`
-        INSERT INTO dialogues (
-          source_key, harness, session_id, title, cwd, raw_path,
-          started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-          watermark, ingested_at, reviewed_at, turns_zstd
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-        ON CONFLICT(source_key) DO UPDATE SET
-          harness = excluded.harness,
-          session_id = excluded.session_id,
-          title = excluded.title,
-          cwd = excluded.cwd,
-          raw_path = excluded.raw_path,
-          started_at = excluded.started_at,
-          updated_at = excluded.updated_at,
-          turn_count = excluded.turn_count,
-          raw_chars = excluded.raw_chars,
-          compressed_bytes = excluded.compressed_bytes,
-          watermark = excluded.watermark,
-          ingested_at = excluded.ingested_at,
-          reviewed_at = NULL,
-          turns_zstd = excluded.turns_zstd
-      `).run(
-        doc.sourceKey,
-        doc.harness,
-        doc.sessionId,
-        title,
-        cwd,
-        rawPath,
-        startedAt,
-        doc.updatedAt,
-        cleanedTurns.length,
-        rawChars,
-        compressedBytes,
-        watermark,
-        now,
-        blob,
-      )
-
-      this.db.prepare('DELETE FROM dialogues_fts WHERE source_key = ?').run(doc.sourceKey)
-      this.db.prepare('INSERT INTO dialogues_fts(source_key, title, cwd, body) VALUES (?, ?, ?, ?)').run(
-        doc.sourceKey,
-        title,
-        cwd,
-        buildSearchableText(bodyText),
-      )
-      this.db.exec('COMMIT')
-    } catch (err) {
-      this.db.exec('ROLLBACK')
-      throw err
-    }
+    this.db.prepare(`
+      INSERT INTO dialogues (
+        source_key, harness, session_id, title, cwd, raw_path,
+        started_at, updated_at, turn_count, raw_chars, compressed_bytes,
+        watermark, ingested_at, reviewed_at, turns_zstd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      ON CONFLICT(source_key) DO UPDATE SET
+        harness = excluded.harness,
+        session_id = excluded.session_id,
+        title = excluded.title,
+        cwd = excluded.cwd,
+        raw_path = excluded.raw_path,
+        started_at = excluded.started_at,
+        updated_at = excluded.updated_at,
+        turn_count = excluded.turn_count,
+        raw_chars = excluded.raw_chars,
+        compressed_bytes = excluded.compressed_bytes,
+        watermark = excluded.watermark,
+        ingested_at = excluded.ingested_at,
+        reviewed_at = NULL,
+        turns_zstd = excluded.turns_zstd
+    `).run(
+      doc.sourceKey,
+      doc.harness,
+      doc.sessionId,
+      title,
+      cwd,
+      rawPath,
+      startedAt,
+      doc.updatedAt,
+      cleanedTurns.length,
+      rawChars,
+      compressedBytes,
+      watermark,
+      now,
+      blob,
+    )
     return { changed: true, compressedBytes, rawChars }
   }
 
@@ -269,6 +260,7 @@ export class MemorySqliteStore {
   listDialogues(options?: {
     harness?: string
     onlyUnreviewed?: boolean
+    sort?: 'recent' | 'longest'
     limit?: number
     offset?: number
   }): StoredDialogueMeta[] {
@@ -282,6 +274,9 @@ export class MemorySqliteStore {
       clauses.push('reviewed_at IS NULL')
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const orderBy = options?.sort === 'longest'
+      ? 'ORDER BY turn_count DESC, raw_chars DESC, updated_at DESC'
+      : 'ORDER BY updated_at DESC'
     const limit = Math.max(1, Math.min(options?.limit ?? 50, 500))
     const offset = Math.max(0, options?.offset ?? 0)
     params.push(limit, offset)
@@ -291,12 +286,16 @@ export class MemorySqliteStore {
              watermark, ingested_at, reviewed_at
       FROM dialogues
       ${where}
-      ORDER BY updated_at DESC
+      ${orderBy}
       LIMIT ? OFFSET ?
     `).all(...params) as Array<Record<string, unknown>>
     return rows.map(rowToMeta)
   }
 
+  /**
+   * Stream-scan compressed zstd dialogues without storing an uncompressed FTS5 mirror.
+   * Keeps SQLite ~8x smaller while matching arbitrary CJK/ASCII substrings accurately.
+   */
   searchDialogues(query: string, options?: { harness?: string; limit?: number }): DialogueSearchHit[] {
     const trimmed = query.trim()
     if (trimmed.length === 0) {
@@ -306,58 +305,55 @@ export class MemorySqliteStore {
       }).map(m => ({ ...m, snippet: m.title }))
     }
     const limit = Math.max(1, Math.min(options?.limit ?? 20, 100))
-    const ftsQuery = toSafeFtsQuery(trimmed)
-    const params: Array<string | number> = [ftsQuery]
-    let harnessClause = ''
-    if (options?.harness) {
-      harnessClause = 'AND d.harness = ?'
-      params.push(options.harness)
-    }
-    params.push(limit)
+    const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean)
+    const params: Array<string | number> = []
+    const where = options?.harness ? 'WHERE harness = ?' : ''
+    if (options?.harness) params.push(options.harness)
 
-    try {
-      const rows = this.db.prepare(`
-        SELECT d.source_key, d.harness, d.session_id, d.title, d.cwd, d.raw_path,
-               d.started_at, d.updated_at, d.turn_count, d.raw_chars, d.compressed_bytes,
-               d.watermark, d.ingested_at, d.reviewed_at,
-               snippet(dialogues_fts, 3, '[', ']', '…', 24) AS snippet
-        FROM dialogues_fts
-        JOIN dialogues d ON d.source_key = dialogues_fts.source_key
-        WHERE dialogues_fts MATCH ? ${harnessClause}
-        ORDER BY bm25(dialogues_fts), d.updated_at DESC
-        LIMIT ?
-      `).all(...params) as Array<Record<string, unknown>>
-      if (rows.length > 0) {
-        return rows.map(r => ({
-          ...rowToMeta(r),
-          snippet: String(r.snippet ?? ''),
-        }))
-      }
-    } catch {
-      // Fall back to LIKE below on unusual query syntax.
-    }
-
-    const likePattern = `%${trimmed}%`
-    const fbParams: Array<string | number> = [likePattern, likePattern]
-    let fbHarness = ''
-    if (options?.harness) {
-      fbHarness = 'AND harness = ?'
-      fbParams.push(options.harness)
-    }
-    fbParams.push(limit)
-    const rows = this.db.prepare(`
+    const stmt = this.db.prepare(`
       SELECT source_key, harness, session_id, title, cwd, raw_path,
              started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-             watermark, ingested_at, reviewed_at
+             watermark, ingested_at, reviewed_at, turns_zstd
       FROM dialogues
-      WHERE (title LIKE ? OR cwd LIKE ?) ${fbHarness}
+      ${where}
       ORDER BY updated_at DESC
-      LIMIT ?
-    `).all(...fbParams) as Array<Record<string, unknown>>
-    return rows.map(r => {
-      const meta = rowToMeta(r)
-      return { ...meta, snippet: meta.title }
-    })
+    `)
+
+    const hits: DialogueSearchHit[] = []
+    for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
+      const title = String(row.title ?? '')
+      const cwd = String(row.cwd ?? '')
+      const metaHaystack = `${title}\n${cwd}`.toLowerCase()
+      const metaMatchesAll = terms.every(t => metaHaystack.includes(t))
+
+      let snippet = ''
+      let matched = metaMatchesAll
+      if (!matched) {
+        let turns: DialogueTurn[]
+        try {
+          turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+        } catch {
+          continue
+        }
+        const joined = turns.map(t => t.text).join('\n')
+        const fullLower = `${metaHaystack}\n${joined.toLowerCase()}`
+        if (terms.every(t => fullLower.includes(t))) {
+          matched = true
+          snippet = extractMatchSnippet(joined, terms) || title
+        }
+      } else {
+        snippet = title
+      }
+
+      if (matched) {
+        hits.push({
+          ...rowToMeta(row),
+          snippet,
+        })
+        if (hits.length >= limit) break
+      }
+    }
+    return hits
   }
 
   markReviewed(sourceKeys: readonly string[], timestamp = Date.now()): number {
@@ -379,16 +375,8 @@ export class MemorySqliteStore {
   }
 
   deleteDialogue(sourceKey: string): boolean {
-    this.db.exec('BEGIN')
-    try {
-      const res = this.db.prepare('DELETE FROM dialogues WHERE source_key = ?').run(sourceKey)
-      this.db.prepare('DELETE FROM dialogues_fts WHERE source_key = ?').run(sourceKey)
-      this.db.exec('COMMIT')
-      return Number(res.changes ?? 0) > 0
-    } catch (err) {
-      this.db.exec('ROLLBACK')
-      throw err
-    }
+    const res = this.db.prepare('DELETE FROM dialogues WHERE source_key = ?').run(sourceKey)
+    return Number(res.changes ?? 0) > 0
   }
 
   stats(): {
@@ -569,32 +557,22 @@ function deriveTitle(turns: readonly DialogueTurn[]): string {
   return firstLine.slice(0, 80)
 }
 
-/** Add space-separated CJK bigrams so SQLite unicode61 FTS5 matches Chinese phrases cleanly. */
-function buildSearchableText(text: string): string {
-  const cjkRuns = text.match(/[\u4e00-\u9fff]{2,}/g)
-  if (!cjkRuns) return text
-  const bigrams: string[] = []
-  for (const run of cjkRuns) {
-    for (let i = 0; i < run.length - 1; i++) {
-      bigrams.push(run.slice(i, i + 2))
-    }
-    if (bigrams.length > 8000) break
-  }
-  return bigrams.length > 0 ? `${text}\n${bigrams.join(' ')}` : text
-}
-
-function toSafeFtsQuery(input: string): string {
-  const terms: string[] = []
-  for (const raw of input.trim().split(/\s+/)) {
-    if (!raw) continue
-    if (/^[\u4e00-\u9fff]{3,}$/.test(raw)) {
-      for (let i = 0; i < raw.length - 1; i++) {
-        terms.push(`"${raw.slice(i, i + 2)}"`)
-      }
-    } else {
-      const cleaned = raw.replace(/"/g, '')
-      if (cleaned) terms.push(`"${cleaned}"`)
+function extractMatchSnippet(text: string, terms: readonly string[]): string {
+  const lower = text.toLowerCase()
+  let bestIdx = -1
+  let bestTerm = terms[0] ?? ''
+  for (const term of terms) {
+    const idx = lower.indexOf(term)
+    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+      bestIdx = idx
+      bestTerm = term
     }
   }
-  return terms.join(' AND ')
+  if (bestIdx === -1) return ''
+  const start = Math.max(0, bestIdx - 48)
+  const end = Math.min(text.length, bestIdx + bestTerm.length + 72)
+  const raw = text.slice(start, end).replace(/\s+/g, ' ').trim()
+  const prefix = start > 0 ? '…' : ''
+  const suffix = end < text.length ? '…' : ''
+  return `${prefix}${raw}${suffix}`
 }

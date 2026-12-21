@@ -1,7 +1,7 @@
 {
     "name":  "@shuind/dsh-memory",
     "displayName":  "Memory Agent",
-    "version":  "0.1.6",
+    "version":  "0.1.7",
     "packageManager":  "pnpm@11.22.0",
     "description":  "Minimalist cross-harness persistent memory for DeepSeek Harness: zero-injection recall() / deeprecall(), bounded MEMORY.md with self-grown library and archive, hidden Maintenance Agent, and zstd-compressed pure-dialogue storage.",
     "type":  "module",
