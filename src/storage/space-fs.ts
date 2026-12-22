@@ -1,15 +1,27 @@
-/** Multi-space filesystem manager with hard MEMORY.md budget, AGENTS.md guide, and LRU export cache. */
+/** Multi-space filesystem manager with hard MEMORY.md budget, mergeable AGENTS.md guide, and LRU export cache. */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { MemorySettings, MemorySpaceConfig } from '../contracts/types.ts'
 import { expandHome, resolveDefaultMemoriesRoot } from './shared-config.ts'
 import { estimateTokens } from './tokens.ts'
 
+export const AGENTS_MANAGED_START = '<!-- vibe-memory:managed:start -->'
+export const AGENTS_MANAGED_END = '<!-- vibe-memory:managed:end -->'
+
+const DEFAULT_CUSTOM_SECTION = [
+  '## 本空间自定义约定（升级插件时自动保留，优先级高于上方默认指引）',
+  '',
+  '<!-- 可直接在此补充只属于本空间的规则、偏好或调整；插件升级只更新上方默认区块，不会覆盖这里。 -->',
+  '',
+].join('\n')
+
 export interface SpacePaths {
   readonly id: string
   readonly rootDir: string
   readonly memoryFile: string
   readonly agentsFile: string
+  readonly agentsUpstreamFile: string
   readonly libraryDir: string
   readonly archiveDir: string
   readonly metaDir: string
@@ -52,6 +64,7 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
     rootDir,
     memoryFile: path.join(rootDir, 'MEMORY.md'),
     agentsFile: path.join(rootDir, 'AGENTS.md'),
+    agentsUpstreamFile: path.join(metaDir, 'AGENTS.upstream.md'),
     libraryDir: path.join(rootDir, 'library'),
     archiveDir: path.join(rootDir, 'archive'),
     metaDir,
@@ -61,9 +74,124 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
   }
 }
 
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text.replace(/\r\n/g, '\n'), 'utf8').digest('hex')
+}
+
+export function wrapManagedAgentsGuide(managedBody: string, tail = DEFAULT_CUSTOM_SECTION): string {
+  const cleanBody = managedBody.replace(/\r\n/g, '\n').trim()
+  const cleanTail = tail.replace(/\r\n/g, '\n').trimStart()
+  return `${AGENTS_MANAGED_START}\n${cleanBody}\n${AGENTS_MANAGED_END}\n\n${cleanTail}${cleanTail.endsWith('\n') ? '' : '\n'}`
+}
+
+export interface AgentsGuideSyncStore {
+  getKv(key: string): string | undefined
+  setKv(key: string, value: string): void
+  saveSnapshot?(reason: string, files: Record<string, string>): unknown
+}
+
+export type AgentsGuideSyncOutcome =
+  | 'created'
+  | 'unchanged'
+  | 'merged'
+  | 'migrated'
+  | 'refreshed'
+  | 'staged-upstream'
+
+const KV_AGENTS_MANAGED_SHA = 'agents_managed_sha256'
+const KV_AGENTS_UPSTREAM_SHA = 'agents_upstream_sha256'
+
+/**
+ * Sync `<space>/AGENTS.md` with the latest plugin guide without ever losing user edits:
+ * - Unmodified managed block + user edits outside markers -> deterministic instant merge (replaces only managed block).
+ * - Legacy pre-marker `# Vibe Memory · ` file -> snapshots first, migrates cleanly into managed + custom layout.
+ * - Inline edits inside the managed block (or custom markerless file) -> preserves user file and stages
+ *   `.meta/AGENTS.upstream.md` so the Maintainer Agent can semantically fuse the upstream changes with user edits.
+ */
+export function syncAgentsGuideFile(
+  paths: SpacePaths,
+  store: AgentsGuideSyncStore,
+  managedBody: string,
+  options?: { forceRefresh?: boolean },
+): AgentsGuideSyncOutcome {
+  const cleanBody = managedBody.replace(/\r\n/g, '\n').trim()
+  const nextSha = sha256Text(cleanBody)
+
+  if (!fs.existsSync(paths.agentsFile)) {
+    atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
+    store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
+    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+    return 'created'
+  }
+
+  const rawExisting = fs.readFileSync(paths.agentsFile, 'utf8').replace(/\r\n/g, '\n')
+  const startIdx = rawExisting.indexOf(AGENTS_MANAGED_START)
+  const endIdx = startIdx !== -1 ? rawExisting.indexOf(AGENTS_MANAGED_END, startIdx + AGENTS_MANAGED_START.length) : -1
+  const savedManagedSha = store.getKv(KV_AGENTS_MANAGED_SHA)
+
+  if (startIdx !== -1 && endIdx !== -1) {
+    const prefix = rawExisting.slice(0, startIdx)
+    const currentManaged = rawExisting.slice(startIdx + AGENTS_MANAGED_START.length, endIdx).trim()
+    const suffix = rawExisting.slice(endIdx + AGENTS_MANAGED_END.length)
+    const currentSha = sha256Text(currentManaged)
+
+    if (currentSha === nextSha) {
+      if (savedManagedSha !== nextSha) store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
+      store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+      try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+      return 'unchanged'
+    }
+
+    if (options?.forceRefresh === true || (savedManagedSha !== undefined && currentSha === savedManagedSha)) {
+      const rebuilt = `${prefix}${AGENTS_MANAGED_START}\n${cleanBody}\n${AGENTS_MANAGED_END}${suffix}`
+      atomicWriteText(paths.agentsFile, rebuilt.endsWith('\n') ? rebuilt : `${rebuilt}\n`)
+      store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
+      store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+      try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+      return options?.forceRefresh === true ? 'refreshed' : 'merged'
+    }
+
+    // Inline user edits inside the managed block: never clobber — stage upstream guide for semantic merge.
+    if (store.getKv(KV_AGENTS_UPSTREAM_SHA) !== nextSha || !fs.existsSync(paths.agentsUpstreamFile)) {
+      atomicWriteText(paths.agentsUpstreamFile, `${cleanBody}\n`)
+      store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    }
+    return 'staged-upstream'
+  }
+
+  // Markerless AGENTS.md: either legacy plugin v0.2.0/v0.2.1 template or completely hand-written.
+  if (options?.forceRefresh === true) {
+    store.saveSnapshot?.('before: refresh AGENTS.md', captureSpaceSnapshotFiles(paths))
+    atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
+    store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
+    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+    return 'refreshed'
+  }
+
+  const looksLikeLegacyTemplate = savedManagedSha === undefined
+    && rawExisting.startsWith('# Vibe Memory · ')
+    && rawExisting.includes('## 工具与命令')
+  if (looksLikeLegacyTemplate) {
+    store.saveSnapshot?.('before: migrate legacy AGENTS.md to mergeable layout', captureSpaceSnapshotFiles(paths))
+    atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
+    store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
+    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+    return 'migrated'
+  }
+
+  if (store.getKv(KV_AGENTS_UPSTREAM_SHA) !== nextSha || !fs.existsSync(paths.agentsUpstreamFile)) {
+    atomicWriteText(paths.agentsUpstreamFile, `${cleanBody}\n`)
+    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+  }
+  return 'staged-upstream'
+}
+
 export function ensureSpaceLayout(
   paths: SpacePaths,
-  options?: { agentsGuide?: string; forceRefreshGuide?: boolean },
+  options?: { agentsGuide?: string; forceRefreshGuide?: boolean; store?: AgentsGuideSyncStore },
 ): void {
   fs.mkdirSync(paths.rootDir, { recursive: true })
   fs.mkdirSync(paths.libraryDir, { recursive: true })
@@ -75,8 +203,12 @@ export function ensureSpaceLayout(
     atomicWriteText(paths.memoryFile, '')
   }
   if (options?.agentsGuide !== undefined) {
-    if (options.forceRefreshGuide === true || !fs.existsSync(paths.agentsFile)) {
-      atomicWriteText(paths.agentsFile, options.agentsGuide)
+    if (options.store !== undefined) {
+      syncAgentsGuideFile(paths, options.store, options.agentsGuide, {
+        ...(options.forceRefreshGuide !== undefined ? { forceRefresh: options.forceRefreshGuide } : {}),
+      })
+    } else if (options.forceRefreshGuide === true || !fs.existsSync(paths.agentsFile)) {
+      atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(options.agentsGuide))
     }
   }
 }

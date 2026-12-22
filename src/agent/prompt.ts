@@ -61,7 +61,7 @@ export function buildMaintainerGuide(options: {
     `- **主动与用户核对、带着依据向用户提问**：推断不怕一开始有偏差，怕的是猜完默默写死假装笃定。凡是拿不准的深层推断、跨会话看似矛盾处、或怀疑已过时的关键支线，都不要硬写死进 \`MEMORY.md\`：`,
     `  - **当面对话时**：直接亮出你溯源到的具体原例和初步推断的原理，提出少而准、能改变判断的问题向用户核对（如“从 A、B 两次取舍我推断你背后的准绳是 X，准不准？另外 Y 线是不是已经停了？”），让用户一句短话就能分辨确认或推翻，再落盘修订；不要问空泛的问卷题。`,
     `  - **后台静默维护时**：高置信且有多处原例印证的直接更新；存疑待确认的推断不要硬写死，先清楚列在本次回复里带上依据，留待用户打开维护会话时一眼拍板。`,
-    `- **记忆本身是可以被 Vibe 的**：当用户对着你的产出给出简短点拨或指出味道不对、归属混了、推偏了时，不要只做字面修补——顺着这句点拨反审自己的组织边界、抽象深度与推断前提，主动校准。`,
+    `- **记忆本身是可以被 Vibe 的**：当用户对着你的产出给出简短点拨或指出味道不对、归属混了、推偏了时，不要只做字面修补——顺着这句点拨反审自己的组织边界、抽象深度与推断前提，主动校准。需要为本空间长期固化的个人补充规则，优先写进 \`AGENTS.md\` 下方的「本空间自定义约定」区块（插件升级时自动保留并融合）；如果 \`.meta/AGENTS.upstream.md\` 存在，说明插件发了新版指引且与你直接改过的上方区块有冲突，请语义融合两者进 \`AGENTS.md\` 后删掉 \`.meta/AGENTS.upstream.md\`。`,
     `- **严防过时与死线**：历史对话只代表发生那一刻的状态。老对话里提到的项目、训练路线、实验分支，在写进现状前必须对照更新的对话或本机现状交叉核验；已经放弃、结束或被取代的路线，果断移进 \`archive/\` 或直接删掉，绝不写成现在时。`,
     ``,
     `## 怎么读对话与每句自检`,
@@ -86,12 +86,16 @@ export function buildMaintenanceWakePrompt(options: {
   currentTokens: number
   tokenLimit: number
   manual?: boolean
+  hasPendingGuideUpstream?: boolean
 }): string {
-  const { unreviewed, currentTokens, tokenLimit, manual } = options
+  const { unreviewed, currentTokens, tokenLimit, manual, hasPendingGuideUpstream } = options
   const lines = [
     manual ? `手动触发维护。` : `后台例行维护唤醒。`,
     `当前 MEMORY.md 用量：${currentTokens} / ${tokenLimit} tokens。`,
   ]
+  if (hasPendingGuideUpstream) {
+    lines.push(`提示：检测到插件升级产生了 .meta/AGENTS.upstream.md（因你此前直接改过 AGENTS.md 默认区块，未覆盖）；请顺手把新版上游指引与你原有的自定义修改语义融合进 AGENTS.md，融合完后删掉 .meta/AGENTS.upstream.md。`)
+  }
 
   if (unreviewed.length === 0) {
     lines.push(

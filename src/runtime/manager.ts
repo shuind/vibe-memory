@@ -10,6 +10,7 @@ import type {
 import { buildDeepRecallPrompt, buildMaintainerGuide, buildMaintenanceWakePrompt } from '../agent/prompt.ts'
 import { DshSessionMaintainer, ensureSpaceWorkspaceRegistered, type MaintainerDriver } from '../agent/session-maintainer.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import fs from 'node:fs'
 import path from 'node:path'
 import {
   captureSpaceSnapshotFiles,
@@ -164,7 +165,10 @@ export class MemoryRuntime {
       this.handles.delete(space.id)
     }
 
+    ensureSpaceLayout(paths)
+    const store = new MemorySqliteStore(paths.dbFile)
     ensureSpaceLayout(paths, {
+      store,
       agentsGuide: buildMaintainerGuide({
         spaceId: space.id,
         spaceLabel: space.label,
@@ -172,7 +176,6 @@ export class MemoryRuntime {
         tokenLimit: space.memoryTokenLimit,
       }),
     })
-    const store = new MemorySqliteStore(paths.dbFile)
     if (space.maintainerSessionId) {
       store.addExcludedSession(space.maintainerSessionId, 'maintainer-config')
     }
@@ -400,6 +403,7 @@ export class MemoryRuntime {
       currentTokens: estimateTokens(currentMemory),
       tokenLimit: space.memoryTokenLimit,
       manual,
+      hasPendingGuideUpstream: fs.existsSync(handle.paths.agentsUpstreamFile),
     })
 
     const res = await this.getDriver(handle).runTurn({
@@ -570,20 +574,12 @@ export class MemoryRuntime {
     return settings.spaces.map(s => this.getSpaceStatus(s.id))
   }
 
-  /** Ensure configured memory space directories and AGENTS.md exist, and register in DSH's sidebar workspace list. */
+  /** Ensure configured memory space directories and mergeable AGENTS.md exist, and register in DSH's sidebar workspace list. */
   async ensureWorkspacesRegistered(): Promise<void> {
     const settings = this.getSettings()
     for (const space of settings.spaces) {
-      const paths = resolveSpacePaths(settings, space)
-      ensureSpaceLayout(paths, {
-        agentsGuide: buildMaintainerGuide({
-          spaceId: space.id,
-          spaceLabel: space.label,
-          paths,
-          tokenLimit: space.memoryTokenLimit,
-        }),
-      })
-      await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), paths.rootDir, space.label)
+      const { handle } = this.getHandle(space.id)
+      await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), handle.paths.rootDir, space.label)
     }
   }
 

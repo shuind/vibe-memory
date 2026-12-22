@@ -22,6 +22,7 @@ import {
   resolveSpaceForCwd,
   resolveSpacePaths,
   restoreSpaceSnapshotFiles,
+  syncAgentsGuideFile,
   writeExportCacheFile,
   writeMemoryTextEnforced,
 } from '../storage/space-fs.ts'
@@ -103,14 +104,18 @@ function resolveSpaceAndPaths(flags: Map<string, string | boolean>) {
     ? (settings.spaces.find(s => s.id === explicitSpace) ?? resolveSpaceForCwd(settings, cwd))
     : resolveSpaceForCwd(settings, cwd)
   const paths = resolveSpacePaths(settings, space)
-  ensureSpaceLayout(paths, {
-    agentsGuide: buildMaintainerGuide({
+  ensureSpaceLayout(paths)
+  const store = new MemorySqliteStore(paths.dbFile)
+  try {
+    syncAgentsGuideFile(paths, store, buildMaintainerGuide({
       spaceId: space.id,
       spaceLabel: space.label,
       paths,
       tokenLimit: space.memoryTokenLimit,
-    }),
-  })
+    }))
+  } finally {
+    store.close()
+  }
   return { settings, space, paths }
 }
 
@@ -219,19 +224,29 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const targets = explicitSpace
       ? settings.spaces.filter(s => s.id === explicitSpace)
       : settings.spaces
-    const initialized: Array<{ id: string; rootDir: string; agentsFile: string }> = []
+    const initialized: Array<{ id: string; rootDir: string; agentsFile: string; guideStatus: string; upstreamFile?: string }> = []
     for (const space of targets) {
       const paths = resolveSpacePaths(settings, space)
-      ensureSpaceLayout(paths, {
-        agentsGuide: buildMaintainerGuide({
+      ensureSpaceLayout(paths)
+      const store = new MemorySqliteStore(paths.dbFile)
+      let guideStatus = 'unchanged'
+      try {
+        guideStatus = syncAgentsGuideFile(paths, store, buildMaintainerGuide({
           spaceId: space.id,
           spaceLabel: space.label,
           paths,
           tokenLimit: space.memoryTokenLimit,
-        }),
-        forceRefreshGuide: refreshGuide,
+        }), { forceRefresh: refreshGuide })
+      } finally {
+        store.close()
+      }
+      initialized.push({
+        id: space.id,
+        rootDir: paths.rootDir,
+        agentsFile: paths.agentsFile,
+        guideStatus,
+        ...(guideStatus === 'staged-upstream' ? { upstreamFile: paths.agentsUpstreamFile } : {}),
       })
-      initialized.push({ id: space.id, rootDir: paths.rootDir, agentsFile: paths.agentsFile })
     }
     const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
     const skillPath = path.join(pkgRoot, 'skills', 'vibe-memory', 'SKILL.md')
@@ -240,7 +255,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     } else {
       process.stdout.write(`Config: ${resolveSharedConfigPath()}${createdConfig ? ' (created)' : ''}\n`)
       for (const item of initialized) {
-        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n  AGENTS.md: ${item.agentsFile}\n`)
+        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n  AGENTS.md: ${item.agentsFile} (${item.guideStatus})\n`)
+        if (item.upstreamFile) {
+          process.stdout.write(`  Pending upstream merge: ${item.upstreamFile}\n`)
+        }
       }
       if (fs.existsSync(skillPath)) {
         process.stdout.write(`User Skill: ${skillPath}\n`)

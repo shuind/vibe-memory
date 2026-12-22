@@ -88,6 +88,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
     const id = String(agent.id)
     const space = this.getSpace()
     ensureSpaceLayout(this.paths, {
+      store: this.store,
       agentsGuide: buildMaintainerGuide({
         spaceId: space.id,
         spaceLabel: space.label,

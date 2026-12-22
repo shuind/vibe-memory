@@ -4,6 +4,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import {
+  AGENTS_MANAGED_END,
+  AGENTS_MANAGED_START,
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
   MemoryBudgetError,
@@ -12,9 +14,11 @@ import {
   resolveSpaceForCwd,
   resolveSpacePaths,
   restoreSpaceSnapshotFiles,
+  syncAgentsGuideFile,
   writeExportCacheFile,
   writeMemoryTextEnforced,
 } from '../src/storage/space-fs.ts'
+import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 
 const tempDirs: string[] = []
 function makeTempDir(): string {
@@ -88,5 +92,52 @@ describe('space-fs (multi-space, hard budget, snapshots, LRU export cache)', () 
 
     expect(fs.existsSync(f1)).toBe(false)
     expect(fs.existsSync(f2)).toBe(true)
+  })
+
+  it('merges plugin AGENTS.md upgrades with custom rules and stages upstream on inline edits', () => {
+    const root = makeTempDir()
+    const settings = normalizeMemorySettings({ rootDir: root })
+    const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+    ensureSpaceLayout(paths)
+    const store = new MemorySqliteStore(paths.dbFile)
+    try {
+      // 1. Fresh create wraps managed block + custom section.
+      expect(syncAgentsGuideFile(paths, store, '# Guide v1\nCore rule A')).toBe('created')
+      const initial = fs.readFileSync(paths.agentsFile, 'utf8')
+      expect(initial).toContain(AGENTS_MANAGED_START)
+      expect(initial).toContain(AGENTS_MANAGED_END)
+
+      // 2. User adds custom rules below the managed end marker -> plugin upgrade merges deterministically!
+      fs.writeFileSync(paths.agentsFile, `${initial}\n- 我的专属规则：公司项目按泳道分。\n`, 'utf8')
+      expect(syncAgentsGuideFile(paths, store, '# Guide v2\nCore rule A + 溯源原理')).toBe('merged')
+      const merged = fs.readFileSync(paths.agentsFile, 'utf8')
+      expect(merged).toContain('Core rule A + 溯源原理')
+      expect(merged).toContain('我的专属规则：公司项目按泳道分。')
+      expect(fs.existsSync(paths.agentsUpstreamFile)).toBe(false)
+
+      // 3. User edits directly INSIDE the managed block -> plugin never clobbers; stages .meta/AGENTS.upstream.md!
+      fs.writeFileSync(paths.agentsFile, merged.replace('Core rule A + 溯源原理', 'Core rule A (user inline vibe)'), 'utf8')
+      expect(syncAgentsGuideFile(paths, store, '# Guide v3\nCore rule B')).toBe('staged-upstream')
+      expect(fs.readFileSync(paths.agentsFile, 'utf8')).toContain('Core rule A (user inline vibe)')
+      expect(fs.existsSync(paths.agentsUpstreamFile)).toBe(true)
+      expect(fs.readFileSync(paths.agentsUpstreamFile, 'utf8')).toContain('Core rule B')
+
+      // 4. Legacy markerless plugin template auto-migrates with rollback snapshot.
+      const legacyDir = makeTempDir()
+      const legacyPaths = resolveSpacePaths(normalizeMemorySettings({ rootDir: legacyDir }), settings.spaces[0]!)
+      ensureSpaceLayout(legacyPaths)
+      fs.writeFileSync(legacyPaths.agentsFile, '# Vibe Memory · 默认 (default)\n\n## 工具与命令\nold v0.2.0 guide\n', 'utf8')
+      const legacyStore = new MemorySqliteStore(legacyPaths.dbFile)
+      try {
+        expect(syncAgentsGuideFile(legacyPaths, legacyStore, '# Vibe Memory · 默认 (default)\nnew v0.2.2 guide')).toBe('migrated')
+        expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain('new v0.2.2 guide')
+        expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain(AGENTS_MANAGED_START)
+        expect(legacyStore.listSnapshots().length).toBeGreaterThan(0)
+      } finally {
+        legacyStore.close()
+      }
+    } finally {
+      store.close()
+    }
   })
 })
