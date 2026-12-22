@@ -19,7 +19,10 @@ function makeTempDir(): string {
   return dir
 }
 
+let prevDshHome: string | undefined
 afterEach(() => {
+  if (prevDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prevDshHome
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -180,6 +183,8 @@ describe('DSH plugin wiring (zero prompt injection, 2 foreground tools, /memory 
 
   it('registers space workspace in DSH sidebar and auto-adopts any session opened in that space directory', async () => {
     const root = makeTempDir()
+    prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
     const createdWorkspaces: Array<{ path: string; title?: string }> = []
     let adoptedId: string | undefined
 
@@ -241,6 +246,8 @@ describe('DSH plugin wiring (zero prompt injection, 2 foreground tools, /memory 
 
   it('activates cleanly inside a real Cordis Context with preferences, DshMemoryRemote, and agent/created adoption', async () => {
     const root = makeTempDir()
+    prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
     const ctx = new Context()
     const registeredTools: string[] = []
     ctx.provide('tools' as never)

@@ -25,6 +25,8 @@ afterEach(() => {
 describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollback, export)', () => {
   it('runs zero-arg recall, deeprecall via maintainer session, budget enforcement, rollback, and pure-dialogue export', async () => {
     const root = makeTempDir()
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
     const seenPrompts: string[] = []
     let sessionCounter = 1
     let currentSessionId: string | undefined = 'memory-default-1'
@@ -125,6 +127,8 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       expect(runtime.recall().memory).toBe('持久保留的核心记忆')
     } finally {
       await runtime.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
     }
   })
 })
