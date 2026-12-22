@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import type { InvocationDescriptor, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 
-export const MEMORY_REMOTE_PACKAGE = '@shuind/dsh-memory'
+export const MEMORY_REMOTE_PACKAGE = '@shuind/hybrid-memory'
 export const MEMORY_REMOTE_SERVICE = 'dshMemoryRemote'
 
 export const registeredSourceSchema = z.object({

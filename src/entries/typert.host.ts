@@ -12,7 +12,7 @@ export const TYPERT = {
   invocations: buildMemoryRemoteDescriptors(),
   model: {
     services: [{
-      description: 'Inspect and operate @shuind/dsh-memory spaces, pure dialogues, and rollback snapshots.',
+      description: 'Inspect and operate @shuind/hybrid-memory spaces, pure dialogues, and rollback snapshots.',
       summary: 'DSH Memory remote control.',
       tags: [],
       jsDoc: '',

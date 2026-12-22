@@ -1,5 +1,5 @@
 - insert:
     - id: dsh-memory-preferences
-      name: "@shuind/dsh-memory/preferences"
+      name: "@shuind/hybrid-memory/preferences"
     - id: dsh-memory
-      name: "@shuind/dsh-memory"
+      name: "@shuind/hybrid-memory"

@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify, Pack & GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve version & validate tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: invalid package.json version (${VERSION})" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
+            echo "Error: git tag (${GITHUB_REF_NAME}) does not match package.json version (${VERSION})" >&2
+            exit 1
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Typecheck, test, build, and pack check
+        run: |
+          pnpm run check
+          pnpm test
+          pnpm run build
+          pnpm run pack:check
+
+      - name: Pack release tarball
+        id: pack
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release-pack
+          pnpm pack --pack-destination /tmp/release-pack
+          TGZ_NAME="shuind-hybrid-memory-${VERSION}.tgz"
+          TGZ="/tmp/release-pack/${TGZ_NAME}"
+          test -f "${TGZ}"
+          {
+            echo "tgz=${TGZ}"
+            echo "tgz_name=${TGZ_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TGZ: ${{ steps.pack.outputs.tgz }}
+          TGZ_NAME: ${{ steps.pack.outputs.tgz_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TGZ}" --clobber
+          else
+            gh release create "${TAG}" "${TGZ}" --target "${GITHUB_SHA}" --title "${TAG}" --generate-notes
+          fi
