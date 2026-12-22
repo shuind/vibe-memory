@@ -1,4 +1,4 @@
-# @shuind/hybrid-memory
+# @shuind/vibe-memory
 
 面向 DeepSeek Harness（DSH `0.3.0-rc.1`–`0.3.0-rc.4`）的极简跨 Harness 长期记忆插件。
 
@@ -17,14 +17,14 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/shuind/hybrid-memory/releases) 下载对应版本的 `shuind-hybrid-memory-<version>.tgz` 后安装到 DSH：
+从 [GitHub Releases](https://github.com/shuind/vibe-memory/releases) 下载对应版本的 `shuind-vibe-memory-<version>.tgz` 后安装到 DSH：
 
 ```powershell
 # CLI / 默认 profile
-dsh plugin add ./shuind-hybrid-memory-0.1.0.tgz
+dsh plugin add ./shuind-vibe-memory-0.1.1.tgz
 
 # DSH Desktop（Windows）
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-hybrid-memory-0.1.0.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.1.1.tgz
 ```
 
 ## 开发与验证

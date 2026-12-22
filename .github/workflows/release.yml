@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/release-pack
           pnpm pack --pack-destination /tmp/release-pack
-          TGZ_NAME="shuind-hybrid-memory-${VERSION}.tgz"
+          TGZ_NAME="shuind-vibe-memory-${VERSION}.tgz"
           TGZ="/tmp/release-pack/${TGZ_NAME}"
           test -f "${TGZ}"
           {

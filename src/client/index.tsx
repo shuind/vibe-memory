@@ -1,4 +1,4 @@
-/** Minimal DSH Settings UI for @shuind/hybrid-memory over authenticated Typert RPC. */
+/** Minimal DSH Settings UI for @shuind/vibe-memory over authenticated Typert RPC. */
 import { useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
@@ -540,7 +540,7 @@ export function applyMemoryClient(ctx: Context): void {
     slots.inject('plugins.bundle.config', () =>
       slots.register({
         name: 'plugins.bundle.config',
-        key: '@shuind/hybrid-memory',
+        key: '@shuind/vibe-memory',
         locale: NS,
         inject: injected,
       }, MemoryBundleCard),
