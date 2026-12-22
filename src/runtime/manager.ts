@@ -204,19 +204,27 @@ export class MemoryRuntime {
     return handle.driver
   }
 
-  /** Zero-parameter foreground recall(): instant local read of MEMORY.md + paths + live library/ listing + recent dialogues window. */
+  /**
+   * Zero-parameter foreground recall(): instant local read of MEMORY.md + paths + live library/ listing
+   * + same-workspace recent dialogues window (omitted when cwd is unknown or no matching sessions exist).
+   */
   recall(
     cwd?: string,
     spaceId?: string,
-    options?: { recentLimit?: number; excludeSessionId?: string },
+    options?: { recentLimit?: number; allRecent?: boolean; excludeSessionId?: string },
   ): RecallResult {
     const { handle, space } = this.getHandle(spaceId, cwd)
     const memory = readMemoryText(handle.paths)
     const excludeSourceKey = options?.excludeSessionId ? `dsh:${options.excludeSessionId}` : undefined
-    const recentDialogues: RecentDialogueWindowItem[] = handle.store.listRecentWindow({
-      limit: options?.recentLimit ?? 5,
-      ...(excludeSourceKey !== undefined ? { excludeSourceKey } : {}),
-    })
+    const allRecent = options?.allRecent === true
+    const hasCwd = typeof cwd === 'string' && cwd.trim().length > 0
+    const recentDialogues: RecentDialogueWindowItem[] = (!allRecent && !hasCwd)
+      ? []
+      : handle.store.listRecentWindow({
+          limit: options?.recentLimit ?? 3,
+          ...(!allRecent && hasCwd ? { cwdFilter: cwd } : {}),
+          ...(excludeSourceKey !== undefined ? { excludeSourceKey } : {}),
+        })
     return {
       space: space.id,
       label: space.label,

@@ -132,17 +132,25 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
     }
   })
 
-  it('populates recall() recent dialogues window via single-session sync and excludes caller own session', async () => {
+  it('filters recall() recent dialogues window to the same workspace, skips trivial acks, and excludes caller session', async () => {
     const root = makeTempDir()
     const prevDshHome = process.env.DSH_HOME
     process.env.DSH_HOME = path.join(root, 'empty-dsh')
     const settings = normalizeMemorySettings({ rootDir: root, autoMaintain: false })
     const sessions = new Map([
-      ['sess-old', {
-        header: { id: 'sess-old', createdAt: 1_700_000_000_000, cwd: 'C:/work/proj-a', isSeeded: false },
-        title: '旧讨论',
+      ['sess-other-proj', {
+        header: { id: 'sess-other-proj', createdAt: 1_700_000_000_000, cwd: 'C:/work/proj-a', isSeeded: false },
+        title: '别的项目讨论',
         events: [
-          { seq: 0, type: 'user/message', time: 1_700_000_001_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '先查一下旧接口' }] } },
+          { seq: 0, type: 'user/message', time: 1_700_000_001_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '这是别的项目的事' }] } },
+        ],
+      }],
+      ['sess-same-proj', {
+        header: { id: 'sess-same-proj', createdAt: 1_700_000_002_000, cwd: 'C:/work/proj-b', isSeeded: false },
+        title: '同项目之前的讨论',
+        events: [
+          { seq: 0, type: 'user/message', time: 1_700_000_003_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '把接口参数改成按同目录过滤' }] } },
+          { seq: 1, type: 'user/message', time: 1_700_000_004_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] } },
         ],
       }],
       ['sess-caller', {
@@ -171,15 +179,18 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
     })
 
     try {
-      expect(await runtime.syncDshSessionNow('sess-old', 'C:/work/proj-a')).toBe(true)
+      expect(await runtime.syncDshSessionNow('sess-other-proj', 'C:/work/proj-a')).toBe(true)
+      expect(await runtime.syncDshSessionNow('sess-same-proj', 'C:/work/proj-b')).toBe(true)
       expect(await runtime.syncDshSessionNow('sess-caller', 'C:/work/proj-b')).toBe(true)
 
-      const all = runtime.recall('C:/work/proj-b')
-      expect(all.recentDialogues.map(d => d.sourceKey)).toEqual(['dsh:sess-caller', 'dsh:sess-old'])
+      // Same-workspace recall excludes proj-a noise AND excludes caller's own session, and skips trivial "继续".
+      const scoped = runtime.recall('C:/work/proj-b', undefined, { excludeSessionId: 'sess-caller' })
+      expect(scoped.recentDialogues.map(d => d.sourceKey)).toEqual(['dsh:sess-same-proj'])
+      expect(scoped.recentDialogues[0]!.lastUserText).toBe('把接口参数改成按同目录过滤')
 
-      const excludingSelf = runtime.recall('C:/work/proj-b', undefined, { excludeSessionId: 'sess-caller' })
-      expect(excludingSelf.recentDialogues.map(d => d.sourceKey)).toEqual(['dsh:sess-old'])
-      expect(excludingSelf.recentDialogues[0]!.lastUserText).toBe('先查一下旧接口')
+      // Brand-new unrelated directory receives ZERO recent dialogue noise.
+      const clean = runtime.recall('C:/work/brand-new-dir')
+      expect(clean.recentDialogues).toEqual([])
     } finally {
       await runtime.dispose()
       if (prevDshHome === undefined) delete process.env.DSH_HOME

@@ -151,7 +151,7 @@ function printHelp(): void {
     'vibe-memory — Cross-harness Vibe Memory CLI (Node 24 sqlite + zstd)',
     '',
     'User commands:',
-    '  vibe-memory recall [--cwd <dir>] [--space <id>] [--recent 5] [--no-sync] [--json]',
+    '  vibe-memory recall [--cwd <dir>] [--space <id>] [--recent 3] [--all-recent] [--no-sync] [--json]',
     '  vibe-memory deeprecall [query...] [--cwd <dir>] [--space <id>] [--limit <n>] [--no-sync] [--json]',
     '',
     'Maintainer commands:',
@@ -255,13 +255,18 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const memory = readMemoryText(paths)
     const tokens = estimateTokens(memory)
     const libraryFiles = listLibraryFiles(paths)
-    const recentLimit = flagNum(flags, 'recent') ?? 5
+    const recentLimit = flagNum(flags, 'recent') ?? 3
+    const allRecent = flagBool(flags, 'all-recent')
     const noSync = flagBool(flags, 'no-sync')
+    const cwd = flagStr(flags, 'cwd') ?? process.cwd()
     const store = new MemorySqliteStore(paths.dbFile)
     let recentDialogues = [] as ReturnType<MemorySqliteStore['listRecentWindow']>
     try {
       await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
-      recentDialogues = store.listRecentWindow({ limit: recentLimit })
+      recentDialogues = store.listRecentWindow({
+        limit: recentLimit,
+        ...(!allRecent ? { cwdFilter: cwd } : {}),
+      })
     } finally {
       store.close()
     }
@@ -281,7 +286,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (asJson) {
       process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
     } else {
-      const recentBlock = formatRecentDialoguesWindow(recentDialogues)
+      const recentBlock = formatRecentDialoguesWindow(recentDialogues, { scoped: !allRecent })
       process.stdout.write([
         `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
         `MEMORY.md: ${paths.memoryFile}`,

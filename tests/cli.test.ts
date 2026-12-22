@@ -139,7 +139,9 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
         turns: [
           { role: 'user', text: '全走 AGENTS.md 不要注入系统提示词' },
           { role: 'assistant', text: '明白，所有 Harness 统一读 AGENTS.md + CLI。' },
-          { role: 'user', text: '加个窗口 显示最近几条对话' }
+          { role: 'user', text: '加个窗口 显示最近几条对话' },
+          { role: 'assistant', text: '好的，默认同目录过滤。' },
+          { role: 'user', text: 'ok' }
         ]
       }))
     `, 'utf8')
@@ -147,12 +149,22 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
     const runRes = await captureCli(['sources', 'run', 'demo'], env)
     expect(runRes.stdout).toContain('"ingested": 1')
 
-    const recallWithRecent = await captureCli(['recall', '--no-sync'], env)
-    expect(recallWithRecent.stdout).toContain('[Recent Dialogues (last 1 across harnesses)]')
-    expect(recallWithRecent.stdout).toContain('demo:s1')
-    expect(recallWithRecent.stdout).toContain('加个窗口 显示最近几条对话')
+    // Same workspace matches & skips trivial trailing "ok" to show the substantive last user turn.
+    const recallSameCwd = await captureCli(['recall', '--cwd', 'C:/work/vibe-memory/sub', '--no-sync'], env)
+    expect(recallSameCwd.stdout).toContain('[Recent Dialogues (same workspace, last 1)]')
+    expect(recallSameCwd.stdout).toContain('demo:s1')
+    expect(recallSameCwd.stdout).toContain('加个窗口 显示最近几条对话')
 
-    const recallNoRecent = await captureCli(['recall', '--recent', '0', '--no-sync'], env)
+    // Unrelated workspace gets ZERO unrelated recent dialogues.
+    const recallOtherCwd = await captureCli(['recall', '--cwd', 'C:/work/unrelated-project', '--no-sync'], env)
+    expect(recallOtherCwd.stdout).not.toContain('[Recent Dialogues')
+
+    // Explicit --all-recent still surfaces cross-directory sessions on demand.
+    const recallAllRecent = await captureCli(['recall', '--cwd', 'C:/work/unrelated-project', '--all-recent', '--no-sync'], env)
+    expect(recallAllRecent.stdout).toContain('[Recent Dialogues (last 1 across harnesses)]')
+    expect(recallAllRecent.stdout).toContain('demo:s1')
+
+    const recallNoRecent = await captureCli(['recall', '--cwd', 'C:/work/vibe-memory', '--recent', '0', '--no-sync'], env)
     expect(recallNoRecent.stdout).not.toContain('[Recent Dialogues')
 
     const deepRes = await captureCli(['deeprecall', 'AGENTS.md'], env)

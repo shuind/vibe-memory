@@ -75,7 +75,7 @@ async function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 40
 export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefinition[] {
   const recallTool = defineTool({
     name: 'recall',
-    description: 'Recall the user\'s current bounded memory (MEMORY.md), the live library/ file list, and a sliding window of the most recent cross-harness dialogues. Call this with no arguments when prior experience, taste, collaboration boundaries, or recent activity may help.',
+    description: 'Recall the user\'s current bounded memory (MEMORY.md), the live library/ file list, and recent cross-harness dialogues from the same workspace (omitted when none match). Call this with no arguments when prior experience, taste, collaboration boundaries, or recent activity may help.',
     parameters: {},
     output: {
       schema: {

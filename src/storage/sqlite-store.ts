@@ -1,5 +1,6 @@
 /** Single-file SQLite store with Node 24 native zstd per-row pure-dialogue compression. */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
@@ -71,9 +72,15 @@ function formatLocalStamp(ms: number): string {
 }
 
 /** Render the zero-token real-time recent dialogues sliding window for recall(). */
-export function formatRecentDialoguesWindow(items: readonly RecentDialogueWindowItem[]): string {
+export function formatRecentDialoguesWindow(
+  items: readonly RecentDialogueWindowItem[],
+  options?: { scoped?: boolean },
+): string {
   if (items.length === 0) return ''
-  const lines = [`[Recent Dialogues (last ${items.length} across harnesses)]`]
+  const heading = options?.scoped === false
+    ? `[Recent Dialogues (last ${items.length} across harnesses)]`
+    : `[Recent Dialogues (same workspace, last ${items.length})]`
+  const lines = [heading]
   for (const item of items) {
     const stamp = formatLocalStamp(item.updatedAt)
     const dir = compactCwd(item.cwd)
@@ -95,6 +102,50 @@ export function formatRecentDialoguesWindow(items: readonly RecentDialogueWindow
     lines.push(`- ${head} | ${detail}`)
   }
   return lines.join('\n')
+}
+
+function normalizeCwdKey(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const resolved = path.resolve(trimmed).replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isBroadContainerDir(norm: string): boolean {
+  if (!norm || norm === '/' || /^[a-z]:$/i.test(norm)) return true
+  const home = normalizeCwdKey(os.homedir())
+  if (norm === home) return true
+  const desktop = normalizeCwdKey(path.join(os.homedir(), 'Desktop'))
+  if (norm === desktop) return true
+  return false
+}
+
+/** True when `itemCwd` belongs to the same workspace/project as `targetCwd` (without matching broad home/Desktop parents). */
+export function isSameWorkspaceCwd(itemCwd: string, targetCwd: string): boolean {
+  const a = normalizeCwdKey(itemCwd)
+  const b = normalizeCwdKey(targetCwd)
+  if (!a || !b) return false
+  if (a === b) return true
+  if (!isBroadContainerDir(b) && a.startsWith(`${b}/`)) return true
+  if (!isBroadContainerDir(a) && b.startsWith(`${a}/`)) return true
+  return false
+}
+
+const TRIVIAL_ACK_RE = /^(?:ok|okay|yes|no|y|n|\d+|go|done|next|sure|好|好的|行|行吧|可|可以|继续|改|嗯|哦|是|对|不是|明白|了解|收到|谢谢|你装|你切)[.。!！?？]*$/i
+
+function pickSubstantiveLastUserText(turns: readonly DialogueTurn[], maxChars: number): string {
+  let fallback = ''
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i]!.role !== 'user') continue
+    const cleaned = turns[i]!.text.replace(/\s+/g, ' ').trim()
+    if (cleaned.length === 0) continue
+    const clipped = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+    if (!fallback) fallback = clipped
+    if (cleaned.length >= 4 && !TRIVIAL_ACK_RE.test(cleaned)) {
+      return clipped
+    }
+  }
+  return fallback
 }
 
 function compressJson(value: unknown): Buffer {
@@ -345,47 +396,43 @@ export class MemorySqliteStore {
   }
 
   /**
-   * Return the most recent dialogues across all harnesses with the latest user turn snippet,
-   * decompressing only the top `limit` rows (<1ms) for zero-token real-time recall() context.
+   * Return the most recent dialogues across all harnesses with the latest substantive user turn,
+   * optionally filtered to the same workspace directory (`cwdFilter`) to prevent unrelated noise.
    */
   listRecentWindow(options?: {
     limit?: number
+    cwdFilter?: string
     excludeSourceKey?: string
     maxLastUserChars?: number
   }): RecentDialogueWindowItem[] {
-    const limit = Math.max(0, Math.min(options?.limit ?? 5, 20))
+    const limit = Math.max(0, Math.min(options?.limit ?? 3, 20))
     if (limit === 0) return []
     const maxChars = Math.max(20, Math.min(options?.maxLastUserChars ?? 80, 300))
-    const fetchLimit = options?.excludeSourceKey ? limit + 1 : limit
-    const rows = this.db.prepare(`
+    const cwdFilter = options?.cwdFilter?.trim() || undefined
+
+    const stmt = this.db.prepare(`
       SELECT source_key, harness, title, cwd, updated_at, turn_count, turns_zstd
       FROM dialogues
       ORDER BY updated_at DESC
-      LIMIT ?
-    `).all(fetchLimit) as Array<Record<string, unknown>>
+    `)
 
     const items: RecentDialogueWindowItem[] = []
-    for (const row of rows) {
+    for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
       const sourceKey = String(row.source_key)
       if (options?.excludeSourceKey && sourceKey === options.excludeSourceKey) continue
+      const rowCwd = String(row.cwd ?? '')
+      if (cwdFilter !== undefined && !isSameWorkspaceCwd(rowCwd, cwdFilter)) continue
+
       let lastUserText = ''
       try {
         const turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
-        for (let i = turns.length - 1; i >= 0; i--) {
-          if (turns[i]!.role === 'user') {
-            const cleaned = turns[i]!.text.replace(/\s+/g, ' ').trim()
-            if (cleaned.length > 0) {
-              lastUserText = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
-              break
-            }
-          }
-        }
+        lastUserText = pickSubstantiveLastUserText(turns, maxChars)
       } catch {}
       items.push({
         sourceKey,
         harness: String(row.harness),
         title: String(row.title ?? ''),
-        cwd: String(row.cwd ?? ''),
+        cwd: rowCwd,
         updatedAt: Number(row.updated_at ?? 0),
         turnCount: Number(row.turn_count ?? 0),
         lastUserText,

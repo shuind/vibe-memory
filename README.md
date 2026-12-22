@@ -25,7 +25,7 @@
       └── sources/*.mjs  # 维护者自行探索并编写的外部 Harness 提取脚本
   ```
 - **统一 CLI（`vibe-memory`，相当于记忆库的 `git`）**：零常驻进程、零外部依赖，让任意 Harness 自己的普通 Session 用原生 Shell 就能当使用者或维护者：
-  - 使用者：`vibe-memory recall [--cwd ...] [--recent 5]`（吐出 `MEMORY.md`、`library/` 实时清单与最近 5 条跨 Harness 对话滑动窗口，带短冷却增量同步）、`vibe-memory deeprecall [query]`
+  - 使用者：`vibe-memory recall [--cwd ...] [--recent 3] [--all-recent]`（吐出 `MEMORY.md`、`library/` 实时清单与同项目目录最近 3 条跨 Harness 对话滑动窗口，带短冷却增量同步，无同目录会话时零噪音）、`vibe-memory deeprecall [query]`
   - 维护者：`vibe-memory write-brief`、`vibe-memory dialogues sync|list|search|read|mark-reviewed|export`（内置 DSH v4 磁盘只读同步，不开 DSH 也能同步最新 DSH 对话）、`vibe-memory sources ...`、`vibe-memory snapshots ...`
 - **任意 Harness 如何成为维护者**：用任意 Harness（DSH、Codex、Claude Code、Antigravity、Pi、Cursor 等）直接打开记忆空间目录即可——它原生读取 `AGENTS.md`，用常规文件工具维护 `library/`/`archive/`，用 `vibe-memory` CLI 操作 zstd 纯对话库与限容写 `MEMORY.md`。
 - **任意 Harness 如何成为使用者**：
