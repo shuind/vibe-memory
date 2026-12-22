@@ -17,22 +17,43 @@ function readCallerCwd(exec: { agent?: unknown }): string | undefined {
   return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
 }
 
-function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 4000): string | undefined {
-  type EventLike = { type?: string; data?: { message?: { content?: unknown; source?: { kind?: unknown } } } }
-  const agent = exec.agent as {
+async function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 4000): Promise<string | undefined> {
+  type EventLike = {
+    type?: string
+    data?: {
+      message?: { content?: unknown; source?: { kind?: unknown } }
+      content?: unknown
+      source?: { kind?: unknown }
+    }
+  }
+  const session = (exec.agent as {
     session?: {
+      readEvents?: (fromSeq?: number) => Promise<readonly EventLike[]>
+      snapshotEvents?: (fromSeq?: number) => readonly EventLike[]
       events?: readonly EventLike[]
     }
-  } | undefined
-  const events = agent?.session?.events
-  if (!Array.isArray(events) || events.length === 0) return undefined
+  } | undefined)?.session
+  if (session === undefined) return undefined
+
+  let events: readonly EventLike[] = []
+  if (typeof session.readEvents === 'function') {
+    try { events = await session.readEvents() } catch {}
+  }
+  if (events.length === 0 && typeof session.snapshotEvents === 'function') {
+    try { events = session.snapshotEvents() } catch {}
+  }
+  if (events.length === 0 && Array.isArray(session.events)) {
+    events = session.events
+  }
+  if (events.length === 0) return undefined
 
   const lines: string[] = []
-  for (const ev of events.slice(-24)) {
+  for (const ev of events.slice(-32)) {
     if (ev.type === 'user/message') {
-      const kind = ev.data?.message?.source?.kind
+      const msg = ev.data?.message !== undefined && typeof ev.data.message === 'object' ? ev.data.message : ev.data
+      const kind = msg?.source?.kind
       if (kind !== undefined && kind !== 'user' && kind !== 'human') continue
-      const text = extractTextBlocks(ev.data?.message?.content)
+      const text = extractTextBlocks(msg?.content)
       if (text) lines.push(`User: ${text}`)
     } else if (ev.type === 'assistant/message') {
       const text = extractTextBlocks(ev.data?.message?.content)
@@ -62,6 +83,7 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
           rootDir: { type: 'string', required: true },
           memoryFile: { type: 'string', required: true },
           libraryDir: { type: 'string', required: true },
+          libraryFiles: { type: 'array', items: { type: 'string' }, required: true },
           archiveDir: { type: 'string', required: true },
         },
       },
@@ -70,7 +92,9 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         text: [
           `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
           `MEMORY.md: ${value.memoryFile}`,
-          `library/: ${value.libraryDir}`,
+          value.libraryFiles.length > 0
+            ? `library/: ${value.libraryDir} (${value.libraryFiles.join(', ')})`
+            : `library/: ${value.libraryDir} (empty)`,
           ``,
           value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
         ].join('\n'),
@@ -114,7 +138,7 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
     async execute(args, exec) {
       const cwd = readCallerCwd(exec)
       const query = typeof args.query === 'string' && args.query.trim().length > 0 ? args.query.trim() : undefined
-      const callerRecentDialogue = readCallerRecentDialogue(exec)
+      const callerRecentDialogue = await readCallerRecentDialogue(exec)
       return runtime.deepRecall({
         ...(cwd !== undefined ? { cwd } : {}),
         ...(query !== undefined ? { query } : {}),

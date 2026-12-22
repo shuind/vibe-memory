@@ -116,6 +116,27 @@ export function resolveSafeSpacePath(rootDir: string, relPath: string): string {
   return resolved
 }
 
+/** List relative POSIX file paths inside `library/` (sorted, bounded for concise recall() signposts). */
+export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
+  const results: string[] = []
+  const walk = (absDir: string, prefix: string): void => {
+    if (!fs.existsSync(absDir) || results.length >= maxItems) return
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      const abs = path.join(absDir, entry.name)
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        walk(abs, rel)
+      } else if (entry.isFile()) {
+        results.push(rel)
+        if (results.length >= maxItems) return
+      }
+    }
+  }
+  walk(paths.libraryDir, '')
+  return results.sort()
+}
+
 /** Collect all user-facing memory files (MEMORY.md, library/**, archive/**) as relative POSIX paths. */
 export function listSpaceContentFiles(paths: SpacePaths): string[] {
   const results: string[] = []

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { buildMaintainerTools } from '../src/agent/maintainer-tools.ts'
 import type { MaintainerDriver, MaintainerTurnRequest, MaintainerTurnResponse } from '../src/agent/session-maintainer.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
+import { buildForegroundMemoryTools } from '../src/runtime/foreground-tools.ts'
 import { MemoryRuntime } from '../src/runtime/manager.ts'
 import { MemoryBudgetError } from '../src/storage/space-fs.ts'
 
@@ -81,9 +82,31 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       expect(seenPrompts).toHaveLength(1)
       expect(seenPrompts[0]).toContain('帮我把订单服务跑起来')
 
-      // 3. Subsequent recall() sees updated MEMORY.md immediately.
+      // 3. Subsequent recall() sees updated MEMORY.md and auto-listed libraryFiles immediately.
       const r1 = runtime.recall()
       expect(r1.memory).toContain('devctl')
+      expect(r1.libraryFiles).toEqual(['company.md'])
+
+      // 3b. Foreground deeprecall tool reads caller recent dialogue via async DSH v4 session.readEvents().
+      const fgTools = buildForegroundMemoryTools(runtime)
+      const deepTool = fgTools.find(t => t.name === 'deeprecall')!
+      await deepTool.execute({}, {
+        agent: {
+          session: {
+            header: { cwd: 'C:/work/order' },
+            async readEvents() {
+              return [
+                {
+                  seq: 0,
+                  type: 'user/message',
+                  data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '订单泳道怎么绑定？' }] },
+                },
+              ]
+            },
+          },
+        },
+      } as never)
+      expect(seenPrompts[seenPrompts.length - 1]).toContain('订单泳道怎么绑定？')
 
       // 4. Hard budget enforced on manual save as well.
       expect(() => runtime.saveMemoryManual('default', '超长记忆内容'.repeat(300))).toThrow(MemoryBudgetError)

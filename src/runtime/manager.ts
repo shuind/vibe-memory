@@ -14,6 +14,7 @@ import path from 'node:path'
 import {
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
+  listLibraryFiles,
   readMemoryText,
   resolveSpaceForCwd,
   resolveSpacePaths,
@@ -40,6 +41,7 @@ export interface RecallResult {
   readonly rootDir: string
   readonly memoryFile: string
   readonly libraryDir: string
+  readonly libraryFiles: string[]
   readonly archiveDir: string
 }
 
@@ -181,7 +183,7 @@ export class MemoryRuntime {
     return handle.driver
   }
 
-  /** Zero-parameter foreground recall(): instant local read of MEMORY.md + paths. */
+  /** Zero-parameter foreground recall(): instant local read of MEMORY.md + paths + live library/ listing. */
   recall(cwd?: string, spaceId?: string): RecallResult {
     const { handle, space } = this.getHandle(spaceId, cwd)
     const memory = readMemoryText(handle.paths)
@@ -194,6 +196,7 @@ export class MemoryRuntime {
       rootDir: handle.paths.rootDir,
       memoryFile: handle.paths.memoryFile,
       libraryDir: handle.paths.libraryDir,
+      libraryFiles: listLibraryFiles(handle.paths),
       archiveDir: handle.paths.archiveDir,
     }
   }
