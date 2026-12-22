@@ -127,23 +127,33 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
     expect(recallRes.stdout).toContain('第一性：极简、高可用')
     expect(recallRes.stdout).toContain('工程建模.md')
 
-    // 4. Register & run external source, search via deeprecall (Way A) & dialogues read.
+    // 4. Register external source -> recall auto-syncs & surfaces the live Recent Dialogues sliding window!
     const srcScript = path.join(memRoot, 'default', '.meta', 'sources', 'demo.mjs')
     fs.writeFileSync(srcScript, `
       console.log(JSON.stringify({
         sessionId: 's1',
         title: '任意 Harness 架构讨论',
+        cwd: 'C:/work/vibe-memory',
         updatedAt: 1700000009000,
         watermark: 'v1',
         turns: [
           { role: 'user', text: '全走 AGENTS.md 不要注入系统提示词' },
-          { role: 'assistant', text: '明白，所有 Harness 统一读 AGENTS.md + CLI。' }
+          { role: 'assistant', text: '明白，所有 Harness 统一读 AGENTS.md + CLI。' },
+          { role: 'user', text: '加个窗口 显示最近几条对话' }
         ]
       }))
     `, 'utf8')
     await captureCli(['sources', 'register', 'demo', '.meta/sources/demo.mjs'], env)
     const runRes = await captureCli(['sources', 'run', 'demo'], env)
     expect(runRes.stdout).toContain('"ingested": 1')
+
+    const recallWithRecent = await captureCli(['recall', '--no-sync'], env)
+    expect(recallWithRecent.stdout).toContain('[Recent Dialogues (last 1 across harnesses)]')
+    expect(recallWithRecent.stdout).toContain('demo:s1')
+    expect(recallWithRecent.stdout).toContain('加个窗口 显示最近几条对话')
+
+    const recallNoRecent = await captureCli(['recall', '--recent', '0', '--no-sync'], env)
+    expect(recallNoRecent.stdout).not.toContain('[Recent Dialogues')
 
     const deepRes = await captureCli(['deeprecall', 'AGENTS.md'], env)
     expect(deepRes.stdout).toContain('demo:s1')

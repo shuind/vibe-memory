@@ -176,3 +176,42 @@ export async function syncDshSessions(
 
   return { scanned, ingested, skipped, errors }
 }
+
+/** Incrementally sync a single DSH session by ID (used on turn-end idle debounce for zero-token real-time freshness). */
+export async function syncSingleDshSession(
+  sessionQuery: SessionQueryLike,
+  store: MemorySqliteStore,
+  sessionId: SessionId,
+  options?: {
+    spaceCwdMatcher?: (cwd: string | undefined) => boolean
+    signal?: AbortSignal
+  },
+): Promise<{ ingested: boolean; skipped: boolean }> {
+  const idStr = String(sessionId)
+  if (store.isSessionExcluded(idStr)) return { ingested: false, skipped: true }
+  const snapshot = await sessionQuery.readSession(sessionId)
+  const header = snapshot.session
+  if (header.origin === 'subagent') return { ingested: false, skipped: true }
+  if (options?.spaceCwdMatcher !== undefined && !options.spaceCwdMatcher(header.cwd)) {
+    return { ingested: false, skipped: true }
+  }
+  const lastSeq = snapshot.events.length > 0
+    ? Number(snapshot.events[snapshot.events.length - 1]!.seq)
+    : -1
+  const watermark = `dsh2:${lastSeq}:${snapshot.events.length}`
+  const sourceKey = `dsh:${idStr}`
+  if (store.getWatermark(sourceKey) === watermark) {
+    return { ingested: false, skipped: true }
+  }
+
+  let title: string | undefined
+  if (typeof sessionQuery.readTitle === 'function') {
+    try {
+      title = (await sessionQuery.readTitle(sessionId, options?.signal))?.title
+    } catch {}
+  }
+  const doc = projectDshEventsToDialogue(header, snapshot.events, title)
+  if (doc.turns.length === 0) return { ingested: false, skipped: true }
+  const res = store.upsertDialogue({ doc, watermark })
+  return { ingested: res.changed, skipped: !res.changed }
+}

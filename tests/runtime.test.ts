@@ -131,4 +131,59 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       else process.env.DSH_HOME = prevDshHome
     }
   })
+
+  it('populates recall() recent dialogues window via single-session sync and excludes caller own session', async () => {
+    const root = makeTempDir()
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
+    const settings = normalizeMemorySettings({ rootDir: root, autoMaintain: false })
+    const sessions = new Map([
+      ['sess-old', {
+        header: { id: 'sess-old', createdAt: 1_700_000_000_000, cwd: 'C:/work/proj-a', isSeeded: false },
+        title: '旧讨论',
+        events: [
+          { seq: 0, type: 'user/message', time: 1_700_000_001_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '先查一下旧接口' }] } },
+        ],
+      }],
+      ['sess-caller', {
+        header: { id: 'sess-caller', createdAt: 1_700_000_005_000, cwd: 'C:/work/proj-b', isSeeded: false },
+        title: '当前会话',
+        events: [
+          { seq: 0, type: 'user/message', time: 1_700_000_006_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '这是当前正在聊的会话' }] } },
+        ],
+      }],
+    ])
+
+    const runtime = new MemoryRuntime({
+      getSettings: () => settings,
+      getSessionQuery: () => ({
+        async listSessions() {
+          return [...sessions.values()].map(s => ({ header: s.header as never, live: true, persisted: true }))
+        },
+        async readSession(id) {
+          const entry = sessions.get(String(id))!
+          return { session: entry.header as never, inheritedEventCount: 0 as never, events: entry.events as never }
+        },
+        async readTitle(id) {
+          return { title: sessions.get(String(id))?.title }
+        },
+      }),
+    })
+
+    try {
+      expect(await runtime.syncDshSessionNow('sess-old', 'C:/work/proj-a')).toBe(true)
+      expect(await runtime.syncDshSessionNow('sess-caller', 'C:/work/proj-b')).toBe(true)
+
+      const all = runtime.recall('C:/work/proj-b')
+      expect(all.recentDialogues.map(d => d.sourceKey)).toEqual(['dsh:sess-caller', 'dsh:sess-old'])
+
+      const excludingSelf = runtime.recall('C:/work/proj-b', undefined, { excludeSessionId: 'sess-caller' })
+      expect(excludingSelf.recentDialogues.map(d => d.sourceKey)).toEqual(['dsh:sess-old'])
+      expect(excludingSelf.recentDialogues[0]!.lastUserText).toBe('先查一下旧接口')
+    } finally {
+      await runtime.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
+  })
 })

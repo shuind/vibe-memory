@@ -27,9 +27,10 @@ import {
   formatPureDialogueText,
   MemorySqliteStore,
   type DialogueSearchHit,
+  type RecentDialogueWindowItem,
 } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
-import { projectDshEventsToDialogue, type SessionQueryLike } from '../sync/dsh-dialogue.ts'
+import { projectDshEventsToDialogue, syncSingleDshSession, type SessionQueryLike } from '../sync/dsh-dialogue.ts'
 import { syncSpaceDialogues, type SpaceSyncSummary } from '../sync/sync-service.ts'
 
 export interface RecallResult {
@@ -43,6 +44,15 @@ export interface RecallResult {
   readonly libraryDir: string
   readonly libraryFiles: string[]
   readonly archiveDir: string
+  readonly recentDialogues: Array<{
+    sourceKey: string
+    harness: string
+    title: string
+    cwd: string
+    updatedAt: number
+    turnCount: number
+    lastUserText: string
+  }>
 }
 
 export interface DeepRecallResult {
@@ -72,6 +82,9 @@ export type MaintainerFactory = (options: {
 
 const KV_LAST_AUTO_MAINTAIN_AT = 'last_auto_maintain_at'
 const KV_MEMORY_INITIALIZED = 'memory_initialized'
+const KV_LAST_QUICK_SYNC_AT = 'last_quick_sync_at'
+const DEFAULT_QUICK_SYNC_COOLDOWN_MS = 15_000
+const DEFAULT_QUICK_SYNC_TIMEOUT_MS = 2_500
 
 interface SpaceHandle {
   readonly id: string
@@ -90,6 +103,7 @@ export class MemoryRuntime {
   private readonly getSessionQuery: () => SessionQueryLike | undefined
   private readonly createMaintainer: MaintainerFactory
   private readonly handles = new Map<string, SpaceHandle>()
+  private readonly sessionSyncTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private timer: ReturnType<typeof setInterval> | undefined
   private schedulerBusy = false
   private disposed = false
@@ -190,10 +204,19 @@ export class MemoryRuntime {
     return handle.driver
   }
 
-  /** Zero-parameter foreground recall(): instant local read of MEMORY.md + paths + live library/ listing. */
-  recall(cwd?: string, spaceId?: string): RecallResult {
+  /** Zero-parameter foreground recall(): instant local read of MEMORY.md + paths + live library/ listing + recent dialogues window. */
+  recall(
+    cwd?: string,
+    spaceId?: string,
+    options?: { recentLimit?: number; excludeSessionId?: string },
+  ): RecallResult {
     const { handle, space } = this.getHandle(spaceId, cwd)
     const memory = readMemoryText(handle.paths)
+    const excludeSourceKey = options?.excludeSessionId ? `dsh:${options.excludeSessionId}` : undefined
+    const recentDialogues: RecentDialogueWindowItem[] = handle.store.listRecentWindow({
+      limit: options?.recentLimit ?? 5,
+      ...(excludeSourceKey !== undefined ? { excludeSourceKey } : {}),
+    })
     return {
       space: space.id,
       label: space.label,
@@ -205,7 +228,85 @@ export class MemoryRuntime {
       libraryDir: handle.paths.libraryDir,
       libraryFiles: listLibraryFiles(handle.paths),
       archiveDir: handle.paths.archiveDir,
+      recentDialogues: recentDialogues.map(d => ({ ...d })),
     }
+  }
+
+  /** Cooldown-gated, time-bounded incremental sync so recall() stays fresh without stalling. */
+  async syncSpaceIfStale(
+    spaceId?: string,
+    options?: { cwd?: string; cooldownMs?: number; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    const { handle, space } = this.getHandle(spaceId, options?.cwd)
+    const cooldownMs = options?.cooldownMs ?? DEFAULT_QUICK_SYNC_COOLDOWN_MS
+    const lastQuick = Number(handle.store.getKv(KV_LAST_QUICK_SYNC_AT) ?? 0) || 0
+    if (Date.now() - lastQuick < cooldownMs) return false
+    handle.store.setKv(KV_LAST_QUICK_SYNC_AT, String(Date.now()))
+
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_QUICK_SYNC_TIMEOUT_MS
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), timeoutMs)
+    const onParentAbort = () => ac.abort()
+    options?.signal?.addEventListener('abort', onParentAbort, { once: true })
+    try {
+      await this.syncSpace(space.id, ac.signal)
+      return true
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+      options?.signal?.removeEventListener('abort', onParentAbort)
+    }
+  }
+
+  /** Fresh recall(): opportunistic cooldown-gated incremental sync + instant recall() with recent window. */
+  async recallFresh(options?: {
+    cwd?: string
+    spaceId?: string
+    recentLimit?: number
+    excludeSessionId?: string
+    signal?: AbortSignal
+  }): Promise<RecallResult> {
+    await this.syncSpaceIfStale(options?.spaceId, {
+      ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    }).catch(() => {})
+    return this.recall(options?.cwd, options?.spaceId, {
+      ...(options?.recentLimit !== undefined ? { recentLimit: options.recentLimit } : {}),
+      ...(options?.excludeSessionId !== undefined ? { excludeSessionId: options.excludeSessionId } : {}),
+    })
+  }
+
+  /** Debounced per-session sync when a DSH agent finishes a turn (`agent/status` -> `idle`). */
+  scheduleSessionSync(agent: Agent, debounceMs = 2_000): void {
+    if (this.disposed) return
+    const header = (agent as unknown as {
+      session?: { header?: { cwd?: unknown; origin?: unknown } }
+    }).session?.header
+    if (header?.origin === 'subagent') return
+    const sessionId = String(agent.id)
+    const cwd = typeof header?.cwd === 'string' && header.cwd.length > 0 ? header.cwd : undefined
+    const existing = this.sessionSyncTimers.get(sessionId)
+    if (existing !== undefined) clearTimeout(existing)
+    const t = setTimeout(() => {
+      this.sessionSyncTimers.delete(sessionId)
+      if (this.disposed) return
+      void this.syncDshSessionNow(sessionId, cwd).catch(() => {})
+    }, Math.max(0, debounceMs))
+    if (typeof (t as { unref?: () => void }).unref === 'function') {
+      (t as { unref: () => void }).unref()
+    }
+    this.sessionSyncTimers.set(sessionId, t)
+  }
+
+  async syncDshSessionNow(sessionId: string, cwd?: string): Promise<boolean> {
+    const sessionQuery = this.getSessionQuery()
+    if (sessionQuery === undefined) return false
+    const { handle, space, settings } = this.getHandle(undefined, cwd)
+    const res = await syncSingleDshSession(sessionQuery, handle.store, sessionId as SessionId, {
+      spaceCwdMatcher: c => resolveSpaceForCwd(settings, c).id === space.id,
+    })
+    return res.ingested
   }
 
   /** Delegate deep recall to the space's Maintenance DSH Session. */
@@ -559,6 +660,8 @@ export class MemoryRuntime {
       clearInterval(this.timer)
       this.timer = undefined
     }
+    for (const t of this.sessionSyncTimers.values()) clearTimeout(t)
+    this.sessionSyncTimers.clear()
     const entries = [...this.handles.values()]
     this.handles.clear()
     for (const h of entries) {

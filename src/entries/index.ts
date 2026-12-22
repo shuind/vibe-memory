@@ -100,15 +100,23 @@ export function apply(ctx: Context): void {
           }
         }
       }
-      const off = typeof subCtx.on === 'function'
+      const offCreated = typeof subCtx.on === 'function'
         ? subCtx.on('agent/created', ({ agent }) => {
             if (agent !== null && typeof agent === 'object') {
               try { runtime.adoptIfMaintainerAgent(agent) } catch {}
             }
           })
         : undefined
+      const offStatus = typeof subCtx.on === 'function'
+        ? subCtx.on('agent/status', ({ agent, status }) => {
+            if (status === 'idle' && agent !== null && typeof agent === 'object') {
+              try { runtime.scheduleSessionSync(agent) } catch {}
+            }
+          })
+        : undefined
       return () => {
-        off?.()
+        offCreated?.()
+        offStatus?.()
         agentsCtx = undefined
       }
     })

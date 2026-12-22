@@ -25,7 +25,11 @@ import {
   writeExportCacheFile,
   writeMemoryTextEnforced,
 } from '../storage/space-fs.ts'
-import { formatPureDialogueText, MemorySqliteStore } from '../storage/sqlite-store.ts'
+import {
+  formatPureDialogueText,
+  formatRecentDialoguesWindow,
+  MemorySqliteStore,
+} from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import { runRegisteredSourceScript } from '../sync/script-runner.ts'
 import { syncSpaceDialogues } from '../sync/sync-service.ts'
@@ -110,13 +114,45 @@ function resolveSpaceAndPaths(flags: Map<string, string | boolean>) {
   return { settings, space, paths }
 }
 
+const KV_LAST_QUICK_SYNC_AT = 'last_quick_sync_at'
+const CLI_QUICK_SYNC_COOLDOWN_MS = 15_000
+const CLI_QUICK_SYNC_TIMEOUT_MS = 3_000
+
+async function maybeQuickSync(
+  settings: ReturnType<typeof loadStandaloneSettings>,
+  space: ReturnType<typeof resolveSpaceForCwd>,
+  spaceDir: string,
+  store: MemorySqliteStore,
+  skip: boolean,
+): Promise<void> {
+  if (skip) return
+  const lastQuick = Number(store.getKv(KV_LAST_QUICK_SYNC_AT) ?? 0) || 0
+  if (Date.now() - lastQuick < CLI_QUICK_SYNC_COOLDOWN_MS) return
+  store.setKv(KV_LAST_QUICK_SYNC_AT, String(Date.now()))
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), CLI_QUICK_SYNC_TIMEOUT_MS)
+  try {
+    await syncSpaceDialogues({
+      settings,
+      space,
+      spaceDir,
+      store,
+      signal: ac.signal,
+    })
+  } catch {
+    // Non-fatal: recall/deeprecall must still return local memory cleanly.
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function printHelp(): void {
   process.stdout.write([
     'vibe-memory — Cross-harness Vibe Memory CLI (Node 24 sqlite + zstd)',
     '',
     'User commands:',
-    '  vibe-memory recall [--cwd <dir>] [--space <id>] [--json]',
-    '  vibe-memory deeprecall [query...] [--cwd <dir>] [--space <id>] [--limit <n>] [--json]',
+    '  vibe-memory recall [--cwd <dir>] [--space <id>] [--recent 5] [--no-sync] [--json]',
+    '  vibe-memory deeprecall [query...] [--cwd <dir>] [--space <id>] [--limit <n>] [--no-sync] [--json]',
     '',
     'Maintainer commands:',
     '  vibe-memory init [--space <id>] [--refresh-guide]',
@@ -219,6 +255,16 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const memory = readMemoryText(paths)
     const tokens = estimateTokens(memory)
     const libraryFiles = listLibraryFiles(paths)
+    const recentLimit = flagNum(flags, 'recent') ?? 5
+    const noSync = flagBool(flags, 'no-sync')
+    const store = new MemorySqliteStore(paths.dbFile)
+    let recentDialogues = [] as ReturnType<MemorySqliteStore['listRecentWindow']>
+    try {
+      await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
+      recentDialogues = store.listRecentWindow({ limit: recentLimit })
+    } finally {
+      store.close()
+    }
     const payload = {
       space: space.id,
       label: space.label,
@@ -230,10 +276,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       libraryDir: paths.libraryDir,
       libraryFiles,
       archiveDir: paths.archiveDir,
+      recentDialogues,
     }
     if (asJson) {
       process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
     } else {
+      const recentBlock = formatRecentDialoguesWindow(recentDialogues)
       process.stdout.write([
         `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
         `MEMORY.md: ${paths.memoryFile}`,
@@ -243,6 +291,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         `archive/: ${paths.archiveDir}`,
         '',
         memory.trim().length > 0 ? memory : '(MEMORY.md is currently empty.)',
+        ...(recentBlock ? ['', recentBlock] : []),
         '',
       ].join('\n'))
     }
@@ -251,14 +300,16 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (cmd === 'deeprecall') {
     // Way A (harness-native deep recall, zero extra auth/subprocesses):
-    // Surface MEMORY.md, library/ file listing, and matching compressed-dialogue hits so the
-    // calling harness's own agent/subagent can inspect library/, archive/, or read full turns.
+    // Opportunistically quick-sync with short cooldown, then surface MEMORY.md, library/ listing,
+    // and matching compressed-dialogue hits so the calling harness's own agent/subagent can dig deeper.
     const query = positionals.slice(1).join(' ').trim()
     const limit = flagNum(flags, 'limit') ?? 12
+    const noSync = flagBool(flags, 'no-sync')
     const memory = readMemoryText(paths)
     const libraryFiles = listLibraryFiles(paths)
     const store = new MemorySqliteStore(paths.dbFile)
     try {
+      await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
       const hits = query.length > 0
         ? store.searchDialogues(query, { limit })
         : store.listDialogues({ limit }).map(m => ({ ...m, snippet: m.title }))

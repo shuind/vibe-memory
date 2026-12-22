@@ -9,12 +9,19 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { MemoryRuntime } from './manager.ts'
+import { formatRecentDialoguesWindow } from '../storage/sqlite-store.ts'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 
 function readCallerCwd(exec: { agent?: unknown }): string | undefined {
   const agent = exec.agent as { session?: { header?: { cwd?: unknown } } } | undefined
   const cwd = agent?.session?.header?.cwd
   return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
+}
+
+function readCallerSessionId(exec: { agent?: unknown }): string | undefined {
+  const agent = exec.agent as { id?: unknown; session?: { id?: unknown; header?: { id?: unknown } } } | undefined
+  const raw = agent?.id ?? agent?.session?.id ?? agent?.session?.header?.id
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
 }
 
 async function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 4000): Promise<string | undefined> {
@@ -68,7 +75,7 @@ async function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 40
 export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefinition[] {
   const recallTool = defineTool({
     name: 'recall',
-    description: 'Recall the user\'s current bounded memory (MEMORY.md) and get the paths to this memory space\'s library/. Call this with no arguments when prior experience, environment setup, preferences, or past decisions may help.',
+    description: 'Recall the user\'s current bounded memory (MEMORY.md), the live library/ file list, and a sliding window of the most recent cross-harness dialogues. Call this with no arguments when prior experience, taste, collaboration boundaries, or recent activity may help.',
     parameters: {},
     output: {
       schema: {
@@ -85,25 +92,51 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
           libraryDir: { type: 'string', required: true },
           libraryFiles: { type: 'array', items: { type: 'string' }, required: true },
           archiveDir: { type: 'string', required: true },
+          recentDialogues: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                sourceKey: { type: 'string', required: true },
+                harness: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                cwd: { type: 'string', required: true },
+                updatedAt: { type: 'number', required: true },
+                turnCount: { type: 'number', required: true },
+                lastUserText: { type: 'string', required: true },
+              },
+            },
+          },
         },
       },
-      render: (_args, value) => [{
-        type: 'text',
-        text: [
-          `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
-          `MEMORY.md: ${value.memoryFile}`,
-          value.libraryFiles.length > 0
-            ? `library/: ${value.libraryDir} (${value.libraryFiles.join(', ')})`
-            : `library/: ${value.libraryDir} (empty)`,
-          ``,
-          value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
-        ].join('\n'),
-      }],
+      render: (_args, value) => {
+        const recentBlock = formatRecentDialoguesWindow(value.recentDialogues)
+        return [{
+          type: 'text',
+          text: [
+            `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
+            `MEMORY.md: ${value.memoryFile}`,
+            value.libraryFiles.length > 0
+              ? `library/: ${value.libraryDir} (${value.libraryFiles.join(', ')})`
+              : `library/: ${value.libraryDir} (empty)`,
+            ``,
+            value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
+            ...(recentBlock ? [``, recentBlock] : []),
+          ].join('\n'),
+        }]
+      },
     },
     isConcurrencySafe: () => true,
     async execute(_args, exec) {
       const cwd = readCallerCwd(exec)
-      return runtime.recall(cwd)
+      const excludeSessionId = readCallerSessionId(exec)
+      return runtime.recallFresh({
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(excludeSessionId !== undefined ? { excludeSessionId } : {}),
+        ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+      })
     },
   })
 

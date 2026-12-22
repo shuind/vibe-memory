@@ -19,6 +19,7 @@ This prints:
 - `MEMORY.md` (bounded dynamic memory of the user's vibe, philosophy, and high-consequence boundaries)
 - `library/` path and live file listing (project files + cross-project themes)
 - `archive/` path
+- `[Recent Dialogues]` sliding window of the latest cross-harness sessions (incrementally synced on demand, zero extra LLM cost)
 
 Read any relevant file in `library/` directly with your normal file-reading tools.
 

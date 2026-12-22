@@ -16,6 +16,16 @@ export interface DialogueSearchHit extends StoredDialogueMeta {
   readonly snippet: string
 }
 
+export interface RecentDialogueWindowItem {
+  readonly sourceKey: string
+  readonly harness: string
+  readonly title: string
+  readonly cwd: string
+  readonly updatedAt: number
+  readonly turnCount: number
+  readonly lastUserText: string
+}
+
 export interface UpsertDialogueInput {
   readonly doc: PureDialogueDocument
   readonly watermark: string
@@ -43,6 +53,48 @@ export function formatPureDialogueText(doc: {
     }
   }
   return lines.join('\n\n')
+}
+
+function compactCwd(rawCwd: string): string {
+  const cleaned = rawCwd.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!cleaned) return ''
+  const parts = cleaned.split('/').filter(Boolean)
+  if (parts.length <= 2) return cleaned
+  return parts.slice(-2).join('/')
+}
+
+function formatLocalStamp(ms: number): string {
+  if (!ms) return ''
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** Render the zero-token real-time recent dialogues sliding window for recall(). */
+export function formatRecentDialoguesWindow(items: readonly RecentDialogueWindowItem[]): string {
+  if (items.length === 0) return ''
+  const lines = [`[Recent Dialogues (last ${items.length} across harnesses)]`]
+  for (const item of items) {
+    const stamp = formatLocalStamp(item.updatedAt)
+    const dir = compactCwd(item.cwd)
+    const head = [
+      item.sourceKey,
+      `[${item.harness}]`,
+      stamp,
+      dir,
+    ].filter(Boolean).join(' | ')
+    const normTitle = item.title.replace(/\s+/g, ' ').trim()
+    const normLast = item.lastUserText.replace(/\s+/g, ' ').trim()
+    const showLast = normLast.length > 0
+      && normLast !== normTitle
+      && !normTitle.startsWith(normLast.slice(0, 24))
+      && !normLast.startsWith(normTitle.slice(0, 24))
+    const detail = showLast
+      ? `${normTitle} — 最近：${normLast}`
+      : (normTitle || normLast || '(untitled)')
+    lines.push(`- ${head} | ${detail}`)
+  }
+  return lines.join('\n')
 }
 
 function compressJson(value: unknown): Buffer {
@@ -290,6 +342,57 @@ export class MemorySqliteStore {
       LIMIT ? OFFSET ?
     `).all(...params) as Array<Record<string, unknown>>
     return rows.map(rowToMeta)
+  }
+
+  /**
+   * Return the most recent dialogues across all harnesses with the latest user turn snippet,
+   * decompressing only the top `limit` rows (<1ms) for zero-token real-time recall() context.
+   */
+  listRecentWindow(options?: {
+    limit?: number
+    excludeSourceKey?: string
+    maxLastUserChars?: number
+  }): RecentDialogueWindowItem[] {
+    const limit = Math.max(0, Math.min(options?.limit ?? 5, 20))
+    if (limit === 0) return []
+    const maxChars = Math.max(20, Math.min(options?.maxLastUserChars ?? 80, 300))
+    const fetchLimit = options?.excludeSourceKey ? limit + 1 : limit
+    const rows = this.db.prepare(`
+      SELECT source_key, harness, title, cwd, updated_at, turn_count, turns_zstd
+      FROM dialogues
+      ORDER BY updated_at DESC
+      LIMIT ?
+    `).all(fetchLimit) as Array<Record<string, unknown>>
+
+    const items: RecentDialogueWindowItem[] = []
+    for (const row of rows) {
+      const sourceKey = String(row.source_key)
+      if (options?.excludeSourceKey && sourceKey === options.excludeSourceKey) continue
+      let lastUserText = ''
+      try {
+        const turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+        for (let i = turns.length - 1; i >= 0; i--) {
+          if (turns[i]!.role === 'user') {
+            const cleaned = turns[i]!.text.replace(/\s+/g, ' ').trim()
+            if (cleaned.length > 0) {
+              lastUserText = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+              break
+            }
+          }
+        }
+      } catch {}
+      items.push({
+        sourceKey,
+        harness: String(row.harness),
+        title: String(row.title ?? ''),
+        cwd: String(row.cwd ?? ''),
+        updatedAt: Number(row.updated_at ?? 0),
+        turnCount: Number(row.turn_count ?? 0),
+        lastUserText,
+      })
+      if (items.length >= limit) break
+    }
+    return items
   }
 
   /**
