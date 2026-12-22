@@ -20,9 +20,12 @@ function makeTempDir(): string {
 }
 
 let prevDshHome: string | undefined
+let prevVibeConfig: string | undefined
 afterEach(() => {
   if (prevDshHome === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = prevDshHome
+  if (prevVibeConfig === undefined) delete process.env.VIBE_MEMORY_CONFIG
+  else process.env.VIBE_MEMORY_CONFIG = prevVibeConfig
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -31,6 +34,10 @@ afterEach(() => {
 describe('DSH plugin wiring (zero prompt injection, 2 foreground tools, /memory command)', () => {
   it('registers ONLY recall and deeprecall and never touches systemPrompt', async () => {
     const root = makeTempDir()
+    prevDshHome = process.env.DSH_HOME
+    prevVibeConfig = process.env.VIBE_MEMORY_CONFIG
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
+    process.env.VIBE_MEMORY_CONFIG = path.join(root, 'nonexistent-config.json')
     const registeredTools: ToolDefinition[] = []
     const registeredCommands: string[] = []
     let promptSectionCalls = 0
@@ -247,7 +254,9 @@ describe('DSH plugin wiring (zero prompt injection, 2 foreground tools, /memory 
   it('activates cleanly inside a real Cordis Context with preferences, DshMemoryRemote, and agent/created adoption', async () => {
     const root = makeTempDir()
     prevDshHome = process.env.DSH_HOME
+    prevVibeConfig = process.env.VIBE_MEMORY_CONFIG
     process.env.DSH_HOME = path.join(root, 'empty-dsh')
+    process.env.VIBE_MEMORY_CONFIG = path.join(root, 'nonexistent-config.json')
     const ctx = new Context()
     const registeredTools: string[] = []
     ctx.provide('tools' as never)
