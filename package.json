@@ -3,7 +3,7 @@
   "displayName": "Vibe Memory",
   "version": "0.1.0",
   "packageManager": "pnpm@11.22.0",
-  "description": "Minimalist cross-harness persistent memory for DeepSeek Harness: zero-injection recall() / deeprecall(), bounded MEMORY.md with self-grown library and archive, session-backed Maintenance Agent, and zstd-compressed pure-dialogue storage.",
+  "description": "Vibe Memory for DeepSeek Harness: memory of a person's taste, philosophy, and judgment — and memory you can vibe with directly through a real DSH maintainer session, with zero-injection recall()/deeprecall() and zstd-compressed cross-harness dialogues.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/entries/index.d.ts",
