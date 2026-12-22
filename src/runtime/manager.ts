@@ -7,7 +7,7 @@ import type {
   MemorySpaceStatus,
   StoredDialogueMeta,
 } from '../contracts/types.ts'
-import { buildDeepRecallPrompt, buildMaintenanceWakePrompt } from '../agent/prompt.ts'
+import { buildDeepRecallPrompt, buildMaintainerGuide, buildMaintenanceWakePrompt } from '../agent/prompt.ts'
 import { DshSessionMaintainer, ensureSpaceWorkspaceRegistered, type MaintainerDriver } from '../agent/session-maintainer.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import path from 'node:path'
@@ -150,7 +150,14 @@ export class MemoryRuntime {
       this.handles.delete(space.id)
     }
 
-    ensureSpaceLayout(paths)
+    ensureSpaceLayout(paths, {
+      agentsGuide: buildMaintainerGuide({
+        spaceId: space.id,
+        spaceLabel: space.label,
+        paths,
+        tokenLimit: space.memoryTokenLimit,
+      }),
+    })
     const store = new MemorySqliteStore(paths.dbFile)
     if (space.maintainerSessionId) {
       store.addExcludedSession(space.maintainerSessionId, 'maintainer-config')
@@ -454,12 +461,19 @@ export class MemoryRuntime {
     return settings.spaces.map(s => this.getSpaceStatus(s.id))
   }
 
-  /** Ensure configured memory space directories exist and are registered in DSH's sidebar workspace list. */
+  /** Ensure configured memory space directories and AGENTS.md exist, and register in DSH's sidebar workspace list. */
   async ensureWorkspacesRegistered(): Promise<void> {
     const settings = this.getSettings()
     for (const space of settings.spaces) {
       const paths = resolveSpacePaths(settings, space)
-      ensureSpaceLayout(paths)
+      ensureSpaceLayout(paths, {
+        agentsGuide: buildMaintainerGuide({
+          spaceId: space.id,
+          spaceLabel: space.label,
+          paths,
+          tokenLimit: space.memoryTokenLimit,
+        }),
+      })
       await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), paths.rootDir, space.label)
     }
   }

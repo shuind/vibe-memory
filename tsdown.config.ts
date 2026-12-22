@@ -34,6 +34,16 @@ export default defineConfig([
     clean: false,
   },
   {
+    entry: { cli: 'lib/types/cli/index.js' },
+    outDir: 'lib',
+    format: ['esm'],
+    platform: 'node',
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+  },
+  {
     entry: { client: 'lib/types/entries/client.js' },
     outDir: 'lib',
     format: ['cjs'],
@@ -54,7 +64,7 @@ export default defineConfig([
     outputOptions: {
       exports: 'named',
       entryFileNames: 'client.js',
-      banner: 'window.__ModuleLoader__.load({ id: "@shuind/dsh-memory", factory: (require) => {',
+      banner: 'window.__ModuleLoader__.load({ id: "@shuind/vibe-memory", factory: (require) => {',
       footer: 'return module.exports; } });',
       intro: 'var module = { exports: {} }; var exports = module.exports;',
     },

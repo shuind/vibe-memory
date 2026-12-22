@@ -7,6 +7,9 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/entries/index.d.ts",
+  "bin": {
+    "vibe-memory": "./bin/vibe-memory.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/shuind/vibe-memory.git"
@@ -32,6 +35,10 @@
       "types": "./lib/types/entries/client.d.ts",
       "default": "./lib/client.js"
     },
+    "./cli": {
+      "types": "./lib/types/cli/index.d.ts",
+      "default": "./lib/cli.js"
+    },
     "./locale/*.json": "./locale/*.json",
     "./icon": "./assets/memory.svg",
     "./preferences/locale/*.json": "./locale/*.json",
@@ -40,12 +47,15 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "bin/vibe-memory.mjs",
     "lib/index.js",
     "lib/preferences.js",
     "lib/typert.js",
+    "lib/cli.js",
     "lib/client.js",
     "lib/types/**/*.js",
     "lib/types/**/*.d.ts",
+    "skills/vibe-memory/SKILL.md",
     "src",
     "tsconfig.json",
     "tsdown.config.ts",

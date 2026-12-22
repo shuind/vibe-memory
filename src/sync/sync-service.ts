@@ -3,6 +3,7 @@ import type { MemorySettings, MemorySpaceConfig } from '../contracts/types.ts'
 import { resolveSpaceForCwd } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { syncDshSessions, type SessionQueryLike } from './dsh-dialogue.ts'
+import { syncDshSessionsFromDisk } from './dsh-disk.ts'
 import { runRegisteredSourceScript, type ScriptRunResult } from './script-runner.ts'
 
 export interface SpaceSyncSummary {
@@ -29,6 +30,14 @@ export async function syncSpaceDialogues(options: {
 
   if (sessionQuery !== undefined) {
     const res = await syncDshSessions(sessionQuery, store, {
+      spaceCwdMatcher: cwd => resolveSpaceForCwd(settings, cwd).id === space.id,
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    dshIngested = res.ingested
+    dshSkipped = res.skipped
+    errors.push(...res.errors)
+  } else {
+    const res = syncDshSessionsFromDisk(store, {
       spaceCwdMatcher: cwd => resolveSpaceForCwd(settings, cwd).id === space.id,
       ...(signal !== undefined ? { signal } : {}),
     })

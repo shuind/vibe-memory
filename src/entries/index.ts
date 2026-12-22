@@ -7,10 +7,10 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
 import {
   MEMORY_SETTINGS_NAMESPACE,
-  normalizeMemorySettings,
   readHostSettings,
 } from '../contracts/settings.ts'
 import type { MemorySettings } from '../contracts/types.ts'
+import { mergeWithSharedConfig } from '../storage/shared-config.ts'
 import { registerMemoryCommand } from '../runtime/commands.ts'
 import { registerForegroundMemoryTools } from '../runtime/foreground-tools.ts'
 import { MemoryRuntime } from '../runtime/manager.ts'
@@ -33,11 +33,11 @@ export function apply(ctx: Context): void {
 
   const resolveLiveSettings = (): MemorySettings => {
     if (prefsService !== undefined && typeof prefsService.current === 'function') {
-      return normalizeMemorySettings(prefsService.current())
+      return mergeWithSharedConfig(prefsService.current())
     }
     const fromHost = readHostSettings<MemorySettings>(ctx, 'dsh-memory-preferences')
       ?? readHostSettings<MemorySettings>(ctx, MEMORY_SETTINGS_NAMESPACE)
-    return normalizeMemorySettings(fromHost)
+    return mergeWithSharedConfig(fromHost)
   }
 
   const runtime = new MemoryRuntime({

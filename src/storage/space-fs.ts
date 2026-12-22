@@ -1,14 +1,15 @@
-/** Multi-space filesystem manager with hard MEMORY.md budget and LRU export cache. */
+/** Multi-space filesystem manager with hard MEMORY.md budget, AGENTS.md guide, and LRU export cache. */
 import fs from 'node:fs'
 import path from 'node:path'
-import { expandHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { MemorySettings, MemorySpaceConfig } from '../contracts/types.ts'
+import { expandHome, resolveDefaultMemoriesRoot } from './shared-config.ts'
 import { estimateTokens } from './tokens.ts'
 
 export interface SpacePaths {
   readonly id: string
   readonly rootDir: string
   readonly memoryFile: string
+  readonly agentsFile: string
   readonly libraryDir: string
   readonly archiveDir: string
   readonly metaDir: string
@@ -36,20 +37,21 @@ export class MemoryBudgetError extends Error {
 
 export function resolveMemoriesRoot(settings: MemorySettings): string {
   if (settings.rootDir && settings.rootDir.trim().length > 0) {
-    return path.resolve(expandHomePath(settings.rootDir.trim()))
+    return path.resolve(expandHome(settings.rootDir.trim()))
   }
-  return path.join(resolveDshHome(), 'memories')
+  return resolveDefaultMemoriesRoot()
 }
 
 export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceConfig): SpacePaths {
   const rootDir = space.path && space.path.trim().length > 0
-    ? path.resolve(expandHomePath(space.path.trim()))
+    ? path.resolve(expandHome(space.path.trim()))
     : path.join(resolveMemoriesRoot(settings), space.id)
   const metaDir = path.join(rootDir, '.meta')
   return {
     id: space.id,
     rootDir,
     memoryFile: path.join(rootDir, 'MEMORY.md'),
+    agentsFile: path.join(rootDir, 'AGENTS.md'),
     libraryDir: path.join(rootDir, 'library'),
     archiveDir: path.join(rootDir, 'archive'),
     metaDir,
@@ -59,7 +61,10 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
   }
 }
 
-export function ensureSpaceLayout(paths: SpacePaths): void {
+export function ensureSpaceLayout(
+  paths: SpacePaths,
+  options?: { agentsGuide?: string; forceRefreshGuide?: boolean },
+): void {
   fs.mkdirSync(paths.rootDir, { recursive: true })
   fs.mkdirSync(paths.libraryDir, { recursive: true })
   fs.mkdirSync(paths.archiveDir, { recursive: true })
@@ -68,6 +73,11 @@ export function ensureSpaceLayout(paths: SpacePaths): void {
   fs.mkdirSync(paths.exportCacheDir, { recursive: true })
   if (!fs.existsSync(paths.memoryFile)) {
     atomicWriteText(paths.memoryFile, '')
+  }
+  if (options?.agentsGuide !== undefined) {
+    if (options.forceRefreshGuide === true || !fs.existsSync(paths.agentsFile)) {
+      atomicWriteText(paths.agentsFile, options.agentsGuide)
+    }
   }
 }
 
@@ -137,10 +147,11 @@ export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
   return results.sort()
 }
 
-/** Collect all user-facing memory files (MEMORY.md, library/**, archive/**) as relative POSIX paths. */
+/** Collect all user-facing memory files (MEMORY.md, AGENTS.md, library/**, archive/**) as relative POSIX paths. */
 export function listSpaceContentFiles(paths: SpacePaths): string[] {
   const results: string[] = []
   if (fs.existsSync(paths.memoryFile)) results.push('MEMORY.md')
+  if (fs.existsSync(paths.agentsFile)) results.push('AGENTS.md')
   const walk = (absDir: string, prefix: string): void => {
     if (!fs.existsSync(absDir)) return
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -174,7 +185,7 @@ export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: Record<strin
   ensureSpaceLayout(paths)
   const existing = new Set(listSpaceContentFiles(paths))
   for (const rel of existing) {
-    if (!(rel in files) && rel !== 'MEMORY.md') {
+    if (!(rel in files) && rel !== 'MEMORY.md' && rel !== 'AGENTS.md') {
       const abs = resolveSafeSpacePath(paths.rootDir, rel)
       try { fs.rmSync(abs, { force: true }) } catch {}
     }
@@ -233,7 +244,7 @@ export function resolveSpaceForCwd(settings: MemorySettings, cwd?: string): Memo
   if (normalizedCwd.length > 0) {
     for (const space of settings.spaces) {
       for (const prefix of space.workspacePrefixes) {
-        const normPrefix = normalizePathForPrefix(expandHomePath(prefix))
+        const normPrefix = normalizePathForPrefix(expandHome(prefix))
         if (normPrefix.length === 0) continue
         if (normalizedCwd === normPrefix || normalizedCwd.startsWith(`${normPrefix}/`)) {
           if (best === undefined || normPrefix.length > best.len) {

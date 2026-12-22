@@ -19,7 +19,7 @@ import { captureSpaceSnapshotFiles, ensureSpaceLayout } from '../storage/space-f
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 import { buildMaintainerTools } from './maintainer-tools.ts'
-import { buildMaintainerSystemPrompt } from './prompt.ts'
+import { buildMaintainerGuide } from './prompt.ts'
 
 const KV_MAINTAINER_SESSION_ID = 'maintainer_session_id'
 
@@ -86,6 +86,15 @@ export class DshSessionMaintainer implements MaintainerDriver {
   /** Adopt a live DSH Session opened directly by the user inside this memory space workspace. */
   adoptAgent(agent: Agent): void {
     const id = String(agent.id)
+    const space = this.getSpace()
+    ensureSpaceLayout(this.paths, {
+      agentsGuide: buildMaintainerGuide({
+        spaceId: space.id,
+        spaceLabel: space.label,
+        paths: this.paths,
+        tokenLimit: space.memoryTokenLimit,
+      }),
+    })
     this.store.addExcludedSession(id, 'maintainer')
     this.store.setKv(KV_MAINTAINER_SESSION_ID, id)
     this.attachMaintainerCapabilities(agent.ctx)
@@ -95,7 +104,15 @@ export class DshSessionMaintainer implements MaintainerDriver {
     const run = async (): Promise<MaintainerTurnResponse> => {
       this.running = true
       try {
-        ensureSpaceLayout(this.paths)
+        const space = this.getSpace()
+        ensureSpaceLayout(this.paths, {
+          agentsGuide: buildMaintainerGuide({
+            spaceId: space.id,
+            spaceLabel: space.label,
+            paths: this.paths,
+            tokenLimit: space.memoryTokenLimit,
+          }),
+        })
         if (request.snapshotReason) {
           this.store.saveSnapshot(request.snapshotReason, captureSpaceSnapshotFiles(this.paths))
         }
@@ -228,21 +245,9 @@ export class DshSessionMaintainer implements MaintainerDriver {
     if (bag[markerKey] === true) return
     bag[markerKey] = true
 
-    const space = this.getSpace()
-    const sysPrompt = agentCtx.get('systemPrompt')
-    if (sysPrompt !== undefined && typeof sysPrompt.section === 'function') {
-      sysPrompt.section({
-        name: 'dsh-memory:maintainer',
-        order: 5,
-        text: () => buildMaintainerSystemPrompt({
-          spaceId: space.id,
-          spaceLabel: space.label,
-          paths: this.paths,
-          tokenLimit: this.getSpace().memoryTokenLimit,
-        }),
-      })
-    }
-
+    // Zero system-prompt injection: DSH (like Codex, Claude Code, Antigravity, Pi, Cursor)
+    // reads `<space>/AGENTS.md` natively from `cwd = space.rootDir`.
+    // Only mount the 3 convenience maintainer tools and hide foreground recall/deeprecall.
     const tools = agentCtx.get('tools')
     if (tools !== undefined) {
       if (typeof tools.restrict === 'function') {

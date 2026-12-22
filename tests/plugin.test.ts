@@ -306,9 +306,12 @@ describe('DSH plugin wiring (zero prompt injection, 2 foreground tools, /memory 
       } as unknown as Agent
 
       await ctx.serial('agent/created' as never, { agent: fakeAgent, source: 'startup' } as never)
-      expect(attachedSections.map(s => s.name)).toEqual(['dsh-memory:maintainer'])
-      expect(attachedSections[0]!.text).toContain('memory_write_brief')
-      expect(attachedSections[0]!.text).toContain('memory_sources')
+      // Zero system-prompt injection anywhere: every harness (including DSH) reads <space>/AGENTS.md natively!
+      expect(attachedSections).toEqual([])
+      expect(fs.existsSync(path.join(defaultDir, 'AGENTS.md'))).toBe(true)
+      const agentsGuide = fs.readFileSync(path.join(defaultDir, 'AGENTS.md'), 'utf8')
+      expect(agentsGuide).toContain('vibe-memory write-brief')
+      expect(agentsGuide).toContain('memory_write_brief')
       expect(attachedTools.sort()).toEqual(['memory_dialogues', 'memory_sources', 'memory_write_brief'])
       expect(restrictedDeny.sort()).toEqual(['deeprecall', 'recall'])
     } finally {
