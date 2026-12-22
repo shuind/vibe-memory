@@ -1,7 +1,7 @@
 {
   "name": "@shuind/vibe-memory",
   "displayName": "Vibe Memory",
-  "version": "0.1.1",
+  "version": "0.1.0",
   "packageManager": "pnpm@11.22.0",
   "description": "Minimalist cross-harness persistent memory for DeepSeek Harness: zero-injection recall() / deeprecall(), bounded MEMORY.md with self-grown library and archive, session-backed Maintenance Agent, and zstd-compressed pure-dialogue storage.",
   "type": "module",

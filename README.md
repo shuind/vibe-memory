@@ -21,10 +21,10 @@
 
 ```powershell
 # CLI / 默认 profile
-dsh plugin add ./shuind-vibe-memory-0.1.1.tgz
+dsh plugin add ./shuind-vibe-memory-0.1.0.tgz
 
 # DSH Desktop（Windows）
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.1.1.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.1.0.tgz
 ```
 
 ## 开发与验证
