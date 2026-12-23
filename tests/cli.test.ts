@@ -121,11 +121,25 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
     fs.writeFileSync(tooLong, '很长的记忆内容'.repeat(600), 'utf8')
     await expect(captureCli(['write-brief', '--file', tooLong], env)).rejects.toThrow(/exceeds budget/)
 
-    // 3. recall lists MEMORY.md + auto-listed library files.
-    fs.writeFileSync(path.join(memRoot, 'default', 'library', '工程建模.md'), '边界清晰。', 'utf8')
-    const recallRes = await captureCli(['recall'], env)
+    // 3. recall lists MEMORY.md + L0 library summaries + L1 outline for matched current project.
+    fs.writeFileSync(
+      path.join(memRoot, 'default', 'library', '工程建模.md'),
+      '# 工程建模｜边界清晰可推演\n\n## 分层原则\n边界清晰。\n',
+      'utf8',
+    )
+    fs.mkdirSync(path.join(memRoot, 'default', 'library', '项目'), { recursive: true })
+    fs.writeFileSync(
+      path.join(memRoot, 'default', 'library', '项目', 'vibe-memory.md'),
+      '---\nsummary: 跨 Harness 极简记忆系统\nworkspaces: ["C:/work/vibe-memory"]\n---\n# Vibe Memory\n\n## AGENTS.md 融合\n保留自定义区块。\n',
+      'utf8',
+    )
+    const recallRes = await captureCli(['recall', '--cwd', 'C:/work/vibe-memory'], env)
     expect(recallRes.stdout).toContain('第一性：极简、高可用')
+    expect(recallRes.stdout).toContain('[Current Project in library/]')
+    expect(recallRes.stdout).toContain('项目/vibe-memory.md')
+    expect(recallRes.stdout).toContain('Outline: L7 AGENTS.md 融合')
     expect(recallRes.stdout).toContain('工程建模.md')
+    expect(recallRes.stdout).toContain('边界清晰可推演')
 
     // 4. Register external source -> recall auto-syncs & surfaces the live Recent Dialogues sliding window!
     const srcScript = path.join(memRoot, 'default', '.meta', 'sources', 'demo.mjs')
@@ -167,9 +181,12 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
     const recallNoRecent = await captureCli(['recall', '--cwd', 'C:/work/vibe-memory', '--recent', '0', '--no-sync'], env)
     expect(recallNoRecent.stdout).not.toContain('[Recent Dialogues')
 
-    const deepRes = await captureCli(['deeprecall', 'AGENTS.md'], env)
+    const deepRes = await captureCli(['deeprecall', 'AGENTS.md', '--cwd', 'C:/work/vibe-memory'], env)
+    expect(deepRes.stdout).toContain('[Library & Archive Matches (1)]')
+    expect(deepRes.stdout).toContain('library/项目/vibe-memory.md:L7-L8 [current project] | AGENTS.md 融合')
+    expect(deepRes.stdout).toContain('[Pure Dialogue Matches (1)]')
     expect(deepRes.stdout).toContain('demo:s1')
-    expect(deepRes.stdout).toContain('工程建模.md')
+    expect(deepRes.stdout).toContain('[same workspace]')
 
     const readRes = await captureCli(['dialogues', 'read', 'demo:s1'], env)
     expect(readRes.stdout).toContain('【用户 · 1】')

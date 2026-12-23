@@ -84,15 +84,20 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       expect(seenPrompts).toHaveLength(1)
       expect(seenPrompts[0]).toContain('帮我把订单服务跑起来')
 
-      // 3. Subsequent recall() sees updated MEMORY.md and auto-listed libraryFiles immediately.
+      // 3. Subsequent recall() sees updated MEMORY.md, auto-listed libraryFiles, and L0/L1 libraryEntries.
       const r1 = runtime.recall()
       expect(r1.memory).toContain('devctl')
       expect(r1.libraryFiles).toEqual(['company.md'])
+      expect(r1.libraryEntries).toHaveLength(1)
+      expect(r1.libraryEntries[0]!.summary).toContain('devctl bind-lane')
 
-      // 3b. Foreground deeprecall tool reads caller recent dialogue via async DSH v4 session.readEvents().
+      // 3b. Foreground recall() renders L0 catalog cleanly & deeprecall passes caller recent dialogue + library hints.
       const fgTools = buildForegroundMemoryTools(runtime)
+      const recallTool = fgTools.find(t => t.name === 'recall')!
+      const renderedRecall = recallTool.output.render!({} as never, r1 as never)
+      expect(renderedRecall[0]!.type === 'text' ? renderedRecall[0]!.text : '').toContain('[Library Index (L0')
       const deepTool = fgTools.find(t => t.name === 'deeprecall')!
-      await deepTool.execute({}, {
+      await deepTool.execute({ query: 'devctl' }, {
         agent: {
           session: {
             header: { cwd: 'C:/work/order' },
@@ -109,6 +114,7 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
         },
       } as never)
       expect(seenPrompts[seenPrompts.length - 1]).toContain('订单泳道怎么绑定？')
+      expect(seenPrompts[seenPrompts.length - 1]).toContain('library/company.md:L1-L1')
 
       // 4. Hard budget enforced on manual save as well.
       expect(() => runtime.saveMemoryManual('default', '超长记忆内容'.repeat(300))).toThrow(MemoryBudgetError)

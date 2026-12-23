@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { MemoryRuntime } from './manager.ts'
+import { formatLibraryRecallBlocks } from '../storage/library-index.ts'
 import { formatRecentDialoguesWindow } from '../storage/sqlite-store.ts'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 
@@ -75,7 +76,7 @@ async function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 40
 export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefinition[] {
   const recallTool = defineTool({
     name: 'recall',
-    description: 'Recall the user\'s current bounded memory (MEMORY.md), the live library/ file list, and recent cross-harness dialogues from the same workspace (omitted when none match). Call this with no arguments when prior experience, taste, collaboration boundaries, or recent activity may help.',
+    description: 'Recall the user\'s current bounded memory (MEMORY.md), the live L0 library/ catalog with one-line summaries (plus L1 heading outline for the current workspace project), and recent cross-harness dialogues from the same workspace. Call this with no arguments when prior experience, taste, collaboration boundaries, or recent activity may help.',
     parameters: {},
     output: {
       schema: {
@@ -91,6 +92,21 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
           memoryFile: { type: 'string', required: true },
           libraryDir: { type: 'string', required: true },
           libraryFiles: { type: 'array', items: { type: 'string' }, required: true },
+          libraryEntries: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                path: { type: 'string', required: true },
+                sizeBytes: { type: 'number', required: true },
+                summary: { type: 'string', required: true },
+                matchedWorkspace: { type: 'boolean', required: true },
+                headings: { type: 'array', items: { type: 'string' }, required: true },
+              },
+            },
+          },
           archiveDir: { type: 'string', required: true },
           recentDialogues: {
             type: 'array',
@@ -112,6 +128,7 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         },
       },
       render: (_args, value) => {
+        const libraryBlock = formatLibraryRecallBlocks(value.libraryEntries)
         const recentBlock = formatRecentDialoguesWindow(value.recentDialogues)
         return [{
           type: 'text',
@@ -119,10 +136,12 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
             `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
             `MEMORY.md: ${value.memoryFile}`,
             value.libraryFiles.length > 0
-              ? `library/: ${value.libraryDir} (${value.libraryFiles.join(', ')})`
+              ? `library/: ${value.libraryDir} (${value.libraryFiles.length} files)`
               : `library/: ${value.libraryDir} (empty)`,
+            `archive/: ${value.archiveDir}`,
             ``,
             value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
+            ...(libraryBlock ? [``, libraryBlock] : []),
             ...(recentBlock ? [``, recentBlock] : []),
           ].join('\n'),
         }]

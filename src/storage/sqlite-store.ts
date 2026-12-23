@@ -104,14 +104,14 @@ export function formatRecentDialoguesWindow(
   return lines.join('\n')
 }
 
-function normalizeCwdKey(raw: string): string {
+export function normalizeCwdKey(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
   const resolved = path.resolve(trimmed).replace(/\\/g, '/').replace(/\/+$/, '')
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-function isBroadContainerDir(norm: string): boolean {
+export function isBroadContainerDir(norm: string): boolean {
   if (!norm || norm === '/' || /^[a-z]:$/i.test(norm)) return true
   const home = normalizeCwdKey(os.homedir())
   if (norm === home) return true

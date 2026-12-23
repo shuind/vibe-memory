@@ -56,7 +56,8 @@ export function buildMaintainerGuide(options: {
     `- **\`MEMORY.md\` 的第一性是理解这个人的 Vibe（品味、思想哲学、判断准绳与思考方式）**：站在用户视角，跨不同领域和任务抽象出用户一以贯之的底层逻辑（如何区分本质与表象、看待复杂度与“简”、验证真伪、以及驾驭模型与工具）。协作默契应由此自然推演，而不是堆砌零碎的“遇到 X 别做 Y”条文；但极少数一旦踩错代价很高的协作红线（如区分讨论与动手、不可逆操作前确认、区分第三方粘贴观点与本人立场），应直接写明，不要为了文风流畅而藏起。`,
     `- **归属边界清楚——项目归项目，通用归通用，思想进 \`MEMORY.md\`**：`,
     `  1. 本来就属于具体项目的东西（该项目的连续脉络、专有语境、架构取舍、案例原貌与踩坑），老实归到 \`library/\` 下按项目归属的文件里，不要硬塞进抽象思想专题或 \`MEMORY.md\`，也不要把纯属具体项目的事实硬拔高成哲学；`,
-    `  2. 同时不要像流水账那样只按项目切块不往上抽——跨项目通用的经验、环境/工具共识和思想专题在 \`library/\` 里与项目文件并存、各归其位；同一段经历中剥掉具体项目外壳后换到新领域依然成立的思想，提纯进 \`MEMORY.md\`（原例留在 \`library/\` 当来路；\`recall\` 会自动列出 \`library/\` 现有文件，不必在 \`MEMORY.md\` 里手写目录）。`,
+    `  2. 同时不要像流水账那样只按项目切块不往上抽——跨项目通用的经验、环境/工具共识和思想专题在 \`library/\` 里与项目文件并存、各归其位；同一段经历中剥掉具体项目外壳后换到新领域依然成立的思想，提纯进 \`MEMORY.md\`（原例留在 \`library/\` 当来路；\`recall\` 会自动提取 \`library/\` 各文件的一句话摘要与当前项目章节纲要，不必在 \`MEMORY.md\` 里手写目录）。`,
+    `  3. **让 \`library/\` 文件天然利于 L0/L1 渐进读取**（完全可选，不强制模板）：写一份 \`library/\` 文件时，用一句有辨识度的 \`# 标题｜核心判断\` 和清晰的 \`##\` 章节标题即可；若想更精准控制 \`recall()\` 的一句话导航或按工作目录自动命中（尤其当项目文件名与本地目录名不同时），可在文件顶部加轻量 YAML frontmatter：\`summary: ...\` 与 \`workspaces: ["C:/path/to/repo"]\`。`,
     `- **推断原理，不光做总结**：人很少在干活时主动背诵自己的原则，很多标准是“先能分辨、后能说清”的。不要只复述用户明说过的词、把聊天压成摘要，也不要把“满库找证据、堆聊天引文”当目的；看到用户的取舍、纠偏、反驳或直觉判断后，往底层多想两层——**推断出驱动这些判断的根本原理、结构原因与隐含前提**（为什么这样才成立、换个场景为什么也成立）。`,
     `- **主动与用户核对、拿推断出的原理向用户提问**：推断不怕一开始有偏差，怕的是猜完默默写死假装笃定。凡是拿不准的深层原理、跨会话看似矛盾处、或怀疑已过时的关键支线，都不要硬写死进 \`MEMORY.md\`：`,
     `  - **当面对话时**：直接把你推断出的原理摊出来，提出少而准、能改变判断的问题向用户核对（如“你几次这样取舍，背后的原理是不是 X？另外 Y 线是不是已经停了？”），让用户一句短话就能分辨确认或推翻，再落盘修订；不要问空泛的问卷题，也不要为了凑证据铺陈大段历史引文。`,
@@ -124,6 +125,7 @@ export function buildDeepRecallPrompt(options: {
   query?: string
   callerCwd?: string
   callerRecentDialogue?: string
+  libraryHints?: string
   currentTokens: number
   tokenLimit: number
 }): string {
@@ -135,6 +137,9 @@ export function buildDeepRecallPrompt(options: {
   ]
   if (options.callerCwd) {
     lines.push(`调用方目录：${options.callerCwd}`)
+  }
+  if (options.libraryHints && options.libraryHints.trim().length > 0) {
+    lines.push(``, `已预检索到的 library/ 线索（优先核查）：`, options.libraryHints.trim())
   }
   if (options.callerRecentDialogue && options.callerRecentDialogue.trim().length > 0) {
     lines.push(``, `调用方近期对话：`, options.callerRecentDialogue.trim())

@@ -13,6 +13,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  formatLibraryRecallBlocks,
+  formatLibrarySearchHits,
+  indexLibraryEntries,
+  searchSpaceMarkdown,
+  type LibraryEntrySummary,
+} from '../storage/library-index.ts'
+import {
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
   listLibraryFiles,
@@ -44,6 +51,13 @@ export interface RecallResult {
   readonly memoryFile: string
   readonly libraryDir: string
   readonly libraryFiles: string[]
+  readonly libraryEntries: Array<{
+    path: string
+    sizeBytes: number
+    summary: string
+    matchedWorkspace: boolean
+    headings: string[]
+  }>
   readonly archiveDir: string
   readonly recentDialogues: Array<{
     sourceKey: string
@@ -228,6 +242,9 @@ export class MemoryRuntime {
           ...(!allRecent && hasCwd ? { cwdFilter: cwd } : {}),
           ...(excludeSourceKey !== undefined ? { excludeSourceKey } : {}),
         })
+    const libraryEntries: LibraryEntrySummary[] = indexLibraryEntries(handle.paths, {
+      ...(hasCwd ? { cwd } : {}),
+    })
     return {
       space: space.id,
       label: space.label,
@@ -238,6 +255,7 @@ export class MemoryRuntime {
       memoryFile: handle.paths.memoryFile,
       libraryDir: handle.paths.libraryDir,
       libraryFiles: listLibraryFiles(handle.paths),
+      libraryEntries: libraryEntries.map(entry => ({ ...entry, headings: [...entry.headings] })),
       archiveDir: handle.paths.archiveDir,
       recentDialogues: recentDialogues.map(d => ({ ...d })),
     }
@@ -333,10 +351,25 @@ export class MemoryRuntime {
     await this.syncSpace(space.id, options.signal).catch(() => {})
 
     const currentMemory = readMemoryText(handle.paths)
+    const hintBlocks: string[] = []
+    if (options.query && options.query.trim().length > 0) {
+      const hits = searchSpaceMarkdown(handle.paths, options.query, {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        limit: 6,
+      })
+      const renderedHits = formatLibrarySearchHits(hits)
+      if (renderedHits) hintBlocks.push(renderedHits)
+    } else if (options.cwd) {
+      const currentEntries = indexLibraryEntries(handle.paths, { cwd: options.cwd })
+        .filter(e => e.matchedWorkspace)
+      const renderedCurrent = formatLibraryRecallBlocks(currentEntries)
+      if (renderedCurrent) hintBlocks.push(renderedCurrent)
+    }
     const prompt = buildDeepRecallPrompt({
       ...(options.query !== undefined ? { query: options.query } : {}),
       ...(options.cwd !== undefined ? { callerCwd: options.cwd } : {}),
       ...(options.callerRecentDialogue !== undefined ? { callerRecentDialogue: options.callerRecentDialogue } : {}),
+      ...(hintBlocks.length > 0 ? { libraryHints: hintBlocks.join('\n\n') } : {}),
       currentTokens: estimateTokens(currentMemory),
       tokenLimit: space.memoryTokenLimit,
     })
