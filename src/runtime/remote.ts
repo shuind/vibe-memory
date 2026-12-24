@@ -1,7 +1,7 @@
 /** Authenticated Host TypertRemoteService for @shuind/dsh-memory UI. */
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { MEMORY_REMOTE_SERVICE } from '../contracts/remote-schema.ts'
+import { MEMORY_REMOTE_SERVICE, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import type { MemoryRuntime } from './manager.ts'
 
 export interface DshMemoryRemoteConfig {
@@ -80,6 +80,10 @@ export class DshMemoryRemote extends TypertRemoteService {
   async exportDialogue(input: { spaceId: string; sourceKey: string }) {
     return this.runtime.exportDialogue(input.spaceId, input.sourceKey)
   }
+
+  async supervise(input: SupervisorInput): Promise<SupervisorView> {
+    return this.runtime.supervise(input)
+  }
 }
 
 const REMOTE_METHODS = [
@@ -94,6 +98,7 @@ const REMOTE_METHODS = [
   'removeSource',
   'listDialogues',
   'exportDialogue',
+  'supervise',
 ] as const
 
 for (const methodName of REMOTE_METHODS) {

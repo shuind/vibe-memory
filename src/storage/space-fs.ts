@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { MemorySettings, MemorySpaceConfig } from '../contracts/types.ts'
 import { expandHome, resolveDefaultMemoriesRoot } from './shared-config.ts'
 import { estimateTokens } from './tokens.ts'
@@ -97,9 +98,108 @@ export type AgentsGuideSyncOutcome =
   | 'migrated'
   | 'refreshed'
   | 'staged-upstream'
+  | 'skipped-older'
 
 const KV_AGENTS_MANAGED_SHA = 'agents_managed_sha256'
 const KV_AGENTS_UPSTREAM_SHA = 'agents_upstream_sha256'
+const KV_AGENTS_MANAGED_VERSION = 'agents_managed_version'
+
+interface ParsedSemver {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly prerelease: readonly string[]
+}
+
+function parseSemver(raw: string | undefined): ParsedSemver | undefined {
+  if (!raw) return undefined
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw.trim())
+  if (m === null) return undefined
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : [],
+  }
+}
+
+/** Compare two semver strings (-1 if a < b, 0 if equal, 1 if a > b); returns undefined if either is invalid. */
+export function compareSemver(a: string | undefined, b: string | undefined): number | undefined {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (!pa || !pb) return undefined
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0
+  if (pa.prerelease.length === 0) return 1
+  if (pb.prerelease.length === 0) return -1
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length)
+  for (let i = 0; i < len; i++) {
+    const x = pa.prerelease[i]
+    const y = pb.prerelease[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    if (x === y) continue
+    const xNum = /^\d+$/.test(x)
+    const yNum = /^\d+$/.test(y)
+    if (xNum && yNum) return Number(x) < Number(y) ? -1 : 1
+    if (xNum) return -1
+    if (yNum) return 1
+    return x < y ? -1 : 1
+  }
+  return 0
+}
+
+let cachedPackageVersion: string | null | undefined
+
+/** Read the current `@shuind/vibe-memory` package version once (works from both src/ and bundled lib/). */
+export function readPackageVersion(): string | undefined {
+  if (cachedPackageVersion !== undefined) return cachedPackageVersion ?? undefined
+  let dir = path.dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 5; depth++) {
+    const pkgPath = path.join(dir, 'package.json')
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: unknown; version?: unknown }
+        if (typeof parsed.version === 'string' && parseSemver(parsed.version) !== undefined) {
+          if (parsed.name === '@shuind/vibe-memory' || depth >= 2) {
+            cachedPackageVersion = parsed.version
+            return cachedPackageVersion
+          }
+        }
+      } catch {}
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  cachedPackageVersion = null
+  return undefined
+}
+
+function encodeManagedSha(sha: string, version?: string): string {
+  // Prefixing with `v2:` intentionally fails strict equality (`currentSha === savedManagedSha`)
+  // in already-shipped v0.2.2/v0.2.3 binaries so they cannot silently overwrite a newer AGENTS.md.
+  return `v2:${version ?? ''}:${sha}`
+}
+
+function parseSavedManagedSha(raw: string | undefined): { sha?: string; version?: string } {
+  if (!raw) return {}
+  if (raw.startsWith('v2:')) {
+    const rest = raw.slice(3)
+    const idx = rest.indexOf(':')
+    if (idx !== -1) {
+      const ver = rest.slice(0, idx).trim()
+      const sha = rest.slice(idx + 1).trim()
+      return {
+        ...(sha ? { sha } : {}),
+        ...(ver ? { version: ver } : {}),
+      }
+    }
+  }
+  return { sha: raw }
+}
 
 /**
  * Sync `<space>/AGENTS.md` with the latest plugin guide without ever losing user edits:
@@ -107,28 +207,49 @@ const KV_AGENTS_UPSTREAM_SHA = 'agents_upstream_sha256'
  * - Legacy pre-marker `# Vibe Memory · ` file -> snapshots first, migrates cleanly into managed + custom layout.
  * - Inline edits inside the managed block (or custom markerless file) -> preserves user file and stages
  *   `.meta/AGENTS.upstream.md` so the Maintainer Agent can semantically fuse the upstream changes with user edits.
+ * - Cross-harness version guard: an older plugin/CLI binary never downgrades a newer `AGENTS.md` unless `forceRefresh: true`,
+ *   and `v2:` encoding prevents already-shipped v0.2.2/v0.2.3 binaries from blindly overwriting a newer `AGENTS.md`.
  */
 export function syncAgentsGuideFile(
   paths: SpacePaths,
   store: AgentsGuideSyncStore,
   managedBody: string,
-  options?: { forceRefresh?: boolean },
+  options?: { forceRefresh?: boolean; packageVersion?: string },
 ): AgentsGuideSyncOutcome {
   const cleanBody = managedBody.replace(/\r\n/g, '\n').trim()
   const nextSha = sha256Text(cleanBody)
+  const incomingVersion = options?.packageVersion ?? readPackageVersion()
+  const rawSavedSha = store.getKv(KV_AGENTS_MANAGED_SHA)
+  const parsedSaved = parseSavedManagedSha(rawSavedSha)
+  const savedManagedSha = parsedSaved.sha
+  const savedVersion = store.getKv(KV_AGENTS_MANAGED_VERSION) ?? parsedSaved.version
+  const persistManagedRecord = (): void => {
+    const effectiveVersion = incomingVersion ?? savedVersion
+    store.setKv(KV_AGENTS_MANAGED_SHA, encodeManagedSha(nextSha, effectiveVersion))
+    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    if (incomingVersion && (options?.forceRefresh === true || !savedVersion || (compareSemver(incomingVersion, savedVersion) ?? 0) >= 0)) {
+      store.setKv(KV_AGENTS_MANAGED_VERSION, incomingVersion)
+    }
+  }
 
   if (!fs.existsSync(paths.agentsFile)) {
     atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
-    store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
-    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    persistManagedRecord()
     try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
     return 'created'
+  }
+
+  // Prevent an older CLI/plugin version in another harness from downgrading a newer AGENTS.md.
+  if (options?.forceRefresh !== true && incomingVersion && savedVersion) {
+    const cmp = compareSemver(incomingVersion, savedVersion)
+    if (cmp !== undefined && cmp < 0) {
+      return 'skipped-older'
+    }
   }
 
   const rawExisting = fs.readFileSync(paths.agentsFile, 'utf8').replace(/\r\n/g, '\n')
   const startIdx = rawExisting.indexOf(AGENTS_MANAGED_START)
   const endIdx = startIdx !== -1 ? rawExisting.indexOf(AGENTS_MANAGED_END, startIdx + AGENTS_MANAGED_START.length) : -1
-  const savedManagedSha = store.getKv(KV_AGENTS_MANAGED_SHA)
 
   if (startIdx !== -1 && endIdx !== -1) {
     const prefix = rawExisting.slice(0, startIdx)
@@ -137,8 +258,7 @@ export function syncAgentsGuideFile(
     const currentSha = sha256Text(currentManaged)
 
     if (currentSha === nextSha) {
-      if (savedManagedSha !== nextSha) store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
-      store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+      persistManagedRecord()
       try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
       return 'unchanged'
     }
@@ -146,8 +266,7 @@ export function syncAgentsGuideFile(
     if (options?.forceRefresh === true || (savedManagedSha !== undefined && currentSha === savedManagedSha)) {
       const rebuilt = `${prefix}${AGENTS_MANAGED_START}\n${cleanBody}\n${AGENTS_MANAGED_END}${suffix}`
       atomicWriteText(paths.agentsFile, rebuilt.endsWith('\n') ? rebuilt : `${rebuilt}\n`)
-      store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
-      store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+      persistManagedRecord()
       try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
       return options?.forceRefresh === true ? 'refreshed' : 'merged'
     }
@@ -164,8 +283,7 @@ export function syncAgentsGuideFile(
   if (options?.forceRefresh === true) {
     store.saveSnapshot?.('before: refresh AGENTS.md', captureSpaceSnapshotFiles(paths))
     atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
-    store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
-    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    persistManagedRecord()
     try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
     return 'refreshed'
   }
@@ -176,8 +294,7 @@ export function syncAgentsGuideFile(
   if (looksLikeLegacyTemplate) {
     store.saveSnapshot?.('before: migrate legacy AGENTS.md to mergeable layout', captureSpaceSnapshotFiles(paths))
     atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
-    store.setKv(KV_AGENTS_MANAGED_SHA, nextSha)
-    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    persistManagedRecord()
     try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
     return 'migrated'
   }
@@ -258,24 +375,29 @@ export function resolveSafeSpacePath(rootDir: string, relPath: string): string {
   return resolved
 }
 
-/** List relative POSIX file paths inside `library/` (sorted, bounded for concise recall() signposts). */
+/** Walk a changing library/archive without following links or dropping sibling directories on a read error. */
+export function* walkLibraryFiles(dir: string, prefix = ''): Generator<string> {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name.startsWith('.')) continue
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) yield* walkLibraryFiles(path.join(dir, entry.name), rel)
+    else if (entry.isFile()) yield rel
+  }
+}
+
+/** Legacy path-only listing; workspace-aware recall uses the ranked catalog instead. */
 export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
   const results: string[] = []
-  const walk = (absDir: string, prefix: string): void => {
-    if (!fs.existsSync(absDir) || results.length >= maxItems) return
-    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
-      if (entry.name.startsWith('.')) continue
-      const abs = path.join(absDir, entry.name)
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
-      if (entry.isDirectory()) {
-        walk(abs, rel)
-      } else if (entry.isFile()) {
-        results.push(rel)
-        if (results.length >= maxItems) return
-      }
-    }
+  for (const rel of walkLibraryFiles(paths.libraryDir)) {
+    if (results.length >= maxItems) break
+    results.push(rel)
   }
-  walk(paths.libraryDir, '')
   return results.sort()
 }
 
@@ -284,6 +406,7 @@ export function listSpaceContentFiles(paths: SpacePaths): string[] {
   const results: string[] = []
   if (fs.existsSync(paths.memoryFile)) results.push('MEMORY.md')
   if (fs.existsSync(paths.agentsFile)) results.push('AGENTS.md')
+  if (fs.existsSync(path.join(paths.rootDir, 'QUESTIONS.md'))) results.push('QUESTIONS.md')
   const walk = (absDir: string, prefix: string): void => {
     if (!fs.existsSync(absDir)) return
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -323,7 +446,7 @@ export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: Record<strin
     }
   }
   for (const [rel, content] of Object.entries(files)) {
-    if (rel !== 'MEMORY.md' && !rel.startsWith('library/') && !rel.startsWith('archive/')) continue
+    if (rel !== 'MEMORY.md' && rel !== 'QUESTIONS.md' && !rel.startsWith('library/') && !rel.startsWith('archive/')) continue
     const abs = resolveSafeSpacePath(paths.rootDir, rel)
     atomicWriteText(abs, content)
   }

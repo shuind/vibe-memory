@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli/index.ts'
@@ -45,6 +46,26 @@ afterEach(() => {
 })
 
 describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () => {
+  it('keeps CLI JSON and rendered catalogs consistent when the current project sorts past the display limit', async () => {
+    const dir = makeTempDir()
+    const env = { VIBE_MEMORY_ROOT: dir, VIBE_MEMORY_CONFIG: path.join(dir, 'config.json'), DSH_HOME: path.join(dir, 'empty') }
+    const library = path.join(dir, 'default', 'library')
+    fs.mkdirSync(library, { recursive: true })
+    for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(library, `${i}.md`), '普通资料')
+    fs.writeFileSync(path.join(library, 'zzz.md'), '---\nworkspaces: ["C:/work/alpha"]\n---\n## 窗口\n最近几条对话要限定在同目录。')
+    const flags = ['--cwd', 'C:/work/alpha/src', '--no-sync']
+    const recall = await captureCli(['recall', ...flags], env)
+    expect(recall.stdout).toContain('showing 60 of 61 files')
+    expect(recall.stdout).toContain('Outline: L4 窗口')
+    const deep = await captureCli(['deeprecall', '为什么最近几条对话只看同目录？', ...flags, '--json'], env)
+    const json = JSON.parse(deep.stdout)
+    expect(json.libraryFileCount).toBe(61)
+    expect(json.libraryFiles).toHaveLength(60)
+    expect(json.libraryFiles).toContain('zzz.md')
+    expect(json.libraryEntries[0].path).toBe('zzz.md')
+    expect(json.libraryHits[0]).toMatchObject({ path: 'zzz.md', startLine: 4, endLine: 5, matchedWorkspace: true })
+  })
+
   it('decodes multi-frame concatenated zstd DSH v4 logs and syncs pure dialogues from disk', () => {
     const dir = makeTempDir()
     const dshHome = path.join(dir, '.dsh')
@@ -188,9 +209,25 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
     expect(deepRes.stdout).toContain('demo:s1')
     expect(deepRes.stdout).toContain('[same workspace]')
 
+    // deeprecall direct verbatim read via --source-key (supports sessionId/prefix) + --tail
+    const deepReadTail = await captureCli(['deeprecall', '--source-key', 's1', '--tail', '2', '--no-sync'], env)
+    expect(deepReadTail.stdout).toContain('[Deep Recall · Dialogue ·')
+    expect(deepReadTail.stdout).toContain('demo:s1')
+    expect(deepReadTail.stdout).toContain('好的，默认同目录过滤。')
+    expect(deepReadTail.stdout).not.toContain('全走 AGENTS.md')
+
+    // deeprecall browse/list mode (no query, no --source-key) with --harness and --sort
+    const deepList = await captureCli(['deeprecall', '--harness', 'demo', '--sort', 'longest', '--no-sync'], env)
+    expect(deepList.stdout).toContain('[Deep Recall · Browse ·')
+    expect(deepList.stdout).toContain('demo:s1')
+
     const readRes = await captureCli(['dialogues', 'read', 'demo:s1'], env)
     expect(readRes.stdout).toContain('【用户 · 1】')
     expect(readRes.stdout).toContain('全走 AGENTS.md')
+
+    const readTailRes = await captureCli(['dialogues', 'read', 's1', '--tail', '2'], env)
+    expect(readTailRes.stdout).toContain('【助手 · 2】')
+    expect(readTailRes.stdout).not.toContain('【用户 · 1】')
 
     // 5. Snapshots list + rollback restores empty MEMORY.md cleanly while keeping custom AGENTS.md.
     const snapList = await captureCli(['snapshots', 'list', '--json'], env)
@@ -199,5 +236,78 @@ describe('harness-agnostic vibe-memory CLI & standalone DSH v4 disk sync', () =>
     await captureCli(['snapshots', 'rollback', String(snaps[snaps.length - 1]!.id)], env)
     expect(fs.readFileSync(path.join(memRoot, 'default', 'MEMORY.md'), 'utf8')).toBe('')
     expect(fs.readFileSync(agentsPath, 'utf8')).toBe('# Custom User Vibe Guide\n')
+  })
+
+  it('never modifies AGENTS.md or creates disk state during read-only CLI commands; only init upgrades AGENTS.md', async () => {
+    const dir = makeTempDir()
+    const memRoot = path.join(dir, 'memories')
+    const cfgPath = path.join(dir, 'config.json')
+    const dshHome = path.join(dir, 'empty-dsh')
+    const env = {
+      VIBE_MEMORY_ROOT: memRoot,
+      VIBE_MEMORY_CONFIG: cfgPath,
+      DSH_HOME: dshHome,
+    }
+
+    // 1. Read-only commands on an uninitialized space create ZERO directories or files.
+    const coldRecall = await captureCli(['recall', '--no-sync'], env)
+    expect(coldRecall.code).toBe(0)
+    const coldDeep = await captureCli(['deeprecall', '--no-sync', 'anything'], env)
+    expect(coldDeep.code).toBe(0)
+    expect(coldDeep.stdout).toContain('Query: anything')
+    const coldDeepRead = await captureCli(['deeprecall', '--source-key', 'anything', '--no-sync'], env)
+    expect(coldDeepRead.code).toBe(0)
+    expect(coldDeepRead.stdout).toContain('Dialogue Not Found')
+    const coldSnaps = await captureCli(['snapshots', 'list', '--json'], env)
+    expect(JSON.parse(coldSnaps.stdout)).toEqual({ snapshots: [] })
+    const coldDlgs = await captureCli(['dialogues', 'list', '--json'], env)
+    expect((JSON.parse(coldDlgs.stdout) as { count: number }).count).toBe(0)
+    const coldSources = await captureCli(['sources', 'list'], env)
+    expect((JSON.parse(coldSources.stdout) as { sources: unknown[] }).sources).toEqual([])
+    expect(fs.existsSync(memRoot)).toBe(false)
+
+    // 2. Seed an older legacy AGENTS.md + legacy state.sqlite (with old dialogues_fts table):
+    //    read-only commands must NEVER migrate the DB (drop dialogues_fts / VACUUM) or rewrite AGENTS.md.
+    const spaceDir = path.join(memRoot, 'default')
+    fs.mkdirSync(path.join(spaceDir, '.meta'), { recursive: true })
+    const agentsPath = path.join(spaceDir, 'AGENTS.md')
+    const upstreamPath = path.join(spaceDir, '.meta', 'AGENTS.upstream.md')
+    const dbPath = path.join(spaceDir, '.meta', 'state.sqlite')
+    const legacyGuide = '# Vibe Memory · 默认 (default)\n\n## 工具与命令\nold version guide\n'
+    fs.writeFileSync(agentsPath, legacyGuide, 'utf8')
+    const seedStore = new MemorySqliteStore(dbPath)
+    seedStore.close()
+    const legacyRawDb = new DatabaseSync(dbPath)
+    legacyRawDb.exec("CREATE TABLE dialogues_fts(body TEXT); INSERT INTO dialogues_fts VALUES ('legacy');")
+    legacyRawDb.close()
+    const dbStatBefore = fs.statSync(dbPath)
+
+    await captureCli(['snapshots', 'list'], env)
+    await captureCli(['recall', '--no-sync'], env)
+    await captureCli(['deeprecall', 'test', '--no-sync'], env)
+    await captureCli(['dialogues', 'list'], env)
+    await captureCli(['sources', 'list'], env)
+
+    const dbStatAfterReadOnly = fs.statSync(dbPath)
+    expect(dbStatAfterReadOnly.size).toBe(dbStatBefore.size)
+    expect(dbStatAfterReadOnly.mtimeMs).toBe(dbStatBefore.mtimeMs)
+    const verifyLegacyDb = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const ftsRow = verifyLegacyDb.prepare("SELECT name FROM sqlite_master WHERE name = 'dialogues_fts'").get()
+      expect(ftsRow).toBeDefined()
+    } finally {
+      verifyLegacyDb.close()
+    }
+
+    // Even syncing recall must NOT touch AGENTS.md.
+    await captureCli(['recall'], env)
+    expect(fs.readFileSync(agentsPath, 'utf8')).toBe(legacyGuide)
+    expect(fs.existsSync(upstreamPath)).toBe(false)
+
+    // 3. Explicit `vibe-memory init` upgrades/migrates AGENTS.md cleanly.
+    const initRes = await captureCli(['init', '--json'], env)
+    expect(initRes.code).toBe(0)
+    expect((JSON.parse(initRes.stdout) as { initialized: Array<{ guideStatus: string }> }).initialized[0]!.guideStatus).toBe('migrated')
+    expect(fs.readFileSync(agentsPath, 'utf8')).toContain('<!-- vibe-memory:managed:start -->')
   })
 })

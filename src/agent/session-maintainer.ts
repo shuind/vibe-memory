@@ -5,10 +5,13 @@
  * directory (`cwd = space.rootDir`). Users can inspect it directly in DSH, switch its
  * model/effort natively, chat with it, or reset/delete it anytime without losing memory.
  *
- * Anti-echo: every maintainer session ID is permanently recorded in `excluded_sessions`
- * so DSH pure-dialogue sync never ingests the maintainer's own conversation.
+ * Anti-loop: human conversations inside maintainer sessions ARE synced to pure dialogues
+ * (so deeprecall, reset sessions, and other harnesses never lose direct user calibration),
+ * while synthetic plugin wake turns are stripped during dialogue projection and
+ * `maintainSpace` skips the active maintainer session's own key.
  */
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -87,16 +90,19 @@ export class DshSessionMaintainer implements MaintainerDriver {
   adoptAgent(agent: Agent): void {
     const id = String(agent.id)
     const space = this.getSpace()
-    ensureSpaceLayout(this.paths, {
-      store: this.store,
-      agentsGuide: buildMaintainerGuide({
-        spaceId: space.id,
-        spaceLabel: space.label,
-        paths: this.paths,
-        tokenLimit: space.memoryTokenLimit,
-      }),
-    })
-    this.store.addExcludedSession(id, 'maintainer')
+    if (!fs.existsSync(this.paths.agentsFile)) {
+      ensureSpaceLayout(this.paths, {
+        store: this.store,
+        agentsGuide: buildMaintainerGuide({
+          spaceId: space.id,
+          spaceLabel: space.label,
+          paths: this.paths,
+          tokenLimit: space.memoryTokenLimit,
+        }),
+      })
+    } else {
+      ensureSpaceLayout(this.paths)
+    }
     this.store.setKv(KV_MAINTAINER_SESSION_ID, id)
     this.attachMaintainerCapabilities(agent.ctx)
   }
@@ -106,14 +112,19 @@ export class DshSessionMaintainer implements MaintainerDriver {
       this.running = true
       try {
         const space = this.getSpace()
-        ensureSpaceLayout(this.paths, {
-          agentsGuide: buildMaintainerGuide({
-            spaceId: space.id,
-            spaceLabel: space.label,
-            paths: this.paths,
-            tokenLimit: space.memoryTokenLimit,
-          }),
-        })
+        if (!fs.existsSync(this.paths.agentsFile)) {
+          ensureSpaceLayout(this.paths, {
+            store: this.store,
+            agentsGuide: buildMaintainerGuide({
+              spaceId: space.id,
+              spaceLabel: space.label,
+              paths: this.paths,
+              tokenLimit: space.memoryTokenLimit,
+            }),
+          })
+        } else {
+          ensureSpaceLayout(this.paths)
+        }
         if (request.snapshotReason) {
           this.store.saveSnapshot(request.snapshotReason, captureSpaceSnapshotFiles(this.paths))
         }
@@ -158,8 +169,6 @@ export class DshSessionMaintainer implements MaintainerDriver {
   }
 
   async resetSession(): Promise<void> {
-    const existingId = this.getSessionId()
-    if (existingId) this.store.addExcludedSession(existingId, 'maintainer-retired')
     if (this.handle !== undefined) {
       const h = this.handle
       this.handle = undefined
@@ -189,7 +198,6 @@ export class DshSessionMaintainer implements MaintainerDriver {
     if (savedId) {
       const live = agents.get(savedId as SessionId)
       if (live !== undefined) {
-        this.store.addExcludedSession(savedId, 'maintainer')
         this.attachMaintainerCapabilities(live.ctx)
         return live
       }
@@ -203,7 +211,6 @@ export class DshSessionMaintainer implements MaintainerDriver {
     // 2. Try resuming the persisted maintainer session on disk.
     if (savedId) {
       try {
-        this.store.addExcludedSession(savedId, 'maintainer')
         const handle = await agents.resume({
           resumeSessionId: savedId as SessionId,
           ...(agentOptions !== undefined ? { agentOptions } : {}),
@@ -223,7 +230,6 @@ export class DshSessionMaintainer implements MaintainerDriver {
 
     // 3. Create a brand-new persisted DSH Session scoped to the space rootDir.
     const freshId = `memory-${this.spaceId}-${randomUUID()}` as SessionId
-    this.store.addExcludedSession(String(freshId), 'maintainer')
     this.store.setKv(KV_MAINTAINER_SESSION_ID, String(freshId))
 
     const handle = await agents.create({

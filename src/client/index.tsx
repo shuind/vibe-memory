@@ -1,14 +1,16 @@
-/** Minimal DSH Settings UI for @shuind/vibe-memory over authenticated Typert RPC. */
+/** DSH Settings and Session UI for @shuind/vibe-memory over authenticated Typert RPC. */
 import { useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
 import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
-import { memoryRemoteContribution } from '../contracts/remote-schema.ts'
+import { memoryRemoteContribution, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import type { MemorySpaceStatus } from '../contracts/types.ts'
+import { SupervisorEntry, supervisorEn, supervisorZh } from './supervisor.tsx'
 
 const NS = 'dsh-memory' as const
 
 const en = {
+  ...supervisorEn,
   settingsTabLabel: 'Memory',
   bundleSummary: 'Cross-harness persistent memory maintained by a dedicated DSH session, with zero-injection recall() and deeprecall().',
   bundlePath: 'Open Settings -> Memory to manage spaces, maintainer session, and pure-dialogue exports.',
@@ -38,6 +40,7 @@ const en = {
 } as const
 
 const zh = {
+  ...supervisorZh,
   settingsTabLabel: '记忆',
   bundleSummary: '由独立 DSH 会话持续维护的跨 Harness 长期记忆：零注入 recall() / deeprecall()，有限 MEMORY.md + 自建资料库 + zstd 压缩纯对话库。',
   bundlePath: '请在「设置 → 记忆」中管理记忆空间、维护会话与纯对话导出。',
@@ -81,6 +84,7 @@ interface DialogueHit {
 }
 
 interface DshMemoryClientApi {
+  supervise(input: SupervisorInput): Promise<RemoteResult<SupervisorView>>
   overview(): Promise<RemoteResult<{ spaces: MemorySpaceStatus[] }>>
   readMemory(input: { spaceId: string }): Promise<RemoteResult<{ space: string; memory: string; tokens: number; limit: number }>>
   saveMemory(input: { spaceId: string; content: string }): Promise<RemoteResult<{ tokens: number; limit: number; bytes: number }>>
@@ -522,8 +526,24 @@ export function applyMemoryClient(ctx: Context): void {
   const t = host.locale?.bind(NS) ?? ((key: string) => key)
   const bridge = createMemoryRemoteBridge(ctx)
   const injected = (): MemorySettingsInjected => ({ bridge })
+  const supervise = async (input: SupervisorInput): Promise<SupervisorView> => {
+    await bridge.ready
+    return unwrap(await bridge.api().supervise(input))
+  }
 
   const disposers: Array<() => void> = []
+  const headerSlot = 'conversation.session.header.utilities'
+  disposers.push(
+    slots.inject(headerSlot, () =>
+      slots.register({
+        name: headerSlot,
+        id: 'dsh-memory-supervisor',
+        order: 35,
+        locale: NS,
+        inject: () => ({ supervise }),
+      }, SupervisorEntry),
+    ),
+  )
   disposers.push(
     slots.inject('settings.section', () =>
       slots.register({

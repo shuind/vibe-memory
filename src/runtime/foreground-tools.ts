@@ -2,16 +2,15 @@
  * Foreground tools exposed to ordinary DSH sessions.
  *
  * Strictly TWO tools, ZERO system-prompt injection:
- * - `recall()`: zero-parameter immediate read of the active space's MEMORY.md + paths.
- * - `deeprecall({ query? })`: delegates deep recall to the space's Maintenance Session.
+ * - `recall()`: zero-parameter immediate read of the active space's MEMORY.md + L0/L1 library/ + same-workspace recent dialogues.
+ * - `deeprecall(...)`: pure-local, zero-LLM first-hand retrieval & verbatim reading across library/, archive/, and cross-harness pure dialogues.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { MemoryRuntime } from './manager.ts'
-import { formatLibraryRecallBlocks } from '../storage/library-index.ts'
+import { formatLibraryLocation, formatLibraryRecallBlocks } from '../storage/library-index.ts'
 import { formatRecentDialoguesWindow } from '../storage/sqlite-store.ts'
-import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 
 function readCallerCwd(exec: { agent?: unknown }): string | undefined {
   const agent = exec.agent as { session?: { header?: { cwd?: unknown } } } | undefined
@@ -23,54 +22,6 @@ function readCallerSessionId(exec: { agent?: unknown }): string | undefined {
   const agent = exec.agent as { id?: unknown; session?: { id?: unknown; header?: { id?: unknown } } } | undefined
   const raw = agent?.id ?? agent?.session?.id ?? agent?.session?.header?.id
   return typeof raw === 'string' && raw.length > 0 ? raw : undefined
-}
-
-async function readCallerRecentDialogue(exec: { agent?: unknown }, maxChars = 4000): Promise<string | undefined> {
-  type EventLike = {
-    type?: string
-    data?: {
-      message?: { content?: unknown; source?: { kind?: unknown } }
-      content?: unknown
-      source?: { kind?: unknown }
-    }
-  }
-  const session = (exec.agent as {
-    session?: {
-      readEvents?: (fromSeq?: number) => Promise<readonly EventLike[]>
-      snapshotEvents?: (fromSeq?: number) => readonly EventLike[]
-      events?: readonly EventLike[]
-    }
-  } | undefined)?.session
-  if (session === undefined) return undefined
-
-  let events: readonly EventLike[] = []
-  if (typeof session.readEvents === 'function') {
-    try { events = await session.readEvents() } catch {}
-  }
-  if (events.length === 0 && typeof session.snapshotEvents === 'function') {
-    try { events = session.snapshotEvents() } catch {}
-  }
-  if (events.length === 0 && Array.isArray(session.events)) {
-    events = session.events
-  }
-  if (events.length === 0) return undefined
-
-  const lines: string[] = []
-  for (const ev of events.slice(-32)) {
-    if (ev.type === 'user/message') {
-      const msg = ev.data?.message !== undefined && typeof ev.data.message === 'object' ? ev.data.message : ev.data
-      const kind = msg?.source?.kind
-      if (kind !== undefined && kind !== 'user' && kind !== 'human') continue
-      const text = extractTextBlocks(msg?.content)
-      if (text) lines.push(`User: ${text}`)
-    } else if (ev.type === 'assistant/message') {
-      const text = extractTextBlocks(ev.data?.message?.content)
-      if (text) lines.push(`Assistant: ${text}`)
-    }
-  }
-  if (lines.length === 0) return undefined
-  const joined = lines.slice(-8).join('\n\n')
-  return joined.length > maxChars ? joined.slice(-maxChars) : joined
 }
 
 export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefinition[] {
@@ -92,6 +43,7 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
           memoryFile: { type: 'string', required: true },
           libraryDir: { type: 'string', required: true },
           libraryFiles: { type: 'array', items: { type: 'string' }, required: true },
+          libraryFileCount: { type: 'number', required: true },
           libraryEntries: {
             type: 'array',
             required: true,
@@ -135,9 +87,7 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
           text: [
             `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
             `MEMORY.md: ${value.memoryFile}`,
-            value.libraryFiles.length > 0
-              ? `library/: ${value.libraryDir} (${value.libraryFiles.length} files)`
-              : `library/: ${value.libraryDir} (empty)`,
+            formatLibraryLocation(value.libraryDir, value.libraryEntries.length, value.libraryFileCount),
             `archive/: ${value.archiveDir}`,
             ``,
             value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
@@ -161,11 +111,40 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
 
   const deepRecallTool = defineTool({
     name: 'deeprecall',
-    description: 'Ask the memory maintainer agent to deeply recall context across the memory space, library, archive, and cross-harness historical dialogues. Omit query to let it infer what historical context helps the current conversation.',
+    description: 'Fast, pure-local, first-hand retrieval over library/, archive/, and cross-harness pure dialogues (zero LLM summarization). Pass `query` to search sections & dialogues (supports keywords, questions, and session IDs/prefixes), pass `sourceKey` to read verbatim dialogue turns directly (supports exact sourceKey, sessionId, or unique prefix, plus `offset`/`tail`/`maxChars`), or omit both to browse library L0/L1 and list cross-harness dialogues.',
     parameters: {
       query: {
         type: 'string',
-        description: 'Optional description of what you want to recall from past experience or cross-harness history.',
+        description: 'Keywords, question, or session ID fragment to search across library/, archive/, and pure dialogues.',
+      },
+      sourceKey: {
+        type: 'string',
+        description: 'Direct verbatim read of a pure dialogue by exact sourceKey (e.g. "antigravity:f8220f1a-..."), sessionId, or unique prefix (e.g. "f8220f1a").',
+      },
+      harness: {
+        type: 'string',
+        description: 'Optional harness filter for search/list (e.g. "dsh", "codex", "claude-code", "antigravity", "pi").',
+      },
+      sort: {
+        type: 'string',
+        enum: ['recent', 'longest'],
+        description: 'Sort order when listing dialogues (when both query and sourceKey are omitted; default "recent").',
+      },
+      limit: {
+        type: 'number',
+        description: 'Max items/hits to return for search or list (default 12).',
+      },
+      offset: {
+        type: 'number',
+        description: '0-based turn offset when reading with sourceKey, or pagination offset when listing.',
+      },
+      tail: {
+        type: 'number',
+        description: 'With sourceKey, read the latest N turns instead of starting from offset 0.',
+      },
+      maxChars: {
+        type: 'number',
+        description: 'Max characters returned when reading with sourceKey (default 24000, max 120000).',
       },
     },
     output: {
@@ -174,8 +153,8 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         additionalProperties: false,
         properties: {
           space: { type: 'string', required: true },
-          sessionId: { type: 'string', required: true },
-          answer: { type: 'string', required: true },
+          mode: { type: 'string', required: true },
+          text: { type: 'string', required: true },
           rootDir: { type: 'string', required: true },
           memoryFile: { type: 'string', required: true },
           libraryDir: { type: 'string', required: true },
@@ -183,20 +162,39 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `${value.answer}\n\n[space=${value.space}, library=${value.libraryDir}]`,
+        text: value.text,
       }],
     },
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const cwd = readCallerCwd(exec)
       const query = typeof args.query === 'string' && args.query.trim().length > 0 ? args.query.trim() : undefined
-      const callerRecentDialogue = await readCallerRecentDialogue(exec)
-      return runtime.deepRecall({
+      const sourceKey = typeof args.sourceKey === 'string' && args.sourceKey.trim().length > 0 ? args.sourceKey.trim() : undefined
+      const harness = typeof args.harness === 'string' && args.harness.trim().length > 0 ? args.harness.trim() : undefined
+      const sort = args.sort === 'longest' ? 'longest' : args.sort === 'recent' ? 'recent' : undefined
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined
+      const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : undefined
+      const tail = typeof args.tail === 'number' && Number.isFinite(args.tail) ? args.tail : undefined
+      const maxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : undefined
+      const res = await runtime.deepRecall({
         ...(cwd !== undefined ? { cwd } : {}),
         ...(query !== undefined ? { query } : {}),
-        ...(callerRecentDialogue !== undefined ? { callerRecentDialogue } : {}),
-        ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        ...(sourceKey !== undefined ? { sourceKey } : {}),
+        ...(harness !== undefined ? { harness } : {}),
+        ...(sort !== undefined ? { sort } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(offset !== undefined ? { offset } : {}),
+        ...(tail !== undefined ? { tail } : {}),
+        ...(maxChars !== undefined ? { maxChars } : {}),
       })
+      return {
+        space: res.space,
+        mode: res.mode,
+        text: res.text,
+        rootDir: res.rootDir,
+        memoryFile: res.memoryFile,
+        libraryDir: res.libraryDir,
+      }
     },
   })
 

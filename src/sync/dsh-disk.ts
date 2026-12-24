@@ -9,7 +9,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
-import { projectDshEventsToDialogue, type DshSyncResult } from './dsh-dialogue.ts'
+import { collectDshSessionFiles, projectDshEventsToDialogue, type DshSyncResult } from './dsh-dialogue.ts'
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
@@ -58,30 +58,6 @@ function readCachedDshTitle(dshHome: string, sessionId: string): string | undefi
   return undefined
 }
 
-function collectDshSessionFiles(sessionsRoot: string): string[] {
-  const files: string[] = []
-  if (!fs.existsSync(sessionsRoot)) return files
-  const walk = (dir: string, depth: number): void => {
-    if (depth > 4) return
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) {
-        walk(full, depth + 1)
-      } else if (entry.isFile() && entry.name === 'session.v4.jsonl.zstd') {
-        files.push(full)
-      }
-    }
-  }
-  walk(sessionsRoot, 0)
-  return files
-}
-
 export function syncDshSessionsFromDisk(
   store: MemorySqliteStore,
   options?: {
@@ -111,7 +87,11 @@ export function syncDshSessionsFromDisk(
     const dirId = path.basename(path.dirname(filePath))
     const quickKey = `dsh:${dirId}`
     const quickWatermark = `dsh2-disk:${stat.size}:${Math.trunc(stat.mtimeMs)}`
-    if (store.isSessionExcluded(dirId) || store.getWatermark(quickKey) === quickWatermark) {
+    if (
+      store.isSessionExcluded(dirId)
+      || store.getWatermark(quickKey) === quickWatermark
+      || store.getKv(`empty_wm:${quickKey}`) === quickWatermark
+    ) {
       skipped++
       continue
     }
@@ -122,6 +102,7 @@ export function syncDshSessionsFromDisk(
       const text = decompressConcatenatedZstd(raw).toString('utf8')
       const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0)
       if (lines.length === 0) {
+        store.setKv(`empty_wm:${quickKey}`, quickWatermark)
         skipped++
         continue
       }
@@ -133,7 +114,12 @@ export function syncDshSessionsFromDisk(
         origin?: string
       }
       const sessionId = String(headerObj.id || dirId)
-      if (headerObj.origin === 'subagent' || store.isSessionExcluded(sessionId)) {
+      if (headerObj.origin === 'subagent') {
+        store.setKv(`empty_wm:${quickKey}`, quickWatermark)
+        skipped++
+        continue
+      }
+      if (store.isSessionExcluded(sessionId)) {
         skipped++
         continue
       }
@@ -168,6 +154,7 @@ export function syncDshSessionsFromDisk(
         rawPath: filePath,
       }
       if (doc.turns.length === 0) {
+        store.setKv(`empty_wm:${sourceKey}`, quickWatermark)
         skipped++
         continue
       }

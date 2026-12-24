@@ -26,6 +26,73 @@ afterEach(() => {
 })
 
 describe('library-index (progressive L0/L1 catalog, cwd workspace matching, section search)', () => {
+  it('treats an explicit workspace as a one-way binding, not a hint or a name alias', () => {
+    const score = (cwd: string) => scoreWorkspaceMatch('项目/alpha.md', ['C:/work/alpha', 'D:/work/second'], cwd)
+    expect(score('C:/work/alpha')).toBeGreaterThanOrEqual(100)
+    expect(score('D:/work/second/src')).toBeGreaterThanOrEqual(100)
+    for (const cwd of ['C:/work', 'C:/work/alpha-copy', 'D:/other/alpha', 'D:/other/alpha-fork']) {
+      expect(score(cwd)).toBe(0)
+    }
+    expect(scoreWorkspaceMatch('alpha.md', ['~'], path.join(os.homedir(), 'alpha'))).toBe(0)
+  })
+
+  it('recognizes a declared source path in legacy notes, not examples, arbitrary references or parents', () => {
+    const settings = normalizeMemorySettings({ rootDir: makeTempDir() })
+    const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+    ensureSpaceLayout(paths)
+    const repo = 'Desktop/cli/dsh-memory'
+    const cwd = path.join(os.homedir(), repo, 'src')
+    const source = `源码在 \`${repo}\`。`
+    fs.writeFileSync(path.join(paths.libraryDir, 'vibe-memory.md'), `# Vibe Memory\n## 名字改到哪一层\n${source}`)
+    fs.writeFileSync(path.join(paths.libraryDir, 'other.md'), `调用 \`${repo}\`\n\n\`\`\`md\n${source}\n\`\`\``)
+    fs.writeFileSync(path.join(paths.libraryDir, 'bound.md'), `---\nworkspaces: ["~/another"]\n---\n${source}`)
+    fs.writeFileSync(path.join(paths.libraryDir, 'broad.md'), '源码在 `Desktop/cli`。')
+    const current = (dir: string) => indexLibraryEntries(paths, { cwd: dir }).filter(e => e.matchedWorkspace).map(e => e.path)
+    expect(current(cwd)).toEqual(['vibe-memory.md'])
+    expect(current(path.join(os.homedir(), 'Desktop/cli'))).toEqual([])
+    expect(current(path.join(os.homedir(), `${repo}-fork`))).toEqual([])
+    expect(searchSpaceMarkdown(paths, '名字', { cwd })[0]!.matchedWorkspace).toBe(true)
+  })
+
+  it('ranks the answer to a Chinese question over project-name and partial overlaps', () => {
+    const settings = normalizeMemorySettings({ rootDir: makeTempDir() })
+    const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+    ensureSpaceLayout(paths)
+    fs.writeFileSync(path.join(paths.libraryDir, 'vibe-memory.md'), [
+      '# Vibe Memory',
+      '## 名字改到哪一层',
+      'vibe-memory 改名记录。此版本已包含同目录过滤。',
+      '## 刚聊完，什么该跟过来？',
+      '想显示最近几条对话，又觉得可能完全无关，最终选了同目录过滤。',
+    ].join('\n'))
+    fs.writeFileSync(path.join(paths.libraryDir, 'other.md'), '## 为什么要升级？\n调整了目录。')
+    for (const query of ['为什么最近几条对话只看同目录？', 'vibe-memory 为什么最近几条对话只看同目录？', '最近几条']) {
+      const hits = searchSpaceMarkdown(paths, query, { limit: 1 })
+      expect(hits[0]).toMatchObject({ path: 'vibe-memory.md', startLine: 4, endLine: 5 })
+    }
+    expect(searchSpaceMarkdown(paths, '为什么要拆分数据库？')).toEqual([])
+  })
+
+  it('limits output only after considering late library and archive files', () => {
+    const settings = normalizeMemorySettings({ rootDir: makeTempDir() })
+    const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+    ensureSpaceLayout(paths)
+    for (let i = 0; i < 120; i++) {
+      fs.writeFileSync(path.join(paths.libraryDir, `${i}.md`), '普通资料')
+      if (i < 60) fs.writeFileSync(path.join(paths.archiveDir, `${i}.md`), '旧资料')
+    }
+    const cwd = 'C:/work/alpha'
+    fs.writeFileSync(path.join(paths.libraryDir, 'zzz.md'), '---\nworkspaces: ["C:/work/alpha"]\n---\n## 泳道部署\n### 运行\nlate-marker')
+    fs.writeFileSync(path.join(paths.archiveDir, 'zzz.md'), 'late-marker')
+    const entries = indexLibraryEntries(paths, { cwd })
+    expect(entries).toHaveLength(60)
+    expect(entries[0]).toMatchObject({ path: 'zzz.md', matchedWorkspace: true })
+    expect(indexLibraryEntries(paths, { cwd, maxItems: 1 })).toEqual(entries.slice(0, 1))
+    expect(searchSpaceMarkdown(paths, 'late-marker', { cwd }).map(h => h.scope)).toEqual(['library', 'archive'])
+    expect(searchSpaceMarkdown(paths, 'late-marker', { includeArchive: false })).toHaveLength(1)
+    expect(searchSpaceMarkdown(paths, '泳道部署')[0]).toMatchObject({ startLine: 4, heading: '泳道部署' })
+  })
+
   it('extracts L0 summaries from frontmatter, H1 subtitles, redundant-H1 lead sentences, and ignores code-fence headings', () => {
     const root = makeTempDir()
     const settings = normalizeMemorySettings({ rootDir: root })

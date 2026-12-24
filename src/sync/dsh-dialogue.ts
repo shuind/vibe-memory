@@ -1,8 +1,11 @@
 /** Native DSH pure-dialogue projection via ctx.sessionQuery (no external harness hardcoding). */
+import fs from 'node:fs'
+import path from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionLogSnapshot, SessionRecord } from '@deepseek-ai/dsh-session-query'
 import type { DialogueTurn, PureDialogueDocument } from '../contracts/types.ts'
+import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 
 export interface SessionQueryLike {
@@ -16,6 +19,65 @@ export interface DshSyncResult {
   readonly ingested: number
   readonly skipped: number
   readonly errors: readonly string[]
+}
+
+export interface DshDiskSessionStat {
+  readonly sessionId: string
+  readonly filePath: string
+  readonly size: number
+  readonly mtimeMs: number
+  readonly watermark: string
+}
+
+/** Collect all persisted DSH v4 session files under `<dshHome>/sessions`. */
+export function collectDshSessionFiles(sessionsRoot: string): string[] {
+  const files: string[] = []
+  if (!fs.existsSync(sessionsRoot)) return files
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full, depth + 1)
+      } else if (entry.isFile() && entry.name === 'session.v4.jsonl.zstd') {
+        files.push(full)
+      }
+    }
+  }
+  walk(sessionsRoot, 0)
+  return files
+}
+
+/** Fast O(N) stat-only index mapping DSH sessionId -> on-disk size/mtime watermark. */
+export function indexDshSessionDiskStats(dshHome?: string): Map<string, DshDiskSessionStat> {
+  const home = dshHome ?? resolveDshHomeDir()
+  const sessionsRoot = path.join(home, 'sessions')
+  const files = collectDshSessionFiles(sessionsRoot)
+  const index = new Map<string, DshDiskSessionStat>()
+  for (const filePath of files) {
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(filePath)
+    } catch {
+      continue
+    }
+    const sessionId = path.basename(path.dirname(filePath))
+    const mtimeMs = Math.trunc(stat.mtimeMs)
+    index.set(sessionId, {
+      sessionId,
+      filePath,
+      size: stat.size,
+      mtimeMs,
+      watermark: `dsh2-disk:${stat.size}:${mtimeMs}`,
+    })
+  }
+  return index
 }
 
 /** Extract only visible text blocks (drops reasoning, tool-call, tool-result, binary/attachment blobs). */
@@ -32,7 +94,7 @@ export function extractTextBlocks(content: unknown): string {
   return parts.join('\n').trim()
 }
 
-function isHumanUserMessage(message: unknown): boolean {
+export function isHumanUserMessage(message: unknown): boolean {
   if (!message || typeof message !== 'object') return false
   const msg = message as { role?: unknown; source?: { kind?: unknown } }
   if (msg.role !== undefined && msg.role !== 'user') return false
@@ -42,24 +104,49 @@ function isHumanUserMessage(message: unknown): boolean {
   return false
 }
 
-/** Project a DSH session event log into clean User <-> Assistant pure dialogue turns. */
+/** Detect plugin-generated automated wake / legacy deeprecall prompts so only genuine human dialogue turns are projected. */
+export function isSyntheticPluginPrompt(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.startsWith('[来自当前会话的 deeprecall 请求]')) return true
+  if (
+    (trimmed.startsWith('后台例行维护唤醒。') || trimmed.startsWith('手动触发维护。'))
+    && trimmed.includes('当前 MEMORY.md 用量：')
+  ) {
+    return true
+  }
+  return false
+}
+
+function isSyntheticPluginTitle(title: string): boolean {
+  const trimmed = title.trim()
+  return (
+    trimmed.startsWith('后台例行维护唤醒')
+    || trimmed.startsWith('手动触发维护')
+    || trimmed.startsWith('[来自当前会话的 deeprecall 请求]')
+  )
+}
+
+/** Project a DSH session event log into clean User <-> Assistant pure dialogue turns (stripping synthetic plugin wake turns). */
 export function projectDshEventsToDialogue(
   header: SessionHeader,
   events: readonly SessionEvent[],
   title?: string,
 ): PureDialogueDocument {
   const turns: DialogueTurn[] = []
-  let startedAt = header.createdAt ?? 0
-  let updatedAt = header.createdAt ?? 0
+  let startedAt = 0
+  let updatedAt = 0
+  let skipSyntheticReply = false
+
+  const recordTime = (evTime: number | undefined): void => {
+    if (evTime === undefined) return
+    if (startedAt === 0 || evTime < startedAt) startedAt = evTime
+    if (evTime > updatedAt) updatedAt = evTime
+  }
 
   for (const ev of events) {
     const evTime = typeof (ev as { time?: unknown }).time === 'number'
       ? (ev as { time: number }).time
       : undefined
-    if (evTime !== undefined) {
-      if (startedAt === 0 || evTime < startedAt) startedAt = evTime
-      if (evTime > updatedAt) updatedAt = evTime
-    }
 
     if (ev.type === 'user/message') {
       // Real DSH v4 stores `UserMessage` directly on `ev.data`; also tolerate legacy `{ message }` wrappers.
@@ -72,17 +159,24 @@ export function projectDshEventsToDialogue(
       const msg = data?.message !== undefined && typeof data.message === 'object' ? data.message : data
       if (!isHumanUserMessage(msg)) continue
       const text = extractTextBlocks(msg?.content)
-      if (text.length > 0) {
-        turns.push({
-          role: 'user',
-          text,
-          ...(evTime !== undefined ? { timestamp: evTime } : {}),
-        })
+      if (text.length === 0) continue
+      if (isSyntheticPluginPrompt(text)) {
+        skipSyntheticReply = true
+        continue
       }
+      skipSyntheticReply = false
+      recordTime(evTime)
+      turns.push({
+        role: 'user',
+        text,
+        ...(evTime !== undefined ? { timestamp: evTime } : {}),
+      })
     } else if (ev.type === 'assistant/message') {
+      if (skipSyntheticReply) continue
       const data = ev.data as { message?: { content?: unknown } } | undefined
       const text = extractTextBlocks(data?.message?.content)
       if (text.length > 0) {
+        recordTime(evTime)
         // Merge consecutive assistant text steps within the same logical reply cleanly.
         const prev = turns[turns.length - 1]
         if (prev !== undefined && prev.role === 'assistant') {
@@ -102,15 +196,19 @@ export function projectDshEventsToDialogue(
     }
   }
 
+  const fallbackTime = header.createdAt || Date.now()
+  const cleanTitle = title !== undefined && title.trim().length > 0 && !isSyntheticPluginTitle(title)
+    ? title.trim()
+    : undefined
   const sessionId = String(header.id)
   return {
     sourceKey: `dsh:${sessionId}`,
     harness: 'dsh',
     sessionId,
-    ...(title !== undefined && title.trim().length > 0 ? { title: title.trim() } : {}),
+    ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
     ...(typeof header.cwd === 'string' && header.cwd.length > 0 ? { cwd: header.cwd } : {}),
-    startedAt: startedAt || Date.now(),
-    updatedAt: updatedAt || startedAt || Date.now(),
+    startedAt: startedAt || fallbackTime,
+    updatedAt: updatedAt || startedAt || fallbackTime,
     turns,
   }
 }
@@ -119,11 +217,13 @@ export async function syncDshSessions(
   sessionQuery: SessionQueryLike,
   store: MemorySqliteStore,
   options?: {
+    dshHome?: string
     spaceCwdMatcher?: (cwd: string | undefined) => boolean
     signal?: AbortSignal
   },
 ): Promise<DshSyncResult> {
   const records = await sessionQuery.listSessions(options?.signal)
+  const diskIndex = indexDshSessionDiskStats(options?.dshHome)
   let scanned = 0
   let ingested = 0
   let skipped = 0
@@ -141,15 +241,36 @@ export async function syncDshSessions(
       skipped++
       continue
     }
+
+    const sourceKey = `dsh:${sessionId}`
+    const isColdPersisted = !rec.live && rec.persisted
+    const diskStat = isColdPersisted ? diskIndex.get(sessionId) : undefined
+    const existingWm = store.getWatermark(sourceKey)
+
+    // Fast path: skip unchanged cold persisted sessions via disk stat without calling readSession().
+    if (diskStat !== undefined) {
+      if (
+        existingWm === diskStat.watermark
+        || (existingWm === undefined && store.getKv(`empty_wm:${sourceKey}`) === diskStat.watermark)
+      ) {
+        skipped++
+        continue
+      }
+    }
+
     scanned++
     try {
       const snapshot = await sessionQuery.readSession(header.id)
       const lastSeq = snapshot.events.length > 0
         ? Number(snapshot.events[snapshot.events.length - 1]!.seq)
         : -1
-      const watermark = `dsh2:${lastSeq}:${snapshot.events.length}`
-      const sourceKey = `dsh:${sessionId}`
-      if (store.getWatermark(sourceKey) === watermark) {
+      const seqWatermark = `dsh2:${lastSeq}:${snapshot.events.length}`
+      const targetWatermark = diskStat !== undefined ? diskStat.watermark : seqWatermark
+      if (existingWm === seqWatermark) {
+        // Content unchanged; upgrade stored watermark to disk stat so subsequent cold syncs skip readSession().
+        if (diskStat !== undefined && existingWm !== diskStat.watermark) {
+          store.updateWatermark(sourceKey, diskStat.watermark)
+        }
         skipped++
         continue
       }
@@ -163,10 +284,16 @@ export async function syncDshSessions(
 
       const doc = projectDshEventsToDialogue(snapshot.session, snapshot.events, title)
       if (doc.turns.length === 0) {
+        if (diskStat !== undefined) {
+          store.setKv(`empty_wm:${sourceKey}`, diskStat.watermark)
+        }
         skipped++
         continue
       }
-      const res = store.upsertDialogue({ doc, watermark })
+      const res = store.upsertDialogue({
+        doc: diskStat !== undefined ? { ...doc, rawPath: diskStat.filePath } : doc,
+        watermark: targetWatermark,
+      })
       if (res.changed) ingested++
       else skipped++
     } catch (err) {

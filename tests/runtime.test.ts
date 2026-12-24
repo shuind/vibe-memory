@@ -22,8 +22,8 @@ afterEach(() => {
   }
 })
 
-describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollback, export)', () => {
-  it('runs zero-arg recall, deeprecall via maintainer session, budget enforcement, rollback, and pure-dialogue export', async () => {
+describe('MemoryRuntime end-to-end (recall, pure-local deeprecall, maintainer tools, rollback, export)', () => {
+  it('runs zero-arg recall, pure-local first-hand deeprecall (zero LLM / zero snapshot), maintainer curation, budget enforcement, and rollback', async () => {
     const root = makeTempDir()
     const prevDshHome = process.env.DSH_HOME
     process.env.DSH_HOME = path.join(root, 'empty-dsh')
@@ -56,8 +56,25 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
               {} as never,
             )
             fs.writeFileSync(path.join(paths.libraryDir, 'company.md'), '使用 devctl bind-lane 绑定泳道。', 'utf8')
+            store.upsertDialogue({
+              watermark: 'v1',
+              doc: {
+                sourceKey: 'antigravity:f8220f1a-538f-4e8a-9744-42b9551e4302',
+                harness: 'antigravity',
+                sessionId: 'f8220f1a-538f-4e8a-9744-42b9551e4302',
+                title: 'sysmonitor eBPF vmlinux 排查',
+                cwd: 'C:/work/order',
+                updatedAt: 1_700_000_010_000,
+                turns: [
+                  { role: 'user', text: '帮我检查一下订单泳道 devctl 的配置' },
+                  { role: 'assistant', text: '可以先看 library/company.md 里的 devctl bind-lane。' },
+                  { role: 'user', text: '顺便看下 vmlinux.h 是不是需要重新生成' },
+                  { role: 'assistant', text: '是的，用 bpftool btf dump 生成 vmlinux.h。' },
+                ],
+              },
+            })
             currentSessionId ??= `memory-default-${++sessionCounter}`
-            return { sessionId: currentSessionId, reply: '已通过公司历史记录确认：使用 devctl bind-lane。' }
+            return { sessionId: currentSessionId, reply: '已维护记忆并入库。' }
           },
           async resetSession() {
             currentSessionId = undefined
@@ -75,46 +92,59 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       expect(r0.libraryDir).toContain('library')
       expect(seenPrompts).toHaveLength(0)
 
-      // 2. deeprecall with omitted query passes caller context to maintainer session.
-      const dr = await runtime.deepRecall({
-        callerCwd: 'C:/work/order',
-        callerRecentDialogue: 'User: 帮我把订单服务跑起来',
-      })
-      expect(dr.answer).toContain('devctl bind-lane')
+      // 2. Explicit maintenance invokes the maintainer session and updates MEMORY.md + library/.
+      const maint = await runtime.maintainSpace('default', { manual: true })
+      expect(maint.ran).toBe(true)
       expect(seenPrompts).toHaveLength(1)
-      expect(seenPrompts[0]).toContain('帮我把订单服务跑起来')
 
       // 3. Subsequent recall() sees updated MEMORY.md, auto-listed libraryFiles, and L0/L1 libraryEntries.
       const r1 = runtime.recall()
       expect(r1.memory).toContain('devctl')
       expect(r1.libraryFiles).toEqual(['company.md'])
+      expect(r1.libraryFileCount).toBe(1)
       expect(r1.libraryEntries).toHaveLength(1)
       expect(r1.libraryEntries[0]!.summary).toContain('devctl bind-lane')
 
-      // 3b. Foreground recall() renders L0 catalog cleanly & deeprecall passes caller recent dialogue + library hints.
+      // 3b. Foreground recall() renders L0 catalog cleanly & deeprecall is 100% pure-local (ZERO maintainer calls, ZERO new snapshots).
+      const snapshotsBeforeDeep = runtime.getSpaceStatus('default').snapshots.length
       const fgTools = buildForegroundMemoryTools(runtime)
       const recallTool = fgTools.find(t => t.name === 'recall')!
       const renderedRecall = recallTool.output.render!({} as never, r1 as never)
       expect(renderedRecall[0]!.type === 'text' ? renderedRecall[0]!.text : '').toContain('[Library Index (L0')
+
       const deepTool = fgTools.find(t => t.name === 'deeprecall')!
-      await deepTool.execute({ query: 'devctl' }, {
-        agent: {
-          session: {
-            header: { cwd: 'C:/work/order' },
-            async readEvents() {
-              return [
-                {
-                  seq: 0,
-                  type: 'user/message',
-                  data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '订单泳道怎么绑定？' }] },
-                },
-              ]
-            },
-          },
-        },
-      } as never)
-      expect(seenPrompts[seenPrompts.length - 1]).toContain('订单泳道怎么绑定？')
-      expect(seenPrompts[seenPrompts.length - 1]).toContain('library/company.md:L1-L1')
+
+      // Search mode: finds both library/company.md section and dialogue hit without invoking maintainer!
+      const searchRes = await deepTool.execute({ query: 'devctl' }, {
+        agent: { session: { header: { cwd: 'C:/work/order' } } },
+      } as never) as { mode: string; text: string }
+      expect(searchRes.mode).toBe('search')
+      expect(searchRes.text).toContain('library/company.md:L1-L1')
+      expect(searchRes.text).toContain('antigravity:f8220f1a-538f-4e8a-9744-42b9551e4302')
+
+      // Search mode with Chinese question & ID prefix + missing extra term (no 0-hit cliff).
+      const qRes = await deepTool.execute({ query: '订单泳道怎么绑定？' }, {} as never) as { text: string }
+      expect(qRes.text).toContain('library/company.md:L1-L1')
+      const idRes = await deepTool.execute({ query: 'f8220f1a vmlinux.h 不存在的词' }, {} as never) as { text: string }
+      expect(idRes.text).toContain('antigravity:f8220f1a-538f-4e8a-9744-42b9551e4302')
+      expect(idRes.text).toContain('bpftool btf dump')
+
+      // Direct read mode: prefix sourceKey + tail returns verbatim turns directly.
+      const readRes = await deepTool.execute({ sourceKey: 'f8220f1a', tail: 2 }, {} as never) as { mode: string; text: string }
+      expect(readRes.mode).toBe('read')
+      expect(readRes.text).toContain('【用户 · 2】')
+      expect(readRes.text).toContain('vmlinux.h')
+      expect(readRes.text).toContain('bpftool btf dump')
+      expect(readRes.text).not.toContain('【用户 · 1】')
+
+      // List/browse mode: omitting query and sourceKey lists library + dialogues with harness filter.
+      const listRes = await deepTool.execute({ harness: 'antigravity', sort: 'longest' }, {} as never) as { mode: string; text: string }
+      expect(listRes.mode).toBe('list')
+      expect(listRes.text).toContain('antigravity:f8220f1a-538f-4e8a-9744-42b9551e4302')
+
+      // Maintainer was NEVER called during deeprecall and NO junk snapshots were created!
+      expect(seenPrompts).toHaveLength(1)
+      expect(runtime.getSpaceStatus('default').snapshots.length).toBe(snapshotsBeforeDeep)
 
       // 4. Hard budget enforced on manual save as well.
       expect(() => runtime.saveMemoryManual('default', '超长记忆内容'.repeat(300))).toThrow(MemoryBudgetError)
@@ -132,6 +162,48 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       expect(runtime.getSpaceStatus('default').maintainerSessionId).toBeUndefined()
       expect(runtime.recall().memory).toBe('持久保留的核心记忆')
     } finally {
+      await runtime.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
+  })
+
+  it('never blocks foreground recallFresh() or deepRecall() on a slow sync and deduplicates background syncs', async () => {
+    const root = makeTempDir()
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
+    const settings = normalizeMemorySettings({ rootDir: root, autoMaintain: false })
+    let listCalls = 0
+    let releaseSync!: () => void
+    const syncGate = new Promise<void>(resolve => { releaseSync = resolve })
+
+    const runtime = new MemoryRuntime({
+      getSettings: () => settings,
+      getSessionQuery: () => ({
+        async listSessions() {
+          listCalls++
+          await syncGate
+          return []
+        },
+        async readSession() {
+          throw new Error('unexpected readSession')
+        },
+      }),
+    })
+
+    try {
+      const t0 = Date.now()
+      const r = await runtime.recallFresh({ cwd: 'C:/work/demo' })
+      const d = await runtime.deepRecall({ query: 'anything', cwd: 'C:/work/demo' })
+      const elapsed = Date.now() - t0
+      expect(r.space).toBe('default')
+      expect(d.mode).toBe('search')
+      // Must return immediately without waiting for the blocked syncGate!
+      expect(elapsed).toBeLessThan(200)
+      // Background sync was kicked off once and deduplicated across both calls.
+      expect(listCalls).toBe(1)
+    } finally {
+      releaseSync()
       await runtime.dispose()
       if (prevDshHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = prevDshHome
@@ -197,6 +269,126 @@ describe('MemoryRuntime end-to-end (recall, deeprecall, maintainer tools, rollba
       // Brand-new unrelated directory receives ZERO recent dialogue noise.
       const clean = runtime.recall('C:/work/brand-new-dir')
       expect(clean.recentDialogues).toEqual([])
+    } finally {
+      await runtime.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
+  })
+
+  it('keeps AGENTS.md untouched during runtime.recall() and runtime.getSpaceStatus(), syncing only on explicit workspace registration', async () => {
+    const root = makeTempDir()
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
+    const settings = normalizeMemorySettings({ rootDir: root, autoMaintain: false })
+    const spaceDir = path.join(root, 'default')
+    fs.mkdirSync(spaceDir, { recursive: true })
+    const agentsPath = path.join(spaceDir, 'AGENTS.md')
+    const legacyGuide = '# Vibe Memory · 默认 (default)\n\n## 工具与命令\nold runtime guide\n'
+    fs.writeFileSync(agentsPath, legacyGuide, 'utf8')
+
+    const runtime = new MemoryRuntime({ getSettings: () => settings })
+    try {
+      runtime.recall()
+      runtime.getSpaceStatus('default')
+      expect(fs.readFileSync(agentsPath, 'utf8')).toBe(legacyGuide)
+      expect(fs.existsSync(path.join(spaceDir, '.meta', 'AGENTS.upstream.md'))).toBe(false)
+
+      await runtime.ensureWorkspacesRegistered()
+      expect(fs.readFileSync(agentsPath, 'utf8')).toContain('<!-- vibe-memory:managed:start -->')
+    } finally {
+      await runtime.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
+  })
+
+  it('ingests human turns from the maintainer session for deeprecall without triggering a self-wakeup loop', async () => {
+    const root = makeTempDir()
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = path.join(root, 'empty-dsh')
+    const settings = normalizeMemorySettings({
+      rootDir: root,
+      autoMaintain: true,
+      idleThresholdMinutes: 0,
+    })
+
+    const maintSessionId = 'session-live-maintainer'
+    const spaceDir = path.join(root, 'default')
+    const wakePrompts: string[] = []
+    let currentMaintId: string | undefined = maintSessionId
+
+    const runtime = new MemoryRuntime({
+      getSettings: () => settings,
+      getSessionQuery: () => ({
+        async listSessions() {
+          return [{
+            header: { id: maintSessionId as never, createdAt: 1_700_000_000_000, cwd: spaceDir, isSeeded: false } as never,
+            live: true,
+            persisted: true,
+          }]
+        },
+        async readSession() {
+          return {
+            session: { id: maintSessionId as never, createdAt: 1_700_000_000_000, cwd: spaceDir, isSeeded: false } as never,
+            inheritedEventCount: 0 as never,
+            events: [
+              { seq: 0, type: 'user/message', time: 1_700_000_001_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '我会直接跟记忆会话对话，这些不能丢' }] } },
+              { seq: 1, type: 'assistant/message', time: 1_700_000_002_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '收到，只过滤自动唤醒轮。' }] } } },
+              { seq: 2, type: 'user/message', time: 1_700_000_003_000, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '后台例行维护唤醒。\n当前 MEMORY.md 用量：100 / 1000 tokens。' }] } },
+              { seq: 3, type: 'assistant/message', time: 1_700_000_004_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '无需更新。' }] } } },
+            ] as never,
+          }
+        },
+      }),
+      createMaintainer: ({ paths, store }) => ({
+        spaceId: paths.id,
+        getSessionId: () => currentMaintId,
+        isRunning: () => false,
+        adoptAgent(agent) {
+          currentMaintId = String(agent.id)
+          store.setKv('maintainer_session_id', currentMaintId)
+        },
+        async runTurn(req) {
+          wakePrompts.push(req.prompt)
+          return { sessionId: currentMaintId ?? 'session-new-maintainer', reply: 'ok' }
+        },
+        async resetSession() {
+          currentMaintId = undefined
+          store.setKv('maintainer_session_id', '')
+        },
+        async dispose() {},
+      }),
+    })
+
+    try {
+      // Adopt the live memory session opened inside the space directory (same as real DSH lifecycle).
+      expect(runtime.adoptIfMaintainerAgent({
+        id: maintSessionId,
+        session: { header: { cwd: spaceDir } },
+      } as never)).toBe(true)
+
+      // 1. Sync ingests the human turns from the maintainer session (stripping the synthetic wake turn).
+      const synced = await runtime.syncSpace('default')
+      expect(synced.dshIngested).toBe(1)
+
+      // 2. deeprecall from any coding workspace finds and reads those human turns!
+      const dr = await runtime.deepRecall({ query: '直接跟记忆会话对话', cwd: 'C:/work/other-project', noSync: true })
+      expect(dr.dialogueHits.map(h => h.sourceKey)).toContain(`dsh:${maintSessionId}`)
+      const read = await runtime.deepRecall({ sourceKey: maintSessionId, noSync: true })
+      expect(read.text).toContain('我会直接跟记忆会话对话，这些不能丢')
+      expect(read.text).not.toContain('后台例行维护唤醒')
+
+      // 3. Auto-maintenance does NOT self-wake on the active maintainer session's own turns!
+      const autoRes = await runtime.maintainSpace('default', { manual: false })
+      expect(autoRes.ran).toBe(false)
+      expect(wakePrompts).toHaveLength(0)
+
+      // 4. After resetting the maintainer session, the retired memory chat stays searchable AND becomes visible to a new maintainer!
+      await runtime.resetMaintainerSession('default')
+      const afterReset = await runtime.maintainSpace('default', { manual: false })
+      expect(afterReset.ran).toBe(true)
+      expect(wakePrompts[0]).toContain(`dsh:${maintSessionId}`)
     } finally {
       await runtime.dispose()
       if (prevDshHome === undefined) delete process.env.DSH_HOME

@@ -8,7 +8,7 @@ import {
   readMemoryText,
   writeMemoryTextEnforced,
 } from '../storage/space-fs.ts'
-import { formatPureDialogueText, type MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { formatDialogueSlice, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import { runRegisteredSourceScript } from '../sync/script-runner.ts'
 
@@ -85,8 +85,8 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       action: {
         type: 'string',
         required: true,
-        enum: ['sync', 'list', 'search', 'read', 'mark_reviewed'],
-        description: 'Operation to perform on the pure-dialogue store. Use "sync" first to pull the latest DSH sessions and all enabled external sources.',
+        enum: ['sync', 'list', 'search', 'read', 'mark_reviewed', 'observations'],
+        description: 'Operation on the dialogue store. observations lists separate before/after supervisor cases, NOT user opinions. Supports limit / onlyUnreviewed.',
       },
       sort: {
         type: 'string',
@@ -103,7 +103,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       },
       sourceKey: {
         type: 'string',
-        description: 'Target sourceKey (e.g. "dsh:<id>") for action="read".',
+        description: 'Target sourceKey (e.g. "dsh:<id>"), sessionId, or unique prefix for action="read".',
       },
       sourceKeys: {
         type: 'array',
@@ -121,6 +121,10 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       offset: {
         type: 'number',
         description: 'Offset for pagination (or turn offset for action="read").',
+      },
+      tail: {
+        type: 'number',
+        description: 'With action="read", return the latest N turns instead of starting from offset 0.',
       },
       maxChars: {
         type: 'number',
@@ -151,6 +155,10 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
         return { text: JSON.stringify({ synced: summary, stats }, null, 2) }
       }
 
+      if (action === 'observations') {
+        return { text: JSON.stringify(deps.store.observerCases(Math.min(limit, 20), args.onlyUnreviewed === true)) }
+      }
+
       if (action === 'list') {
         const sort = args.sort === 'longest' ? 'longest' : 'recent'
         const items = deps.store.listDialogues({
@@ -175,31 +183,28 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       if (action === 'read') {
         const sourceKey = typeof args.sourceKey === 'string' ? args.sourceKey.trim() : ''
         if (!sourceKey) throw new Error('sourceKey is required for action="read"')
-        const dlg = deps.store.getDialogue(sourceKey)
-        if (!dlg) return { text: JSON.stringify({ found: false, sourceKey }) }
-        const startTurn = Math.max(0, Math.floor(offset))
-        const slicedTurns = dlg.turns.slice(startTurn)
-        const fullText = formatPureDialogueText({
-          title: dlg.title,
-          harness: dlg.harness,
-          sessionId: dlg.sessionId,
-          cwd: dlg.cwd,
-          turns: slicedTurns,
-        })
+        const resolved = deps.store.resolveDialogue(sourceKey)
+        if (resolved.status === 'not_found') return { text: JSON.stringify({ found: false, sourceKey }) }
+        if (resolved.status === 'ambiguous') {
+          return { text: JSON.stringify({ found: false, ambiguous: true, sourceKey, matches: resolved.matches }, null, 2) }
+        }
+        const dlg = resolved.dialogue
+        const tail = typeof args.tail === 'number' && Number.isFinite(args.tail) && args.tail > 0 ? args.tail : undefined
         const maxChars = typeof args.maxChars === 'number' && args.maxChars > 0 ? Math.min(args.maxChars, 120_000) : 24_000
-        const truncated = fullText.length > maxChars
-        const body = truncated
-          ? `${fullText.slice(0, maxChars)}\n\n[truncated; pass a larger offset or maxChars to continue]`
-          : fullText
+        const slice = formatDialogueSlice(dlg.turns, {
+          offset,
+          ...(tail !== undefined ? { tail } : {}),
+          maxChars,
+        })
         const header = [
           `sourceKey: ${dlg.sourceKey}`,
           `harness: ${dlg.harness}`,
           `title: ${dlg.title}`,
           dlg.cwd ? `cwd: ${dlg.cwd}` : '',
           dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
-          `turns: ${dlg.turnCount} (showing from ${startTurn})`,
+          `turns: ${dlg.turnCount} (showing #${Math.min(slice.startTurn + 1, Math.max(1, dlg.turnCount))}-#${Math.max(slice.startTurn + 1, slice.endTurn)}, offset=${slice.startTurn})`,
         ].filter(Boolean).join('\n')
-        return { text: `${header}\n\n${body}` }
+        return { text: `${header}\n\n${slice.text}` }
       }
 
       if (action === 'mark_reviewed') {

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { phraseCoverage, tokenizeQuery } from './recall-query.ts'
 import type {
   DialogueTurn,
   PureDialogueDocument,
@@ -15,6 +16,34 @@ import type {
 
 export interface DialogueSearchHit extends StoredDialogueMeta {
   readonly snippet: string
+  readonly matchedTurn?: number
+}
+
+/** A prediction made BEFORE input, not a new dialogue or an implicit user rating. */
+export interface ObserverCase {
+  sourceKey: string
+  throughSeq: number
+  observedAt: number
+  scene: string
+  observation: string
+  suggestion: string
+  replySeq: number
+  repliedAt: number
+  reply: string
+}
+
+export type DialogueResolution =
+  | { readonly status: 'found'; readonly dialogue: StoredDialogue }
+  | { readonly status: 'ambiguous'; readonly matches: readonly StoredDialogueMeta[] }
+  | { readonly status: 'not_found' }
+
+export interface FormattedDialogueSlice {
+  readonly text: string
+  readonly totalTurns: number
+  readonly startTurn: number
+  readonly endTurn: number
+  readonly truncated: boolean
+  readonly mode: 'tail' | 'offset'
 }
 
 export interface RecentDialogueWindowItem {
@@ -32,28 +61,100 @@ export interface UpsertDialogueInput {
   readonly watermark: string
 }
 
-export function formatPureDialogueText(doc: {
-  title?: string
-  harness?: string
-  sessionId?: string
-  cwd?: string
-  turns: readonly DialogueTurn[]
-}): string {
-  const lines: string[] = []
+export function formatDialogueSlice(
+  turns: readonly DialogueTurn[],
+  options?: { offset?: number; tail?: number; maxChars?: number },
+): FormattedDialogueSlice {
+  const numbered: Array<{ turnIdx: number; block: string }> = []
   let userIdx = 0
   let assistantIdx = 0
-  for (const turn of doc.turns) {
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i]!
     const body = turn.text.trim()
     if (body.length === 0) continue
     if (turn.role === 'user') {
       userIdx++
-      lines.push(`【用户 · ${userIdx}】\n${body}`)
+      numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}】\n${body}` })
     } else {
       assistantIdx++
-      lines.push(`【助手 · ${assistantIdx}】\n${body}`)
+      numbered.push({ turnIdx: i, block: `【助手 · ${assistantIdx}】\n${body}` })
     }
   }
-  return lines.join('\n\n')
+
+  const totalTurns = numbered.length
+  const useTail = typeof options?.tail === 'number' && Number.isFinite(options.tail) && options.tail > 0
+  const maxChars = typeof options?.maxChars === 'number' && Number.isFinite(options.maxChars) && options.maxChars > 0
+    ? Math.max(500, Math.min(Math.floor(options.maxChars), 120_000))
+    : undefined
+
+  if (totalTurns === 0) {
+    return { text: '', totalTurns: 0, startTurn: 0, endTurn: 0, truncated: false, mode: useTail ? 'tail' : 'offset' }
+  }
+
+  const startPos = useTail
+    ? Math.max(0, totalTurns - Math.max(1, Math.floor(options!.tail!)))
+    : Math.max(0, Math.min(totalTurns, Math.floor(options?.offset ?? 0)))
+  const sliced = numbered.slice(startPos)
+  const fullText = sliced.map(s => s.block).join('\n\n')
+
+  if (maxChars === undefined || fullText.length <= maxChars) {
+    return {
+      text: fullText,
+      totalTurns,
+      startTurn: startPos,
+      endTurn: totalTurns,
+      truncated: false,
+      mode: useTail ? 'tail' : 'offset',
+    }
+  }
+
+  if (useTail) {
+    const kept = fullText.slice(-maxChars)
+    return {
+      text: `[earlier turns in tail truncated to last ${maxChars} chars; increase maxChars or pass smaller tail / explicit offset]\n\n${kept}`,
+      totalTurns,
+      startTurn: startPos,
+      endTurn: totalTurns,
+      truncated: true,
+      mode: 'tail',
+    }
+  }
+
+  // Forward read from offset: determine how many turns began before maxChars so callers know the exact next offset.
+  let cursor = 0
+  let shownCount = 0
+  for (let i = 0; i < sliced.length; i++) {
+    const blockLen = sliced[i]!.block.length + (i > 0 ? 2 : 0)
+    if (cursor >= maxChars) break
+    shownCount++
+    cursor += blockLen
+  }
+  const endTurn = Math.min(totalTurns, startPos + Math.max(1, shownCount))
+  const nextOffset = Math.min(totalTurns, endTurn)
+  const hint = nextOffset < totalTurns
+    ? `[truncated at ${maxChars} chars; pass offset=${nextOffset} or tail=<n> or larger maxChars to continue]`
+    : `[truncated at ${maxChars} chars; pass larger maxChars to read full final turn]`
+  return {
+    text: `${fullText.slice(0, maxChars)}\n\n${hint}`,
+    totalTurns,
+    startTurn: startPos,
+    endTurn,
+    truncated: true,
+    mode: 'offset',
+  }
+}
+
+export function formatPureDialogueText(
+  doc: {
+    title?: string
+    harness?: string
+    sessionId?: string
+    cwd?: string
+    turns: readonly DialogueTurn[]
+  },
+  options?: { offset?: number; tail?: number; maxChars?: number },
+): string {
+  return formatDialogueSlice(doc.turns, options).text
 }
 
 function compactCwd(rawCwd: string): string {
@@ -160,14 +261,28 @@ function decompressJson<T>(blob: Uint8Array): T {
 
 export class MemorySqliteStore {
   readonly dbPath: string
+  readonly readOnly: boolean
   private readonly db: DatabaseSync
   private closed = false
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { readOnly?: boolean }) {
     this.dbPath = dbPath
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true })
-    this.db = new DatabaseSync(dbPath)
-    this.initSchema()
+    this.readOnly = options?.readOnly === true
+    if (this.readOnly) {
+      this.db = new DatabaseSync(dbPath, { readOnly: true })
+    } else {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+      this.db = new DatabaseSync(dbPath)
+      this.initSchema()
+    }
+  }
+
+  private hasTable(name: string): boolean {
+    if (!this.readOnly) return true
+    const row = this.db.prepare(
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
+    ).get(name)
+    return row !== undefined
   }
 
   private initSchema(): void {
@@ -228,6 +343,15 @@ export class MemorySqliteStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS observer_cases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL,
+        reply_seq INTEGER NOT NULL,
+        reviewed_at INTEGER,
+        payload_zstd BLOB NOT NULL,
+        UNIQUE(source_key, reply_seq)
+      );
     `)
 
     // One-time migration: drop legacy uncompressed FTS5 copy (which bloated DB ~8x) and reclaim space.
@@ -243,6 +367,18 @@ export class MemorySqliteStore {
         // Non-fatal if another handle is concurrently open; pages are still marked free.
       }
     }
+
+    // One-time migration: unlock legacy blanket-excluded maintainer sessions so real human conversations
+    // inside memory sessions are preserved (synthetic wake turns are filtered at projection time).
+    const migratedExclusions = this.db.prepare(
+      "SELECT value FROM kv WHERE key = 'migrated_maintainer_exclusions_v1'",
+    ).get() as { value?: string } | undefined
+    if (migratedExclusions?.value !== '1') {
+      this.db.prepare(
+        "DELETE FROM excluded_sessions WHERE reason IN ('maintainer', 'maintainer-retired', 'maintainer-config')",
+      ).run()
+      this.setKv('migrated_maintainer_exclusions_v1', '1')
+    }
   }
 
   close(): void {
@@ -252,6 +388,7 @@ export class MemorySqliteStore {
   }
 
   getKv(key: string): string | undefined {
+    if (!this.hasTable('kv')) return undefined
     const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: string } | undefined
     return row?.value
   }
@@ -261,6 +398,28 @@ export class MemorySqliteStore {
       INSERT INTO kv(key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(key, value)
+  }
+
+  saveObserverCase(sample: ObserverCase): void {
+    if (sample.throughSeq >= sample.replySeq || sample.observedAt > sample.repliedAt) return
+    this.db.prepare(`INSERT OR IGNORE INTO observer_cases(source_key, reply_seq, payload_zstd)
+      VALUES (?, ?, ?)`).run(sample.sourceKey, sample.replySeq, compressJson(sample))
+    this.db.exec(`DELETE FROM observer_cases WHERE id <=
+      (SELECT id FROM observer_cases ORDER BY id DESC LIMIT 1 OFFSET 200)`)
+  }
+
+  observerCases(limit = 10, pending = false): Array<ObserverCase & { id: number }> {
+    if (!this.hasTable('observer_cases')) return []
+    const rows = this.db.prepare(`SELECT id, payload_zstd FROM observer_cases
+      ${pending ? 'WHERE reviewed_at IS NULL ORDER BY id' : 'ORDER BY id DESC'} LIMIT ?`)
+      .all(Math.max(1, Math.min(200, Math.trunc(limit))))
+    return rows.map(r => ({ ...decompressJson<ObserverCase>(r.payload_zstd as Uint8Array), id: Number(r.id) }))
+  }
+
+  markObserverCasesReviewed(ids: readonly number[]): void {
+    if (!ids.length) return
+    this.db.prepare(`UPDATE observer_cases SET reviewed_at = ? WHERE id IN (${ids.map(() => '?').join(',')})`)
+      .run(Date.now(), ...ids)
   }
 
   addExcludedSession(sessionId: string, reason = 'maintainer'): void {
@@ -275,10 +434,15 @@ export class MemorySqliteStore {
   }
 
   getWatermark(sourceKey: string): string | undefined {
+    if (!this.hasTable('dialogues')) return undefined
     const row = this.db.prepare('SELECT watermark FROM dialogues WHERE source_key = ?').get(sourceKey) as
       | { watermark: string }
       | undefined
     return row?.watermark
+  }
+
+  updateWatermark(sourceKey: string, watermark: string): void {
+    this.db.prepare('UPDATE dialogues SET watermark = ? WHERE source_key = ?').run(watermark, sourceKey)
   }
 
   upsertDialogue({ doc, watermark }: UpsertDialogueInput): { changed: boolean; compressedBytes: number; rawChars: number } {
@@ -290,14 +454,29 @@ export class MemorySqliteStore {
       }))
       .filter(t => t.text.length > 0)
 
-    const existingWatermark = this.getWatermark(doc.sourceKey)
-    if (existingWatermark !== undefined && existingWatermark === watermark) {
+    const existing = this.db.prepare(
+      'SELECT watermark, turn_count, raw_chars, turns_zstd FROM dialogues WHERE source_key = ?',
+    ).get(doc.sourceKey) as
+      | { watermark: string; turn_count: number; raw_chars: number; turns_zstd: Uint8Array }
+      | undefined
+    if (existing !== undefined && existing.watermark === watermark) {
       return { changed: false, compressedBytes: 0, rawChars: 0 }
     }
 
     const bodyText = cleanedTurns.map(t => t.text).join('\n')
     const rawChars = bodyText.length
     const blob = compressJson(cleanedTurns)
+    if (
+      existing !== undefined
+      && existing.turn_count === cleanedTurns.length
+      && existing.raw_chars === rawChars
+      && Buffer.compare(Buffer.from(existing.turns_zstd), blob) === 0
+    ) {
+      // Watermark advanced (e.g. synthetic wake turn or metadata event) without changing dialogue turns;
+      // update watermark in-place so reviewed_at and updated_at are preserved.
+      this.updateWatermark(doc.sourceKey, watermark)
+      return { changed: false, compressedBytes: 0, rawChars: 0 }
+    }
     const compressedBytes = blob.byteLength
     const now = Date.now()
     const title = (doc.title ?? deriveTitle(cleanedTurns)).slice(0, 200)
@@ -346,6 +525,7 @@ export class MemorySqliteStore {
   }
 
   getDialogue(sourceKey: string): StoredDialogue | undefined {
+    if (!this.hasTable('dialogues')) return undefined
     const row = this.db.prepare(`
       SELECT source_key, harness, session_id, title, cwd, raw_path,
              started_at, updated_at, turn_count, raw_chars, compressed_bytes,
@@ -360,6 +540,60 @@ export class MemorySqliteStore {
     }
   }
 
+  /**
+   * Resolve a dialogue by exact sourceKey, exact sessionId, unique prefix (e.g. `f8220f1a` or
+   * `antigravity:f8220f1a`), or unique sessionId substring (>=6 chars, e.g. `a9c29357` for `session-a9c29357-...`).
+   */
+  resolveDialogue(sourceKeyOrId: string): DialogueResolution {
+    if (!this.hasTable('dialogues')) return { status: 'not_found' }
+    const needle = sourceKeyOrId.trim()
+    if (!needle) return { status: 'not_found' }
+
+    const exact = this.getDialogue(needle)
+    if (exact !== undefined) return { status: 'found', dialogue: exact }
+
+    const selectCols = `
+      SELECT source_key, harness, session_id, title, cwd, raw_path,
+             started_at, updated_at, turn_count, raw_chars, compressed_bytes,
+             watermark, ingested_at, reviewed_at, turns_zstd
+      FROM dialogues
+    `
+    const hydrate = (rows: Array<Record<string, unknown>>): DialogueResolution => {
+      if (rows.length === 1) {
+        const row = rows[0]!
+        const turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+        return { status: 'found', dialogue: { ...rowToMeta(row), turns } }
+      }
+      if (rows.length > 1) {
+        return { status: 'ambiguous', matches: rows.map(rowToMeta) }
+      }
+      return { status: 'not_found' }
+    }
+
+    const bySessionId = this.db.prepare(
+      `${selectCols} WHERE session_id = ? ORDER BY updated_at DESC LIMIT 10`,
+    ).all(needle) as Array<Record<string, unknown>>
+    if (bySessionId.length > 0) return hydrate(bySessionId)
+
+    if (needle.length >= 4) {
+      const escaped = escapeSqlLike(needle.toLowerCase())
+      const byPrefix = this.db.prepare(
+        `${selectCols} WHERE LOWER(source_key) LIKE ? ESCAPE '\\' OR LOWER(session_id) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 10`,
+      ).all(`${escaped}%`, `${escaped}%`) as Array<Record<string, unknown>>
+      if (byPrefix.length > 0) return hydrate(byPrefix)
+    }
+
+    if (needle.length >= 6) {
+      const escaped = escapeSqlLike(needle.toLowerCase())
+      const bySub = this.db.prepare(
+        `${selectCols} WHERE LOWER(session_id) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 10`,
+      ).all(`%${escaped}%`) as Array<Record<string, unknown>>
+      if (bySub.length > 0) return hydrate(bySub)
+    }
+
+    return { status: 'not_found' }
+  }
+
   listDialogues(options?: {
     harness?: string
     onlyUnreviewed?: boolean
@@ -367,6 +601,7 @@ export class MemorySqliteStore {
     limit?: number
     offset?: number
   }): StoredDialogueMeta[] {
+    if (!this.hasTable('dialogues')) return []
     const clauses: string[] = []
     const params: Array<string | number> = []
     if (options?.harness) {
@@ -405,6 +640,7 @@ export class MemorySqliteStore {
     excludeSourceKey?: string
     maxLastUserChars?: number
   }): RecentDialogueWindowItem[] {
+    if (!this.hasTable('dialogues')) return []
     const limit = Math.max(0, Math.min(options?.limit ?? 3, 20))
     if (limit === 0) return []
     const maxChars = Math.max(20, Math.min(options?.maxLastUserChars ?? 80, 300))
@@ -444,18 +680,47 @@ export class MemorySqliteStore {
 
   /**
    * Stream-scan compressed zstd dialogues without storing an uncompressed FTS5 mirror.
-   * Keeps SQLite ~8x smaller while matching arbitrary CJK/ASCII substrings accurately.
+   * Keeps SQLite ~8x smaller while matching arbitrary CJK/ASCII substrings, IDs, and ranked multi-term queries.
    */
-  searchDialogues(query: string, options?: { harness?: string; limit?: number }): DialogueSearchHit[] {
+  searchDialogues(query: string, options?: { harness?: string; limit?: number; deepRecallCwd?: string }): DialogueSearchHit[] {
+    if (!this.hasTable('dialogues')) return []
     const trimmed = query.trim()
-    if (trimmed.length === 0) {
-      return this.listDialogues({
-        ...(options?.harness !== undefined ? { harness: options.harness } : {}),
-        limit: options?.limit ?? 20,
-      }).map(m => ({ ...m, snippet: m.title }))
-    }
+    const target = options?.deepRecallCwd
     const limit = Math.max(1, Math.min(options?.limit ?? 20, 100))
-    const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean)
+
+    if (!trimmed) {
+      if (target === undefined) {
+        return this.listDialogues({
+          ...(options?.harness !== undefined ? { harness: options.harness } : {}),
+          limit,
+        }).map(m => ({ ...m, snippet: m.title }))
+      }
+      const params: Array<string | number> = []
+      const where = options?.harness ? 'WHERE harness = ?' : ''
+      if (options?.harness) params.push(options.harness)
+      const stmt = this.db.prepare(`
+        SELECT source_key, harness, session_id, title, cwd, raw_path,
+               started_at, updated_at, turn_count, raw_chars, compressed_bytes,
+               watermark, ingested_at, reviewed_at
+        FROM dialogues
+        ${where}
+        ORDER BY updated_at DESC
+      `)
+      const local: DialogueSearchHit[] = []
+      const other: DialogueSearchHit[] = []
+      for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
+        const meta = rowToMeta(row)
+        const same = target.length > 0 && isSameWorkspaceCwd(meta.cwd, target)
+        if (same) {
+          local.push({ ...meta, snippet: meta.title })
+          if (local.length >= limit) break
+        } else if (other.length < limit) {
+          other.push({ ...meta, snippet: meta.title })
+        }
+      }
+      return [...local, ...other].slice(0, limit)
+    }
+
     const params: Array<string | number> = []
     const where = options?.harness ? 'WHERE harness = ?' : ''
     if (options?.harness) params.push(options.harness)
@@ -469,16 +734,23 @@ export class MemorySqliteStore {
       ORDER BY updated_at DESC
     `)
 
-    const hits: DialogueSearchHit[] = []
-    for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
-      const title = String(row.title ?? '')
-      const cwd = String(row.cwd ?? '')
-      const metaHaystack = `${title}\n${cwd}`.toLowerCase()
-      const metaMatchesAll = terms.every(t => metaHaystack.includes(t))
-
-      let snippet = ''
-      let matched = metaMatchesAll
-      if (!matched) {
+    // Literal mode (`dialogues search`): require every whitespace-separated term, matching IDs + metadata + body.
+    if (target === undefined) {
+      const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean)
+      if (terms.length === 0) return []
+      const hits: DialogueSearchHit[] = []
+      for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
+        const sourceKey = String(row.source_key ?? '')
+        const sessionId = String(row.session_id ?? '')
+        const harness = String(row.harness ?? '')
+        const title = String(row.title ?? '')
+        const cwd = String(row.cwd ?? '')
+        const metaHaystack = `${sourceKey}\n${sessionId}\n${harness}\n${title}\n${cwd}`.toLowerCase()
+        if (terms.every(t => metaHaystack.includes(t))) {
+          hits.push({ ...rowToMeta(row), snippet: title })
+          if (hits.length >= limit) break
+          continue
+        }
         let turns: DialogueTurn[]
         try {
           turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
@@ -487,23 +759,103 @@ export class MemorySqliteStore {
         }
         const joined = turns.map(t => t.text).join('\n')
         const fullLower = `${metaHaystack}\n${joined.toLowerCase()}`
-        if (terms.every(t => fullLower.includes(t))) {
-          matched = true
-          snippet = extractMatchSnippet(joined, terms) || title
-        }
-      } else {
-        snippet = title
-      }
-
-      if (matched) {
+        if (!terms.every(t => fullLower.includes(t))) continue
+        const best = findBestMatchingTurn(turns, terms, [])
         hits.push({
           ...rowToMeta(row),
-          snippet,
+          snippet: best.text ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : terms) : (extractMatchSnippet(joined, terms) || title),
+          ...(best.turnIndex !== undefined ? { matchedTurn: best.turnIndex } : {}),
         })
         if (hits.length >= limit) break
       }
+      return hits
     }
-    return hits
+
+    // DeepRecall ranked mode: exact/prefix ID > all terms > partial multi-term / Chinese bigram coverage + workspace boost.
+    const { terms, pairs } = tokenizeQuery(trimmed)
+    if (terms.length === 0) return []
+
+    const ranked: Array<{ hit: DialogueSearchHit; score: number }> = []
+    for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
+      const sourceKey = String(row.source_key ?? '')
+      const sessionId = String(row.session_id ?? '')
+      const harness = String(row.harness ?? '')
+      const title = String(row.title ?? '')
+      const cwd = String(row.cwd ?? '')
+      const sourceKeyLower = sourceKey.toLowerCase()
+      const sessionIdLower = sessionId.toLowerCase()
+      const metaHaystack = `${sourceKeyLower}\n${sessionIdLower}\n${harness.toLowerCase()}\n${title.toLowerCase()}\n${cwd.toLowerCase()}`
+      const same = target.length > 0 && isSameWorkspaceCwd(cwd, target)
+
+      let idBonus = 0
+      const metaMatched = new Set<string>()
+      for (const t of terms) {
+        if (t === sourceKeyLower || t === sessionIdLower) {
+          idBonus = Math.max(idBonus, 100)
+          metaMatched.add(t)
+        } else if (t.length >= 4 && (sourceKeyLower.startsWith(t) || sessionIdLower.startsWith(t))) {
+          idBonus = Math.max(idBonus, 60)
+          metaMatched.add(t)
+        } else if (t.length >= 6 && sessionIdLower.includes(t)) {
+          idBonus = Math.max(idBonus, 40)
+          metaMatched.add(t)
+        } else if (metaHaystack.includes(t)) {
+          metaMatched.add(t)
+        }
+      }
+
+      if (idBonus >= 60 && terms.length === 1) {
+        const score = idBonus + 30 + 23 + metaMatched.size * 4 + (same ? 12 : 0)
+        ranked.push({ hit: { ...rowToMeta(row), snippet: title }, score })
+        continue
+      }
+
+      let turns: DialogueTurn[]
+      try {
+        turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+      } catch {
+        continue
+      }
+
+      const matchedSet = new Set<string>(metaMatched)
+      const best = findBestMatchingTurn(turns, terms, pairs, matchedSet)
+      const matchedCount = matchedSet.size
+      const allTermsMatched = matchedCount === terms.length
+
+      let keep = false
+      if (idBonus > 0 || allTermsMatched || best.phraseCov > 0) {
+        keep = true
+      } else if (terms.length >= 2 && matchedCount >= 2) {
+        keep = true
+      } else if (terms.length >= 2 && matchedCount === 1) {
+        const onlyTerm = [...matchedSet][0]!
+        if (onlyTerm.length >= 2) keep = true
+      }
+      if (!keep) continue
+
+      let score = idBonus
+      if (allTermsMatched) score += 30
+      score += 20 * (matchedCount / terms.length) + Math.min(matchedCount, 5) * 3
+      score += metaMatched.size * 4
+      if (best.matchedTerms.length > 1) score += best.matchedTerms.length * 3
+      score += 15 * best.phraseCov
+      if (same) score += 12
+
+      const snippet = best.text
+        ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : pairs, 180)
+        : title
+      ranked.push({
+        hit: {
+          ...rowToMeta(row),
+          snippet: snippet || title,
+          ...(best.turnIndex !== undefined ? { matchedTurn: best.turnIndex } : {}),
+        },
+        score,
+      })
+    }
+
+    ranked.sort((a, b) => b.score - a.score || b.hit.updatedAt - a.hit.updatedAt)
+    return ranked.slice(0, limit).map(item => item.hit)
   }
 
   markReviewed(sourceKeys: readonly string[], timestamp = Date.now()): number {
@@ -599,10 +951,20 @@ export class MemorySqliteStore {
   }
 
   listSources(): RegisteredSource[] {
-    const rows = this.db.prepare(`
+    if (!this.hasTable('sources')) return []
+    const hasDialogues = this.hasTable('dialogues')
+    const rows = this.db.prepare(hasDialogues
+      ? `
       SELECT s.name, s.script_path, s.command, s.enabled, s.description,
              s.registered_at, s.last_run_at, s.last_error,
              (SELECT COUNT(*) FROM dialogues d WHERE d.harness = s.name) AS session_count
+      FROM sources s
+      ORDER BY s.registered_at ASC
+    `
+      : `
+      SELECT s.name, s.script_path, s.command, s.enabled, s.description,
+             s.registered_at, s.last_run_at, s.last_error,
+             0 AS session_count
       FROM sources s
       ORDER BY s.registered_at ASC
     `).all() as Array<Record<string, unknown>>
@@ -647,6 +1009,7 @@ export class MemorySqliteStore {
   }
 
   listSnapshots(limit = 20): SnapshotRecord[] {
+    if (!this.hasTable('snapshots')) return []
     const rows = this.db.prepare(`
       SELECT id, reason, created_at, files_json, compressed_bytes
       FROM snapshots
@@ -663,6 +1026,7 @@ export class MemorySqliteStore {
   }
 
   loadSnapshot(id: number): { meta: SnapshotRecord; files: Record<string, string> } | undefined {
+    if (!this.hasTable('snapshots')) return undefined
     const row = this.db.prepare(`
       SELECT id, reason, created_at, files_json, compressed_bytes, payload_zstd
       FROM snapshots WHERE id = ?
@@ -707,7 +1071,53 @@ function deriveTitle(turns: readonly DialogueTurn[]): string {
   return firstLine.slice(0, 80)
 }
 
-function extractMatchSnippet(text: string, terms: readonly string[]): string {
+function escapeSqlLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, ch => `\\${ch}`)
+}
+
+function findBestMatchingTurn(
+  turns: readonly DialogueTurn[],
+  terms: readonly string[],
+  pairs: readonly string[],
+  matchedTermAccumulator?: Set<string>,
+): { turnIndex?: number; text: string; matchedTerms: string[]; phraseCov: number } {
+  let bestTurnIdx: number | undefined
+  let bestScore = 0
+  let bestText = ''
+  let bestMatchedTerms: string[] = []
+  let bestPhraseCov = 0
+
+  for (let i = 0; i < turns.length; i++) {
+    const text = turns[i]!.text
+    const lower = text.toLowerCase()
+    const turnTerms: string[] = []
+    for (const term of terms) {
+      if (lower.includes(term)) {
+        turnTerms.push(term)
+        matchedTermAccumulator?.add(term)
+      }
+    }
+    const cov = pairs.length >= 2 ? phraseCoverage(lower, pairs) : 0
+    if (turnTerms.length === 0 && cov === 0) continue
+    const score = turnTerms.length * 10 + cov * 15
+    if (score >= bestScore) {
+      bestScore = score
+      bestTurnIdx = i
+      bestText = text
+      bestMatchedTerms = turnTerms
+      bestPhraseCov = cov
+    }
+  }
+
+  return {
+    ...(bestTurnIdx !== undefined ? { turnIndex: bestTurnIdx } : {}),
+    text: bestText,
+    matchedTerms: bestMatchedTerms,
+    phraseCov: bestPhraseCov,
+  }
+}
+
+function extractMatchSnippet(text: string, terms: readonly string[], maxChars = 160): string {
   const lower = text.toLowerCase()
   let bestIdx = -1
   let bestTerm = terms[0] ?? ''
@@ -719,8 +1129,10 @@ function extractMatchSnippet(text: string, terms: readonly string[]): string {
     }
   }
   if (bestIdx === -1) return ''
-  const start = Math.max(0, bestIdx - 48)
-  const end = Math.min(text.length, bestIdx + bestTerm.length + 72)
+  const before = Math.floor(maxChars * 0.35)
+  const after = Math.max(40, maxChars - before)
+  const start = Math.max(0, bestIdx - before)
+  const end = Math.min(text.length, bestIdx + bestTerm.length + after)
   const raw = text.slice(start, end).replace(/\s+/g, ' ').trim()
   const prefix = start > 0 ? '…' : ''
   const suffix = end < text.length ? '…' : ''

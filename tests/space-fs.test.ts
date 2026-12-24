@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -129,10 +130,46 @@ describe('space-fs (multi-space, hard budget, snapshots, LRU export cache)', () 
       fs.writeFileSync(legacyPaths.agentsFile, '# Vibe Memory · 默认 (default)\n\n## 工具与命令\nold v0.2.0 guide\n', 'utf8')
       const legacyStore = new MemorySqliteStore(legacyPaths.dbFile)
       try {
-        expect(syncAgentsGuideFile(legacyPaths, legacyStore, '# Vibe Memory · 默认 (default)\nnew v0.2.2 guide')).toBe('migrated')
+        expect(syncAgentsGuideFile(legacyPaths, legacyStore, '# Vibe Memory · 默认 (default)\nnew v0.2.2 guide', {
+          packageVersion: '0.2.4',
+        })).toBe('migrated')
         expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain('new v0.2.2 guide')
         expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain(AGENTS_MANAGED_START)
         expect(legacyStore.listSnapshots().length).toBeGreaterThan(0)
+
+        // 5. An older plugin/CLI binary (e.g. 0.2.3 in another harness) never downgrades a newer 0.2.4 AGENTS.md.
+        expect(syncAgentsGuideFile(legacyPaths, legacyStore, '# Vibe Memory · 默认 (default)\nolder 0.2.3 guide', {
+          packageVersion: '0.2.3',
+        })).toBe('skipped-older')
+        expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain('new v0.2.2 guide')
+        expect(fs.existsSync(legacyPaths.agentsUpstreamFile)).toBe(false)
+
+        // 5b. Even an already-shipped 0.2.2 binary (which only checks raw `currentSha === kv['agents_managed_sha256']`)
+        // sees a `v2:` prefixed record and therefore cannot blindly overwrite a newer 0.2.4 AGENTS.md.
+        const rawAgents = fs.readFileSync(legacyPaths.agentsFile, 'utf8')
+        const managedSlice = rawAgents.slice(
+          rawAgents.indexOf(AGENTS_MANAGED_START) + AGENTS_MANAGED_START.length,
+          rawAgents.indexOf(AGENTS_MANAGED_END),
+        ).trim()
+        const rawCurrentSha = createHash('sha256').update(managedSlice, 'utf8').digest('hex')
+        const savedKvRaw = legacyStore.getKv('agents_managed_sha256')
+        expect(savedKvRaw).toBe(`v2:0.2.4:${rawCurrentSha}`)
+        expect(rawCurrentSha === savedKvRaw).toBe(false)
+
+        // Legacy bare-hex sha from an existing 0.2.2 space still merges cleanly when upgrading to 0.2.4+.
+        legacyStore.setKv('agents_managed_sha256', rawCurrentSha)
+        expect(syncAgentsGuideFile(legacyPaths, legacyStore, '# Vibe Memory · 默认 (default)\nnewer 0.2.5 guide', {
+          packageVersion: '0.2.5',
+        })).toBe('merged')
+        expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain('newer 0.2.5 guide')
+        expect(legacyStore.getKv('agents_managed_sha256')?.startsWith('v2:0.2.5:')).toBe(true)
+
+        // Explicit forceRefresh can still override when requested.
+        expect(syncAgentsGuideFile(legacyPaths, legacyStore, '# Vibe Memory · 默认 (default)\nforced 0.2.3 guide', {
+          packageVersion: '0.2.3',
+          forceRefresh: true,
+        })).toBe('refreshed')
+        expect(fs.readFileSync(legacyPaths.agentsFile, 'utf8')).toContain('forced 0.2.3 guide')
       } finally {
         legacyStore.close()
       }

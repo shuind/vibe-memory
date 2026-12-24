@@ -23,7 +23,7 @@ interface CommandsRuntime {
   }): () => void
 }
 
-const USAGE = 'Usage: /memory [status | sync | run | export | reset | rollback <id>]'
+const USAGE = 'Usage: /memory [status | sync | run | study [topic] | export | reset | rollback <id>]'
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`
@@ -37,8 +37,8 @@ export function registerMemoryCommand(ctx: Context, runtime: MemoryRuntime): () 
 
   return commands.register({
     name: 'memory',
-    description: 'Inspect or operate the cross-harness memory space (status, sync, run, export, reset, rollback).',
-    input: { hint: '[status | sync | run | export | reset | rollback <id>]' },
+    description: 'Manage memory or study a question across past conversations.',
+    input: { hint: USAGE.slice('Usage: /memory '.length) },
     async handler(invocation): Promise<CommandResult> {
       const cwd = (invocation.agent as unknown as { session?: { header?: { cwd?: string } } })?.session?.header?.cwd
       const sessionId = String(invocation.agent.id)
@@ -73,9 +73,14 @@ export function registerMemoryCommand(ctx: Context, runtime: MemoryRuntime): () 
           }
         }
 
-        if (sub === 'run') {
+        if (sub === 'run' || sub === 'study') {
           const st = runtime.resolveSpaceConfig({ ...(cwd !== undefined ? { cwd } : {}) })
-          const res = await runtime.maintainSpace(st.id, { manual: true, signal: invocation.signal })
+          if (runtime.getSpaceStatus(st.id).maintainerSessionId === sessionId) {
+            return { kind: 'error', text: '已在维护会话里，直接说想研究的问题即可。' }
+          }
+          const res = await runtime.maintainSpace(st.id, {
+            manual: true, signal: invocation.signal, ...(sub === 'study' ? { study: parts.slice(1).join(' ') } : {}),
+          })
           return {
             kind: 'success',
             text: `Maintained space "${st.id}" (session ${res.sessionId ?? 'n/a'}, synced +${res.sync.totalIngested}).\n${res.reply ? `\n${res.reply}` : ''}`,

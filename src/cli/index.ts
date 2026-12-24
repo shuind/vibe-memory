@@ -17,7 +17,6 @@ import {
 import {
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
-  listLibraryFiles,
   readMemoryText,
   resolveSpaceForCwd,
   resolveSpacePaths,
@@ -27,15 +26,18 @@ import {
   writeMemoryTextEnforced,
 } from '../storage/space-fs.ts'
 import {
+  executeLocalDeepRecall,
+  formatLocalDeepRecall,
+} from '../storage/deep-recall.ts'
+import {
+  formatLibraryLocation,
   formatLibraryRecallBlocks,
-  formatLibrarySearchHits,
-  indexLibraryEntries,
-  searchSpaceMarkdown,
+  readLibraryIndex,
 } from '../storage/library-index.ts'
 import {
+  formatDialogueSlice,
   formatPureDialogueText,
   formatRecentDialoguesWindow,
-  isSameWorkspaceCwd,
   MemorySqliteStore,
 } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
@@ -46,6 +48,16 @@ interface ParsedArgs {
   positionals: string[]
   flags: Map<string, string | boolean>
 }
+
+const BOOLEAN_FLAGS = new Set([
+  'no-sync',
+  'json',
+  'all-recent',
+  'unreviewed',
+  'refresh-guide',
+  'path-only',
+  'help',
+])
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = []
@@ -62,12 +74,16 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
         flags.set(arg.slice(2, eq), arg.slice(eq + 1))
       } else {
         const key = arg.slice(2)
-        const next = argv[i + 1]
-        if (next !== undefined && !next.startsWith('--')) {
-          flags.set(key, next)
-          i++
-        } else {
+        if (BOOLEAN_FLAGS.has(key)) {
           flags.set(key, true)
+        } else {
+          const next = argv[i + 1]
+          if (next !== undefined && !next.startsWith('--')) {
+            flags.set(key, next)
+            i++
+          } else {
+            flags.set(key, true)
+          }
         }
       }
     } else {
@@ -103,7 +119,8 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-function resolveSpaceAndPaths(flags: Map<string, string | boolean>) {
+/** Resolve space configuration and paths purely in memory — NEVER creates files or modifies AGENTS.md. */
+function resolveSpaceTarget(flags: Map<string, string | boolean>) {
   const settings = loadStandaloneSettings()
   const explicitSpace = flagStr(flags, 'space')
   const cwd = flagStr(flags, 'cwd') ?? process.cwd()
@@ -111,18 +128,6 @@ function resolveSpaceAndPaths(flags: Map<string, string | boolean>) {
     ? (settings.spaces.find(s => s.id === explicitSpace) ?? resolveSpaceForCwd(settings, cwd))
     : resolveSpaceForCwd(settings, cwd)
   const paths = resolveSpacePaths(settings, space)
-  ensureSpaceLayout(paths)
-  const store = new MemorySqliteStore(paths.dbFile)
-  try {
-    syncAgentsGuideFile(paths, store, buildMaintainerGuide({
-      spaceId: space.id,
-      spaceLabel: space.label,
-      paths,
-      tokenLimit: space.memoryTokenLimit,
-    }))
-  } finally {
-    store.close()
-  }
   return { settings, space, paths }
 }
 
@@ -164,7 +169,7 @@ function printHelp(): void {
     '',
     'User commands:',
     '  vibe-memory recall [--cwd <dir>] [--space <id>] [--recent 3] [--all-recent] [--no-sync] [--json]',
-    '  vibe-memory deeprecall [query...] [--cwd <dir>] [--space <id>] [--limit <n>] [--no-sync] [--json]',
+    '  vibe-memory deeprecall [query...] [--source-key <key|prefix>] [--harness <name>] [--sort recent|longest] [--cwd <dir>] [--space <id>] [--limit <n>] [--offset <n>] [--tail <n>] [--max-chars <n>] [--no-sync] [--json]',
     '',
     'Maintainer commands:',
     '  vibe-memory init [--space <id>] [--refresh-guide]',
@@ -173,7 +178,8 @@ function printHelp(): void {
     '  vibe-memory dialogues sync [--space <id>] [--json]',
     '  vibe-memory dialogues list [--space <id>] [--harness <name>] [--unreviewed] [--sort recent|longest] [--limit 30] [--offset 0] [--json]',
     '  vibe-memory dialogues search <query...> [--space <id>] [--harness <name>] [--limit 20] [--json]',
-    '  vibe-memory dialogues read <sourceKey> [--space <id>] [--offset 0] [--max-chars 24000]',
+    '  vibe-memory dialogues observations [--space <id>] [--unreviewed] [--limit 10]',
+    '  vibe-memory dialogues read <sourceKey|prefix> [--space <id>] [--offset 0] [--tail <n>] [--max-chars 24000]',
     '  vibe-memory dialogues mark-reviewed <sourceKey...> [--space <id>]',
     '  vibe-memory dialogues export <sourceKey> [--space <id>] [--path-only]',
     '  vibe-memory sources list [--space <id>] [--json]',
@@ -274,27 +280,31 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     return 0
   }
 
-  const { settings, space, paths } = resolveSpaceAndPaths(flags)
+  const { settings, space, paths } = resolveSpaceTarget(flags)
 
   if (cmd === 'recall') {
     const memory = readMemoryText(paths)
     const tokens = estimateTokens(memory)
-    const libraryFiles = listLibraryFiles(paths)
     const recentLimit = flagNum(flags, 'recent') ?? 3
     const allRecent = flagBool(flags, 'all-recent')
     const noSync = flagBool(flags, 'no-sync')
     const cwd = flagStr(flags, 'cwd') ?? process.cwd()
-    const libraryEntries = indexLibraryEntries(paths, { cwd })
-    const store = new MemorySqliteStore(paths.dbFile)
+    const { libraryFiles, libraryEntries, libraryFileCount } = readLibraryIndex(paths, { cwd })
     let recentDialogues = [] as ReturnType<MemorySqliteStore['listRecentWindow']>
-    try {
-      await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
-      recentDialogues = store.listRecentWindow({
-        limit: recentLimit,
-        ...(!allRecent ? { cwdFilter: cwd } : {}),
-      })
-    } finally {
-      store.close()
+    if (!noSync) {
+      ensureSpaceLayout(paths)
+    }
+    if (!noSync || fs.existsSync(paths.dbFile)) {
+      const store = new MemorySqliteStore(paths.dbFile, { readOnly: noSync })
+      try {
+        await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
+        recentDialogues = store.listRecentWindow({
+          limit: recentLimit,
+          ...(!allRecent ? { cwdFilter: cwd } : {}),
+        })
+      } finally {
+        store.close()
+      }
     }
     const payload = {
       space: space.id,
@@ -306,6 +316,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       memoryFile: paths.memoryFile,
       libraryDir: paths.libraryDir,
       libraryFiles,
+      libraryFileCount,
       libraryEntries,
       archiveDir: paths.archiveDir,
       recentDialogues,
@@ -318,9 +329,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       process.stdout.write([
         `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
         `MEMORY.md: ${paths.memoryFile}`,
-        libraryFiles.length > 0
-          ? `library/: ${paths.libraryDir} (${libraryFiles.length} files)`
-          : `library/: ${paths.libraryDir} (empty)`,
+        formatLibraryLocation(paths.libraryDir, libraryEntries.length, libraryFileCount),
         `archive/: ${paths.archiveDir}`,
         '',
         memory.trim().length > 0 ? memory : '(MEMORY.md is currently empty.)',
@@ -333,85 +342,62 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (cmd === 'deeprecall') {
-    // Way A (harness-native progressive deep recall, zero extra auth/subprocesses):
-    // 1) Tier 1: Section-aware search over curated library/ & archive/ Markdown (boosted by cwd)
-    // 2) Tier 2: Matching zstd-compressed cross-harness dialogues (same-workspace matches surfaced first)
     const query = positionals.slice(1).join(' ').trim()
+    const sourceKey = flagStr(flags, 'source-key') ?? flagStr(flags, 'sourceKey')
+    const harness = flagStr(flags, 'harness')
+    const sortFlag = flagStr(flags, 'sort')
+    const sort = sortFlag === 'longest' ? 'longest' : 'recent'
     const limit = flagNum(flags, 'limit') ?? 12
+    const offset = flagNum(flags, 'offset')
+    const tail = flagNum(flags, 'tail')
+    const maxChars = flagNum(flags, 'max-chars') ?? flagNum(flags, 'maxChars')
     const noSync = flagBool(flags, 'no-sync')
     const cwd = flagStr(flags, 'cwd') ?? process.cwd()
-    const memory = readMemoryText(paths)
-    const libraryFiles = listLibraryFiles(paths)
-    const libraryEntries = indexLibraryEntries(paths, { cwd })
-    const libraryHits = query.length > 0
-      ? searchSpaceMarkdown(paths, query, { cwd, limit: Math.min(limit, 10) })
-      : []
-    const store = new MemorySqliteStore(paths.dbFile)
+
+    if (!noSync) {
+      ensureSpaceLayout(paths)
+    }
+    const store = (!noSync || fs.existsSync(paths.dbFile))
+      ? new MemorySqliteStore(paths.dbFile, { readOnly: noSync })
+      : undefined
     try {
-      await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
-      const rawHits = query.length > 0
-        ? store.searchDialogues(query, { limit })
-        : store.listDialogues({ limit }).map(m => ({ ...m, snippet: m.title }))
-      const hits = [...rawHits].sort((a, b) => {
-        const aSame = isSameWorkspaceCwd(a.cwd, cwd) ? 1 : 0
-        const bSame = isSameWorkspaceCwd(b.cwd, cwd) ? 1 : 0
-        if (aSame !== bSame) return bSame - aSame
-        return b.updatedAt - a.updatedAt
-      })
-      const payload = {
-        space: space.id,
-        label: space.label,
-        query: query || null,
-        rootDir: paths.rootDir,
-        memoryFile: paths.memoryFile,
-        libraryDir: paths.libraryDir,
-        libraryFiles,
-        libraryEntries,
-        libraryHits,
-        archiveDir: paths.archiveDir,
-        memory,
-        dialogueHits: hits,
-        nextStepHint: `Open matched sections in ${paths.libraryDir} or run \`vibe-memory dialogues read <sourceKey> --space ${space.id}\` to inspect full turns.`,
+      if (store !== undefined) {
+        await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
       }
+      const result = executeLocalDeepRecall({
+        spaceId: space.id,
+        spaceLabel: space.label,
+        paths,
+        store,
+        cwd,
+        ...(query ? { query } : {}),
+        ...(sourceKey !== undefined ? { sourceKey } : {}),
+        ...(harness !== undefined ? { harness } : {}),
+        sort,
+        limit,
+        ...(offset !== undefined ? { offset } : {}),
+        ...(tail !== undefined ? { tail } : {}),
+        ...(maxChars !== undefined ? { maxChars } : {}),
+      })
       if (asJson) {
+        const memory = result.mode === 'read' ? undefined : readMemoryText(paths)
+        const payload = {
+          ...result,
+          ...(memory !== undefined ? { memory } : {}),
+          nextStepHint: `Open matched sections in ${paths.libraryDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${space.id}\` to read verbatim turns.`,
+        }
         process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
       } else {
-        const libraryHitsBlock = formatLibrarySearchHits(libraryHits)
-        const libraryOverviewBlock = !query ? formatLibraryRecallBlocks(libraryEntries) : ''
-        const lines = [
-          `[Deep Recall Context · ${space.label} (${space.id})]`,
-          query ? `Query: ${query}` : 'Query: (none — showing library L0/L1 overview + recent dialogues)',
-          `library/: ${paths.libraryDir}${libraryFiles.length > 0 ? ` (${libraryFiles.length} files)` : ' (empty)'}`,
-          `archive/: ${paths.archiveDir}`,
-        ]
-        if (libraryHitsBlock) {
-          lines.push('', libraryHitsBlock)
-        } else if (libraryOverviewBlock) {
-          lines.push('', libraryOverviewBlock)
-        } else if (query) {
-          lines.push('', '[Library & Archive Matches (0)]')
-        }
-        lines.push(
-          '',
-          `[Pure Dialogue Matches (${hits.length})]`,
-          ...hits.map(h => {
-            const date = new Date(h.updatedAt).toISOString().slice(0, 16).replace('T', ' ')
-            const wsTag = isSameWorkspaceCwd(h.cwd, cwd) ? ' [same workspace]' : ''
-            return `- ${h.sourceKey} | [${h.harness}]${wsTag} ${h.title} (${h.turnCount} turns, ${date})${h.snippet && h.snippet !== h.title ? `\n    ${h.snippet}` : ''}`
-          }),
-          '',
-          `Next: open matched sections in ${paths.libraryDir} or run \`vibe-memory dialogues read <sourceKey> --space ${space.id}\`.`,
-          '',
-        )
-        process.stdout.write(lines.join('\n'))
+        process.stdout.write(`${formatLocalDeepRecall(result, { cwd, surface: 'cli' })}\n`)
       }
-      return 0
     } finally {
-      store.close()
+      store?.close()
     }
+    return 0
   }
 
   if (cmd === 'write-brief') {
+    ensureSpaceLayout(paths)
     const fileArg = flagStr(flags, 'file')
     const content = fileArg !== undefined
       ? fs.readFileSync(path.resolve(fileArg), 'utf8')
@@ -441,8 +427,29 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (cmd === 'dialogues') {
     const sub = positionals[1]
-    const store = new MemorySqliteStore(paths.dbFile)
+    const isReadOnlySub = sub === 'list' || sub === 'search' || sub === 'read' || sub === 'observations'
+    if (isReadOnlySub && !fs.existsSync(paths.dbFile)) {
+      if (sub === 'observations') { process.stdout.write('[]\n'); return 0 }
+      if (sub === 'list') {
+        const sort = flagStr(flags, 'sort') === 'longest' ? 'longest' : 'recent'
+        if (asJson) process.stdout.write(`${JSON.stringify({ count: 0, sort, items: [] }, null, 2)}\n`)
+        return 0
+      }
+      if (sub === 'search') {
+        if (asJson) process.stdout.write(`${JSON.stringify({ count: 0, hits: [] }, null, 2)}\n`)
+        return 0
+      }
+      const sourceKey = positionals[2]
+      if (!sourceKey) throw new Error('Usage: vibe-memory dialogues read <sourceKey>')
+      throw new Error(`Dialogue not found: ${sourceKey}`)
+    }
+    if (!isReadOnlySub) ensureSpaceLayout(paths)
+    const store = new MemorySqliteStore(paths.dbFile, { readOnly: isReadOnlySub })
     try {
+      if (sub === 'observations') {
+        process.stdout.write(`${JSON.stringify(store.observerCases(flagNum(flags, 'limit') ?? 10, flagBool(flags, 'unreviewed')), null, 2)}\n`)
+        return 0
+      }
       if (sub === 'sync') {
         const summary = await syncSpaceDialogues({
           settings,
@@ -502,30 +509,31 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
       if (sub === 'read') {
         const sourceKey = positionals[2]
-        if (!sourceKey) throw new Error('Usage: vibe-memory dialogues read <sourceKey>')
-        const dlg = store.getDialogue(sourceKey)
-        if (!dlg) throw new Error(`Dialogue not found: ${sourceKey}`)
-        const startTurn = Math.max(0, Math.floor(flagNum(flags, 'offset') ?? 0))
-        const maxChars = Math.min(flagNum(flags, 'max-chars') ?? 24_000, 120_000)
-        const fullText = formatPureDialogueText({
-          title: dlg.title,
-          harness: dlg.harness,
-          sessionId: dlg.sessionId,
-          cwd: dlg.cwd,
-          turns: dlg.turns.slice(startTurn),
+        if (!sourceKey) throw new Error('Usage: vibe-memory dialogues read <sourceKey|prefix>')
+        const resolved = store.resolveDialogue(sourceKey)
+        if (resolved.status === 'not_found') throw new Error(`Dialogue not found: ${sourceKey}`)
+        if (resolved.status === 'ambiguous') {
+          const candidates = resolved.matches.map(m => `  - ${m.sourceKey} | [${m.harness}] ${m.title}`).join('\n')
+          throw new Error(`Ambiguous dialogue key "${sourceKey}". Specify an exact sourceKey:\n${candidates}`)
+        }
+        const dlg = resolved.dialogue
+        const offset = flagNum(flags, 'offset')
+        const tail = flagNum(flags, 'tail')
+        const maxChars = flagNum(flags, 'max-chars') ?? flagNum(flags, 'maxChars') ?? 24_000
+        const slice = formatDialogueSlice(dlg.turns, {
+          ...(offset !== undefined ? { offset } : {}),
+          ...(tail !== undefined ? { tail } : {}),
+          maxChars,
         })
-        const body = fullText.length > maxChars
-          ? `${fullText.slice(0, maxChars)}\n\n[truncated; pass --offset or --max-chars to continue]`
-          : fullText
         const header = [
           `sourceKey: ${dlg.sourceKey}`,
           `harness: ${dlg.harness}`,
           `title: ${dlg.title}`,
           dlg.cwd ? `cwd: ${dlg.cwd}` : '',
           dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
-          `turns: ${dlg.turnCount} (showing from ${startTurn})`,
+          `turns: ${dlg.turnCount} (showing #${Math.min(slice.startTurn + 1, Math.max(1, dlg.turnCount))}-#${Math.max(slice.startTurn + 1, slice.endTurn)}, offset=${slice.startTurn})`,
         ].filter(Boolean).join('\n')
-        process.stdout.write(`${header}\n\n${body}\n`)
+        process.stdout.write(`${header}\n\n${slice.text}\n`)
         return 0
       }
 
@@ -568,7 +576,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (cmd === 'sources') {
     const sub = positionals[1]
-    const store = new MemorySqliteStore(paths.dbFile)
+    if (sub === 'list' && !fs.existsSync(paths.dbFile)) {
+      process.stdout.write(`${JSON.stringify({ sourcesDir: paths.sourcesDir, sources: [] }, null, 2)}\n`)
+      return 0
+    }
+    if (sub !== 'list') ensureSpaceLayout(paths)
+    const store = new MemorySqliteStore(paths.dbFile, { readOnly: sub === 'list' })
     try {
       if (sub === 'list') {
         const sources = store.listSources()
@@ -624,7 +637,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (cmd === 'snapshots') {
     const sub = positionals[1]
-    const store = new MemorySqliteStore(paths.dbFile)
+    if (sub === 'list' && !fs.existsSync(paths.dbFile)) {
+      if (asJson) process.stdout.write(`${JSON.stringify({ snapshots: [] }, null, 2)}\n`)
+      return 0
+    }
+    if (sub !== 'list') ensureSpaceLayout(paths)
+    const store = new MemorySqliteStore(paths.dbFile, { readOnly: sub === 'list' })
     try {
       if (sub === 'list') {
         const limit = flagNum(flags, 'limit') ?? 20

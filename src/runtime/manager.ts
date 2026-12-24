@@ -7,22 +7,24 @@ import type {
   MemorySpaceStatus,
   StoredDialogueMeta,
 } from '../contracts/types.ts'
-import { buildDeepRecallPrompt, buildMaintainerGuide, buildMaintenanceWakePrompt } from '../agent/prompt.ts'
+import { buildMaintainerGuide, buildMaintenanceWakePrompt } from '../agent/prompt.ts'
+import { prepareResearch } from '../agent/research.ts'
+import { runObserverModel } from '../agent/observer-model.ts'
+import type { SupervisorInput, SupervisorView } from '../contracts/remote-schema.ts'
+import { emptyView, Supervisor } from './supervisor.ts'
 import { DshSessionMaintainer, ensureSpaceWorkspaceRegistered, type MaintainerDriver } from '../agent/session-maintainer.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  formatLibraryRecallBlocks,
-  formatLibrarySearchHits,
-  indexLibraryEntries,
-  searchSpaceMarkdown,
-  type LibraryEntrySummary,
-} from '../storage/library-index.ts'
+  executeLocalDeepRecall,
+  formatLocalDeepRecall,
+  type LocalDeepRecallResult,
+} from '../storage/deep-recall.ts'
+import { readLibraryIndex } from '../storage/library-index.ts'
 import {
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
-  listLibraryFiles,
   readMemoryText,
   resolveSpaceForCwd,
   resolveSpacePaths,
@@ -51,6 +53,7 @@ export interface RecallResult {
   readonly memoryFile: string
   readonly libraryDir: string
   readonly libraryFiles: string[]
+  readonly libraryFileCount: number
   readonly libraryEntries: Array<{
     path: string
     sizeBytes: number
@@ -70,13 +73,22 @@ export interface RecallResult {
   }>
 }
 
-export interface DeepRecallResult {
-  readonly space: string
-  readonly sessionId: string
-  readonly answer: string
-  readonly rootDir: string
-  readonly memoryFile: string
-  readonly libraryDir: string
+export interface DeepRecallOptions {
+  readonly cwd?: string
+  readonly spaceId?: string
+  readonly query?: string
+  readonly sourceKey?: string
+  readonly harness?: string
+  readonly sort?: 'recent' | 'longest'
+  readonly limit?: number
+  readonly offset?: number
+  readonly tail?: number
+  readonly maxChars?: number
+  readonly noSync?: boolean
+}
+
+export interface DeepRecallResult extends LocalDeepRecallResult {
+  readonly text: string
 }
 
 export interface ExportDialogueResult {
@@ -118,7 +130,9 @@ export class MemoryRuntime {
   private readonly getSessionQuery: () => SessionQueryLike | undefined
   private readonly createMaintainer: MaintainerFactory
   private readonly handles = new Map<string, SpaceHandle>()
+  private readonly observers = new Map<string, Supervisor>()
   private readonly sessionSyncTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly inFlightSyncs = new Map<string, Promise<SpaceSyncSummary>>()
   private timer: ReturnType<typeof setInterval> | undefined
   private schedulerBusy = false
   private disposed = false
@@ -174,6 +188,7 @@ export class MemoryRuntime {
       return { handle: existing, space, settings }
     }
     if (existing !== undefined) {
+      for (const [id, watcher] of this.observers) if (watcher.belongsTo(existing.store)) this.stopObserver(id)
       if (existing.driver !== undefined) void existing.driver.dispose().catch(() => {})
       existing.store.close()
       this.handles.delete(space.id)
@@ -181,18 +196,6 @@ export class MemoryRuntime {
 
     ensureSpaceLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile)
-    ensureSpaceLayout(paths, {
-      store,
-      agentsGuide: buildMaintainerGuide({
-        spaceId: space.id,
-        spaceLabel: space.label,
-        paths,
-        tokenLimit: space.memoryTokenLimit,
-      }),
-    })
-    if (space.maintainerSessionId) {
-      store.addExcludedSession(space.maintainerSessionId, 'maintainer-config')
-    }
     const getSpace = (): MemorySpaceConfig => {
       const s = this.getSettings()
       return s.spaces.find(item => item.id === space.id) ?? space
@@ -221,6 +224,49 @@ export class MemoryRuntime {
     return handle.driver
   }
 
+  observer(sessionId: string): Supervisor | undefined {
+    return this.observers.get(sessionId)
+  }
+
+  stopObserver(sessionId: string): void {
+    this.observers.get(sessionId)?.stop()
+    this.observers.delete(sessionId)
+  }
+
+  async supervise(input: SupervisorInput): Promise<SupervisorView> {
+    const { sessionId, action } = input
+    if (action === 'stop') this.stopObserver(sessionId)
+    const existing = this.observers.get(sessionId)
+    if (action === 'read' || action === 'stop') return existing?.snapshot() ?? emptyView()
+    if (existing?.snapshot().enabled) return action === 'start' ? existing.snapshot() : existing.act(input)
+    if (action !== 'start') throw new Error('请先开启当前会话的监督者。')
+    if (this.disposed || !this.getSettings().enabled) throw new Error('Vibe Memory 未启用。')
+    const ctx = this.getHostCtx()
+    const agent = ctx?.get('agents')?.get(sessionId as SessionId)
+    if (!ctx || !agent) throw new Error('请在已激活的会话中开启监督者。')
+    const { header } = agent.session
+    const { handle, space, settings } = this.getHandle(undefined, header.cwd)
+    const isMaintainer = settings.spaces.some(s => s.maintainerSessionId === sessionId
+      || this.handles.get(s.id)?.store.getKv('maintainer_session_id') === sessionId
+      || (header.cwd && normalizeComparePath(header.cwd) === normalizeComparePath(resolveSpacePaths(settings, s).rootDir)))
+    if (isMaintainer || header.origin === 'subagent' || handle.store.isSessionExcluded(sessionId)) {
+      throw new Error('不旁观维护会话、子会话或已排除的会话。')
+    }
+    const watcher = new Supervisor({
+      session: agent.session, paths: handle.paths, store: handle.store,
+      active: () => {
+        const config = this.getSettings()
+        const target = resolveSpaceForCwd(config, header.cwd)
+        return !this.disposed && config.enabled && target.id === space.id
+          && resolveSpacePaths(config, target).rootDir === handle.paths.rootDir
+          && ctx.get('agents')?.get(sessionId as SessionId) === agent
+      },
+      generate: (prompt, signal) => runObserverModel(ctx, sessionId, prompt, signal),
+    })
+    this.observers.set(sessionId, watcher)
+    return watcher.act(input)
+  }
+
   /**
    * Zero-parameter foreground recall(): instant local read of MEMORY.md + paths + live library/ listing
    * + same-workspace recent dialogues window (omitted when cwd is unknown or no matching sessions exist).
@@ -242,9 +288,7 @@ export class MemoryRuntime {
           ...(!allRecent && hasCwd ? { cwdFilter: cwd } : {}),
           ...(excludeSourceKey !== undefined ? { excludeSourceKey } : {}),
         })
-    const libraryEntries: LibraryEntrySummary[] = indexLibraryEntries(handle.paths, {
-      ...(hasCwd ? { cwd } : {}),
-    })
+    const { libraryEntries, libraryFiles, libraryFileCount } = readLibraryIndex(handle.paths, hasCwd ? { cwd } : {})
     return {
       space: space.id,
       label: space.label,
@@ -254,14 +298,31 @@ export class MemoryRuntime {
       rootDir: handle.paths.rootDir,
       memoryFile: handle.paths.memoryFile,
       libraryDir: handle.paths.libraryDir,
-      libraryFiles: listLibraryFiles(handle.paths),
-      libraryEntries: libraryEntries.map(entry => ({ ...entry, headings: [...entry.headings] })),
+      libraryFiles,
+      libraryFileCount,
+      libraryEntries,
       archiveDir: handle.paths.archiveDir,
       recentDialogues: recentDialogues.map(d => ({ ...d })),
     }
   }
 
-  /** Cooldown-gated, time-bounded incremental sync so recall() stays fresh without stalling. */
+  /** Non-blocking cooldown-gated background sync so recall()/deeprecall() never stall on foreground calls. */
+  triggerBackgroundSyncIfStale(
+    spaceId?: string,
+    options?: { cwd?: string; cooldownMs?: number },
+  ): boolean {
+    if (this.disposed) return false
+    const { handle, space } = this.getHandle(spaceId, options?.cwd)
+    if (this.inFlightSyncs.has(space.id)) return false
+    const cooldownMs = options?.cooldownMs ?? DEFAULT_QUICK_SYNC_COOLDOWN_MS
+    const lastQuick = Number(handle.store.getKv(KV_LAST_QUICK_SYNC_AT) ?? 0) || 0
+    if (Date.now() - lastQuick < cooldownMs) return false
+    handle.store.setKv(KV_LAST_QUICK_SYNC_AT, String(Date.now()))
+    void this.syncSpace(space.id).catch(() => {})
+    return true
+  }
+
+  /** Cooldown-gated, time-bounded incremental sync (explicit awaitable helper). */
   async syncSpaceIfStale(
     spaceId?: string,
     options?: { cwd?: string; cooldownMs?: number; timeoutMs?: number; signal?: AbortSignal },
@@ -288,7 +349,7 @@ export class MemoryRuntime {
     }
   }
 
-  /** Fresh recall(): opportunistic cooldown-gated incremental sync + instant recall() with recent window. */
+  /** Instant foreground recall(): reads local memory + L0/L1 library + recent window immediately and triggers background sync when stale. */
   async recallFresh(options?: {
     cwd?: string
     spaceId?: string
@@ -296,10 +357,9 @@ export class MemoryRuntime {
     excludeSessionId?: string
     signal?: AbortSignal
   }): Promise<RecallResult> {
-    await this.syncSpaceIfStale(options?.spaceId, {
+    this.triggerBackgroundSyncIfStale(options?.spaceId, {
       ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
-    }).catch(() => {})
+    })
     return this.recall(options?.cwd, options?.spaceId, {
       ...(options?.recentLimit !== undefined ? { recentLimit: options.recentLimit } : {}),
       ...(options?.excludeSessionId !== undefined ? { excludeSessionId: options.excludeSessionId } : {}),
@@ -338,86 +398,96 @@ export class MemoryRuntime {
     return res.ingested
   }
 
-  /** Delegate deep recall to the space's Maintenance DSH Session. */
-  async deepRecall(options: {
-    cwd?: string
-    spaceId?: string
-    query?: string
-    callerRecentDialogue?: string
-    signal?: AbortSignal
-  }): Promise<DeepRecallResult> {
+  /**
+   * Pure-local, zero-LLM, millisecond-fast first-hand deep recall:
+   * - `sourceKey`: directly read verbatim pure dialogue turns (supports prefix IDs, offset, tail, maxChars).
+   * - `query`: search library/ + archive/ sections and ranked cross-harness pure dialogues.
+   * - neither: list library/ L0/L1 overview and browsable pure dialogues.
+   * Never invokes the maintainer session, never creates snapshots, and never blocks on sync.
+   */
+  async deepRecall(options: DeepRecallOptions = {}): Promise<DeepRecallResult> {
     const { handle, space } = this.getHandle(options.spaceId, options.cwd)
-    // Refresh pure dialogues opportunistically before deeprecall; never fail recall if a source errors.
-    await this.syncSpace(space.id, options.signal).catch(() => {})
-
-    const currentMemory = readMemoryText(handle.paths)
-    const hintBlocks: string[] = []
-    if (options.query && options.query.trim().length > 0) {
-      const hits = searchSpaceMarkdown(handle.paths, options.query, {
+    if (options.noSync !== true) {
+      this.triggerBackgroundSyncIfStale(space.id, {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-        limit: 6,
       })
-      const renderedHits = formatLibrarySearchHits(hits)
-      if (renderedHits) hintBlocks.push(renderedHits)
-    } else if (options.cwd) {
-      const currentEntries = indexLibraryEntries(handle.paths, { cwd: options.cwd })
-        .filter(e => e.matchedWorkspace)
-      const renderedCurrent = formatLibraryRecallBlocks(currentEntries)
-      if (renderedCurrent) hintBlocks.push(renderedCurrent)
     }
-    const prompt = buildDeepRecallPrompt({
-      ...(options.query !== undefined ? { query: options.query } : {}),
-      ...(options.cwd !== undefined ? { callerCwd: options.cwd } : {}),
-      ...(options.callerRecentDialogue !== undefined ? { callerRecentDialogue: options.callerRecentDialogue } : {}),
-      ...(hintBlocks.length > 0 ? { libraryHints: hintBlocks.join('\n\n') } : {}),
-      currentTokens: estimateTokens(currentMemory),
-      tokenLimit: space.memoryTokenLimit,
-    })
 
-    const res = await this.getDriver(handle).runTurn({
-      prompt,
-      snapshotReason: options.query ? `deeprecall: ${options.query.slice(0, 60)}` : 'deeprecall',
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    const result = executeLocalDeepRecall({
+      spaceId: space.id,
+      spaceLabel: space.label,
+      paths: handle.paths,
+      store: handle.store,
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options.query !== undefined ? { query: options.query } : {}),
+      ...(options.sourceKey !== undefined ? { sourceKey: options.sourceKey } : {}),
+      ...(options.harness !== undefined ? { harness: options.harness } : {}),
+      ...(options.sort !== undefined ? { sort: options.sort } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.offset !== undefined ? { offset: options.offset } : {}),
+      ...(options.tail !== undefined ? { tail: options.tail } : {}),
+      ...(options.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
     })
 
     return {
-      space: space.id,
-      sessionId: res.sessionId,
-      answer: res.reply || '(maintainer session completed with no text reply)',
-      rootDir: handle.paths.rootDir,
-      memoryFile: handle.paths.memoryFile,
-      libraryDir: handle.paths.libraryDir,
+      ...result,
+      text: formatLocalDeepRecall(result, {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        surface: 'tool',
+      }),
     }
   }
 
   async syncSpace(spaceId?: string, signal?: AbortSignal): Promise<SpaceSyncSummary> {
     const { handle, space, settings } = this.getHandle(spaceId)
+    const existing = this.inFlightSyncs.get(space.id)
+    if (existing !== undefined) {
+      if (signal === undefined) return existing
+      return raceWithAbort(existing, signal)
+    }
+
     const sessionQuery = this.getSessionQuery()
-    return syncSpaceDialogues({
+    const run = syncSpaceDialogues({
       settings,
       space,
       spaceDir: handle.paths.rootDir,
       store: handle.store,
       ...(sessionQuery !== undefined ? { sessionQuery } : {}),
       ...(signal !== undefined ? { signal } : {}),
+    }).finally(() => {
+      if (this.inFlightSyncs.get(space.id) === run) {
+        this.inFlightSyncs.delete(space.id)
+      }
     })
+    this.inFlightSyncs.set(space.id, run)
+    return run
   }
 
   async maintainSpace(
     spaceId?: string,
-    options?: { manual?: boolean; signal?: AbortSignal },
+    options?: { manual?: boolean; signal?: AbortSignal; study?: string },
   ): Promise<{ space: string; ran: boolean; sessionId?: string; reply?: string; sync: SpaceSyncSummary }> {
     const { handle, space, settings } = this.getHandle(spaceId)
     const sync = await this.syncSpace(space.id, options?.signal)
     const manual = options?.manual === true
 
     const allUnreviewed = handle.store.listDialogues({ onlyUnreviewed: true, limit: 200 })
+    const activeMaintainerId = handle.driver?.getSessionId()
+      || space.maintainerSessionId
+      || handle.store.getKv('maintainer_session_id')
+      || undefined
+    const activeMaintainerKey = activeMaintainerId ? `dsh:${activeMaintainerId}` : undefined
     const idleCutoff = Date.now() - settings.idleThresholdMinutes * 60_000
+    // Never auto-wake or prompt the active maintainer session to re-review its own live conversation
+    // (its human turns stay in `dialogues` for deeprecall, other harnesses, and future reset sessions).
     const eligible = manual
-      ? allUnreviewed
-      : allUnreviewed.filter(d => d.updatedAt <= idleCutoff)
+      ? allUnreviewed.filter(d => d.sourceKey !== activeMaintainerKey)
+      : allUnreviewed.filter(d => d.sourceKey !== activeMaintainerKey && d.updatedAt <= idleCutoff)
 
-    if (!manual && eligible.length === 0) {
+    const research = prepareResearch(handle.paths, handle.store, {
+      manual, hasNews: eligible.length > 0, topic: options?.study, exclude: activeMaintainerKey,
+    })
+    if (!manual && eligible.length === 0 && !research.text) {
       return { space: space.id, ran: false, sync }
     }
 
@@ -437,6 +507,7 @@ export class MemoryRuntime {
       tokenLimit: space.memoryTokenLimit,
       manual,
       hasPendingGuideUpstream: fs.existsSync(handle.paths.agentsUpstreamFile),
+      research: research.text,
     })
 
     const res = await this.getDriver(handle).runTurn({
@@ -448,6 +519,7 @@ export class MemoryRuntime {
     if (res.skipped === true) {
       return { space: space.id, ran: false, sync }
     }
+    if (res.reply.trim() && !options?.signal?.aborted && this.handles.get(space.id) === handle) research.acknowledge()
     handle.lastAutoMaintainAt = Date.now()
     handle.store.setKv(KV_LAST_AUTO_MAINTAIN_AT, String(handle.lastAutoMaintainAt))
     return {
@@ -483,8 +555,6 @@ export class MemoryRuntime {
     if (handle.driver !== undefined) {
       await handle.driver.resetSession()
     } else {
-      const prev = handle.store.getKv('maintainer_session_id')
-      if (prev) handle.store.addExcludedSession(prev, 'maintainer-retired')
       handle.store.setKv('maintainer_session_id', '')
     }
   }
@@ -612,14 +682,23 @@ export class MemoryRuntime {
     const settings = this.getSettings()
     for (const space of settings.spaces) {
       const { handle } = this.getHandle(space.id)
+      ensureSpaceLayout(handle.paths, {
+        store: handle.store,
+        agentsGuide: buildMaintainerGuide({
+          spaceId: space.id,
+          spaceLabel: space.label,
+          paths: handle.paths,
+          tokenLimit: space.memoryTokenLimit,
+        }),
+      })
       await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), handle.paths.rootDir, space.label)
     }
   }
 
   /**
    * If a live DSH Agent was opened inside a memory space's own directory (or matches
-   * its saved maintainer session ID), automatically attach the 3 maintainer tools +
-   * prompt and exclude it from pure-dialogue sync.
+   * its saved maintainer session ID), automatically attach the 3 maintainer tools.
+   * Human dialogue turns still sync normally (synthetic wake turns are stripped on projection).
    */
   adoptIfMaintainerAgent(agent: Agent): boolean {
     const header = (agent as unknown as {
@@ -693,6 +772,7 @@ export class MemoryRuntime {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    for (const id of this.observers.keys()) this.stopObserver(id)
     if (this.timer !== undefined) {
       clearInterval(this.timer)
       this.timer = undefined
@@ -708,6 +788,18 @@ export class MemoryRuntime {
       try { h.store.close() } catch {}
     }
   }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('Sync aborted'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error('Sync aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      val => { signal.removeEventListener('abort', onAbort); resolve(val) },
+      err => { signal.removeEventListener('abort', onAbort); reject(err) },
+    )
+  })
 }
 
 function normalizeComparePath(p: string): string {

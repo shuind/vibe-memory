@@ -1,4 +1,4 @@
-/** Shared Zod schemas and Typert RPC descriptors for Host <-> Client Settings UI. */
+/** Shared Zod schemas and Typert RPC descriptors for the Host and Client UI. */
 import { z } from 'zod'
 import type { InvocationDescriptor, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 
@@ -148,6 +148,28 @@ export const exportDialogueOutputSchema = z.object({
   text: z.string(),
 })
 
+export const SUPERVISOR_TEXT_LIMIT = 4000
+
+export const supervisorInputSchema = z.object({
+  sessionId: z.string().min(1).max(512),
+  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh']),
+  text: z.string().max(SUPERVISOR_TEXT_LIMIT).optional(),
+})
+
+export const supervisorViewSchema = z.object({
+  enabled: z.boolean(),
+  busy: z.boolean(),
+  activity: z.string(),
+  observation: z.string(),
+  suggestion: z.string(),
+  error: z.string(),
+  updatedAt: z.number(),
+  history: z.array(z.object({ role: z.enum(['user', 'assistant']), text: z.string() })),
+})
+
+export type SupervisorInput = z.infer<typeof supervisorInputSchema>
+export type SupervisorView = z.infer<typeof supervisorViewSchema>
+
 function descriptor(
   method: string,
   parameter: string | undefined,
@@ -189,6 +211,7 @@ export function buildMemoryRemoteDescriptors(): readonly InvocationDescriptor[] 
     descriptor('removeSource', 'input', removeSourceInputSchema, okOutputSchema),
     descriptor('listDialogues', 'input', listDialoguesInputSchema, listDialoguesOutputSchema),
     descriptor('exportDialogue', 'input', exportDialogueInputSchema, exportDialogueOutputSchema),
+    descriptor('supervise', 'input', supervisorInputSchema, supervisorViewSchema),
   ]
 }
 

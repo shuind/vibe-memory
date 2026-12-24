@@ -114,7 +114,21 @@ export function apply(ctx: Context): void {
             }
           })
         : undefined
+      // Observe only explicit opt-ins and committed events. No middleware in the request path.
+      const offObservers = [
+        subCtx.on('session/event', (session, event) => {
+          runtime.observer(String(session.id))?.event(event)
+        }),
+        subCtx.on('agent/inbox/inserted', ({ agent, message }) => {
+          runtime.observer(String(agent.id))?.inbox(message, false)
+        }),
+        subCtx.on('agent/inbox/discarded', ({ agent, message }) => {
+          runtime.observer(String(agent.id))?.inbox(message, true)
+        }),
+        subCtx.on('agent/disposed', ({ agent }) => runtime.stopObserver(String(agent.id))),
+      ]
       return () => {
+        for (const off of offObservers) off()
         offCreated?.()
         offStatus?.()
         agentsCtx = undefined
