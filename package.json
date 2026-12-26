@@ -1,7 +1,7 @@
 {
   "name": "@shuind/vibe-memory",
   "displayName": "Vibe Memory",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "packageManager": "pnpm@11.22.0",
   "description": "Vibe Memory for DeepSeek Harness: memory of a person's taste, philosophy, and judgment — and memory you can vibe with directly through a real DSH maintainer session, with zero-injection recall()/deeprecall() and zstd-compressed cross-harness dialogues.",
   "type": "module",

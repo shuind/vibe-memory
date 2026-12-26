@@ -390,7 +390,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const payload = {
           ...result,
           ...(memory !== undefined ? { memory } : {}),
-          nextStepHint: `Open matched sections in ${paths.libraryDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${space.id}\` to read verbatim turns.`,
+          nextStepHint: `Open matched sections under ${paths.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${space.id}\` to read verbatim turns.`,
         }
         process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
       } else {

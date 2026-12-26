@@ -33,7 +33,13 @@ test('memory, local recall and rollback', async t => {
   const runtime = memory(t)
   runtime.saveMemoryManual('default', '原记忆')
   writeFileSync(join(runtime.recall().libraryDir, 'guide.md'), '# 部署\n用 devctl 发布')
-  assert.match((await runtime.deepRecall({ query: 'devctl', noSync: true })).text, /guide\.md/)
+  writeFileSync(join(runtime.getSpaceStatus().dir, 'supervisor', '工程设计.md'), '# 工程设计\n先算现成手段能覆盖到哪')
+  const memSearch = (await runtime.deepRecall({ query: 'devctl', noSync: true })).text
+  assert.match(memSearch, /memory\/guide\.md:L/)
+  assert.doesNotMatch(memSearch, /library\//)
+  const supSearch = (await runtime.deepRecall({ query: '现成手段', noSync: true })).text
+  assert.match(supSearch, /supervisor\/工程设计\.md:L/)
+  assert.doesNotMatch(supSearch, /library\/|\.\.\//)
   runtime.saveMemoryManual('default', '新记忆')
   assert.equal(runtime.recall().memory.trim(), '新记忆')
   runtime.rollbackSnapshot('default', runtime.getSpaceStatus().snapshots[0]!.id)

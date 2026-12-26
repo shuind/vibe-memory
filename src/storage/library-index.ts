@@ -25,8 +25,10 @@ export interface LibraryEntrySummary {
   readonly headings: string[]
 }
 
+export type MarkdownScope = 'memory' | 'supervisor' | 'archive'
+
 export interface LibrarySearchHit {
-  readonly scope: 'library' | 'archive'
+  readonly scope: MarkdownScope
   readonly path: string
   readonly heading: string
   readonly startLine: number
@@ -50,7 +52,7 @@ interface MarkdownSection {
 }
 
 interface ParsedLibraryFile {
-  readonly scope: 'library' | 'archive'
+  readonly scope: MarkdownScope
   readonly relPath: string
   readonly sizeBytes: number
   readonly summary: string
@@ -258,7 +260,7 @@ function deriveSummary(options: {
 function parseMarkdownFile(
   absPath: string,
   relPath: string,
-  scope: 'library' | 'archive',
+  scope: MarkdownScope,
   withSections: boolean,
 ): ParsedLibraryFile | undefined {
   let stat: fs.Stats
@@ -495,16 +497,14 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
 
   const scan = (
     dir: string,
-    scope: 'library' | 'archive',
+    scope: MarkdownScope,
     skipRoot?: ReadonlySet<string>,
-    catalogCollect = scope === 'library',
-    relPrefix = '',
+    catalogCollect = scope === 'memory',
   ): void => {
-    for (const rawRel of walkLibraryFiles(dir, '', skipRoot)) {
-      const rel = relPrefix ? `${relPrefix}/${rawRel}` : rawRel
+    for (const rel of walkLibraryFiles(dir, '', skipRoot)) {
       if (catalogCollect) libraryFileCount++
-      const file = /\.(?:md|markdown|txt)$/i.test(rawRel)
-        ? parseMarkdownFile(path.join(dir, rawRel), rel, scope, searching)
+      const file = /\.(?:md|markdown|txt)$/i.test(rel)
+        ? parseMarkdownFile(path.join(dir, rel), rel, scope, searching)
         : undefined
       if (!file) {
         if (catalogCollect && otherFiles.length < maxItems) otherFiles.push(rel)
@@ -531,9 +531,9 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
       if (ranked.length > maxItems) ranked.pop()
     }
   }
-  scan(paths.memoryDir, 'library', new Set(['MEMORY.md']), true)
+  scan(paths.memoryDir, 'memory', new Set(['MEMORY.md']), true)
   if (searching) {
-    scan(paths.supervisorDir, 'library', new Set(['SUPERVISOR.md']), false, '../supervisor')
+    scan(paths.supervisorDir, 'supervisor', new Set(['SUPERVISOR.md']), false)
   }
   if (searching && options.includeArchive !== false) scan(paths.archiveDir, 'archive', undefined, false)
 
@@ -555,7 +555,7 @@ export function readSupervisorIndex(paths: SpacePaths, cwd = ''): LibraryEntrySu
   const skip = new Set(['SUPERVISOR.md'])
   for (const rel of walkLibraryFiles(paths.supervisorDir, '', skip)) {
     const file = /\.(?:md|markdown|txt)$/i.test(rel)
-      ? parseMarkdownFile(path.join(paths.supervisorDir, rel), rel, 'library', false)
+      ? parseMarkdownFile(path.join(paths.supervisorDir, rel), rel, 'supervisor', false)
       : undefined
     if (!file) continue
     const score = workspaceScore(context, file)
@@ -666,7 +666,7 @@ function searchFile(file: ParsedLibraryFile, query: RecallQuery, matchedWorkspac
   const { terms, pairs } = query
   const pathLower = file.relPath.toLowerCase()
   const summaryLower = `${file.title} ${file.summary}`.toLowerCase()
-  const scopeMultiplier = file.scope === 'library' ? 1 : 0.6
+  const scopeMultiplier = file.scope === 'archive' ? 0.6 : 1
   const metadata = terms.map(term => (pathLower.includes(term) ? 6 : 0) + (summaryLower.includes(term) ? 5 : 0))
   const sections = file.sections.length ? file.sections
     : [{ heading: file.title || file.relPath, startLine: 1, endLine: 1, text: file.summary }]
@@ -708,10 +708,10 @@ function searchFile(file: ParsedLibraryFile, query: RecallQuery, matchedWorkspac
   return metadataOnlyHit ? [metadataOnlyHit] : []
 }
 
-/** Render Tier-1 library/archive section matches for `vibe-memory deeprecall`. */
+/** Render Tier-1 memory/supervisor/archive section matches for `vibe-memory deeprecall`. */
 export function formatLibrarySearchHits(hits: readonly LibrarySearchHit[]): string {
   if (hits.length === 0) return ''
-  const lines = [`[Library & Archive Matches (${hits.length})]`]
+  const lines = [`[Memory, Supervisor & Archive Matches (${hits.length})]`]
   for (const hit of hits) {
     const loc = `${hit.scope}/${hit.path}:L${hit.startLine}-L${hit.endLine}`
     const tag = hit.matchedWorkspace ? ' [current project]' : ''

@@ -68,6 +68,7 @@ export interface LocalDeepRecallResult {
   readonly rootDir: string
   readonly memoryFile: string
   readonly libraryDir: string
+  readonly supervisorDir: string
   readonly libraryFiles: string[]
   readonly libraryFileCount: number
   readonly libraryEntries: LibraryEntrySummary[]
@@ -108,6 +109,7 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
     rootDir: input.paths.rootDir,
     memoryFile: input.paths.memoryFile,
     libraryDir: input.paths.libraryDir,
+    supervisorDir: input.paths.supervisorDir,
     archiveDir: input.paths.archiveDir,
   }
 
@@ -282,8 +284,8 @@ export function formatLocalDeepRecall(
   }
 
   const nextHint = surface === 'tool'
-    ? `Next: open matched files in ${result.libraryDir} directly, or call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`
-    : `Next: open matched sections in ${result.libraryDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`
+    ? `Next: open matched files under ${result.rootDir} directly, or call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`
+    : `Next: open matched sections under ${result.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`
 
   if (result.mode === 'search') {
     const libraryHitsBlock = formatLibrarySearchHits(result.libraryHits)
@@ -292,9 +294,10 @@ export function formatLocalDeepRecall(
       `[Deep Recall · Search · ${result.label} (${result.space})]`,
       `Query: ${result.query}${filterSuffix}`,
       formatLibraryLocation(result.libraryDir, result.libraryFileCount, result.libraryFileCount),
+      `supervisor/: ${result.supervisorDir}`,
       `archive/: ${result.archiveDir}`,
       '',
-      libraryHitsBlock || '[Library & Archive Matches (0)]',
+      libraryHitsBlock || '[Memory, Supervisor & Archive Matches (0)]',
       '',
       `[Pure Dialogue Matches (${result.dialogueHits.length})]`,
       ...result.dialogueHits.map(h => formatDialogueHitLine(h, cwd, true)),
