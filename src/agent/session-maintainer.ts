@@ -12,6 +12,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -194,10 +195,12 @@ export class DshSessionMaintainer implements MaintainerDriver {
     const space = this.getSpace()
     const savedId = this.getSessionId()?.trim()
 
-    // 1. Reuse already-live agent if present in ctx.agents (e.g. opened by user in Web UI).
+    // 1. Reuse already-live agent if present in ctx.agents and already scoped to maintainerDir.
+    const expectedCwd = path.resolve(this.paths.maintainerDir).toLowerCase()
     if (savedId) {
       const live = agents.get(savedId as SessionId)
-      if (live !== undefined) {
+      const liveCwd = String((live as unknown as { session?: { header?: { cwd?: unknown } } })?.session?.header?.cwd ?? '')
+      if (live !== undefined && (!liveCwd || path.resolve(liveCwd).toLowerCase() === expectedCwd)) {
         this.attachMaintainerCapabilities(live.ctx)
         return live
       }
@@ -208,34 +211,37 @@ export class DshSessionMaintainer implements MaintainerDriver {
       this.attachMaintainerCapabilities(agentCtx)
     }
 
-    // 2. Try resuming the persisted maintainer session on disk.
+    // 2. Try resuming the persisted maintainer session on disk (only if its cwd is already maintainerDir).
     if (savedId) {
       try {
         const handle = await agents.resume({
           resumeSessionId: savedId as SessionId,
           ...(agentOptions !== undefined ? { agentOptions } : {}),
-          ...(signal !== undefined ? { signal } : {}),
+          ...(signal !== undefined ? { signal: signal } : {}),
           setup,
         })
-        this.handle = handle
-        return handle.agent
+        const resumedCwd = String((handle.agent as unknown as { session?: { header?: { cwd?: unknown } } })?.session?.header?.cwd ?? '')
+        if (!resumedCwd || path.resolve(resumedCwd).toLowerCase() === expectedCwd) {
+          this.handle = handle
+          return handle.agent
+        }
+        try { await handle.dispose() } catch {}
       } catch {
         // Session was deleted or corrupted by user — seamlessly create a fresh one!
-        // Memory persists independently of the agent session.
       }
     }
 
-    // Ensure this space appears in DSH's sidebar workspace list so the user can open/chat directly.
-    await ensureSpaceWorkspaceRegistered(this.ctx, this.paths.rootDir, space.label)
+    // Ensure `<space>/maintainer` appears in DSH's sidebar workspace list so opening it natively loads `maintainer/AGENTS.md`.
+    await ensureSpaceWorkspaceRegistered(this.ctx, this.paths.maintainerDir, `${space.label} (维护者)`)
 
-    // 3. Create a brand-new persisted DSH Session scoped to the space rootDir.
+    // 3. Create a brand-new persisted DSH Session scoped to `<space>/maintainer`.
     const freshId = `memory-${this.spaceId}-${randomUUID()}` as SessionId
     this.store.setKv(KV_MAINTAINER_SESSION_ID, String(freshId))
 
     const handle = await agents.create({
       sessionId: freshId,
       meta: {
-        cwd: this.paths.rootDir,
+        cwd: this.paths.maintainerDir,
         ...(space.maintainerPreset !== undefined ? { agentPreset: space.maintainerPreset } : {}),
       },
       ...(agentOptions !== undefined ? { agentOptions } : {}),
@@ -254,7 +260,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
 
     // Zero system-prompt injection: DSH (like Codex, Claude Code, Antigravity, Pi, Cursor)
     // reads `<space>/AGENTS.md` natively from `cwd = space.rootDir`.
-    // Only mount the 3 convenience maintainer tools and hide foreground recall/deeprecall.
+    // Mount maintenance-only tools and hide foreground recall/deeprecall.
     const tools = agentCtx.get('tools')
     if (tools !== undefined) {
       if (typeof tools.restrict === 'function') {
@@ -262,6 +268,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
       }
       if (typeof tools.register === 'function') {
         for (const def of buildMaintainerTools({
+          host: this.ctx,
           paths: this.paths,
           store: this.store,
           getTokenLimit: () => this.getSpace().memoryTokenLimit,

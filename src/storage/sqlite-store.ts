@@ -75,6 +75,8 @@ export function formatDialogueSlice(
     if (turn.role === 'user') {
       userIdx++
       numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}】\n${body}` })
+    } else if (turn.role === 'supervisor') {
+      numbered.push({ turnIdx: i, block: `【监督者代发】\n${body}` })
     } else {
       assistantIdx++
       numbered.push({ turnIdx: i, block: `【助手 · ${assistantIdx}】\n${body}` })
@@ -398,6 +400,22 @@ export class MemorySqliteStore {
       INSERT INTO kv(key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(key, value)
+  }
+
+  /** Claim a whole sealed batch, also across multiple plugin processes sharing a space. */
+  commitExam(keys: string[], serialized: string): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const key of new Set(keys)) {
+        if (this.getKv(key)) throw new Error('该题已由另一场盲测使用。')
+        this.setKv(key, '1')
+      }
+      this.setKv('exam:last', serialized)
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
   }
 
   saveObserverCase(sample: ObserverCase): void {
@@ -879,6 +897,26 @@ export class MemorySqliteStore {
   deleteDialogue(sourceKey: string): boolean {
     const res = this.db.prepare('DELETE FROM dialogues WHERE source_key = ?').run(sourceKey)
     return Number(res.changes ?? 0) > 0
+  }
+
+  /** Reset all stored dialogues and observer cases to unreviewed for a clean-slate memory rebuild. */
+  resetAllReviewed(): { dialoguesReset: number; observationsReset: number } {
+    this.db.exec('BEGIN')
+    try {
+      const d = this.db.prepare('UPDATE dialogues SET reviewed_at = NULL WHERE reviewed_at IS NOT NULL').run()
+      const o = this.db.prepare('UPDATE observer_cases SET reviewed_at = NULL WHERE reviewed_at IS NOT NULL').run()
+      for (const key of ['memory_initialized', 'last_auto_maintain_at', 'research_recent_topics', 'research_last_study', 'maintainer_session_id']) {
+        this.db.prepare('DELETE FROM kv WHERE key = ?').run(key)
+      }
+      this.db.exec('COMMIT')
+      return {
+        dialoguesReset: Number(d.changes ?? 0),
+        observationsReset: Number(o.changes ?? 0),
+      }
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
   }
 
   stats(): {

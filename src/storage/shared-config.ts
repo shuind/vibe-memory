@@ -71,7 +71,7 @@ function isUntouchedDefaultSpaces(spaces: MemorySettings['spaces'] | undefined):
   return only.id === 'default'
     && !only.path
     && (only.workspacePrefixes?.length ?? 0) === 0
-    && (only.memoryTokenLimit ?? 1000) === 1000
+    && ((only.memoryTokenLimit ?? 300) === 300 || only.memoryTokenLimit === 1000)
     && !only.maintainerSessionId
     && !only.maintainerModel
 }

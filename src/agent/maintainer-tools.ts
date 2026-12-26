@@ -1,18 +1,22 @@
 /** Minimal dedicated tools mounted ONLY inside the Maintenance Agent's own DSH Session. */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { SpacePaths } from '../storage/space-fs.ts'
+import type { Context } from '@deepseek-ai/cordis'
+import { runBlindExam } from './blind-exam.ts'
+import type { BriefTarget, SpacePaths } from '../storage/space-fs.ts'
 import {
+  briefFileLabel,
   captureSpaceSnapshotFiles,
   MemoryBudgetError,
-  readMemoryText,
-  writeMemoryTextEnforced,
+  readBriefText,
+  writeBriefTextEnforced,
 } from '../storage/space-fs.ts'
 import { formatDialogueSlice, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import { runRegisteredSourceScript } from '../sync/script-runner.ts'
 
 export interface MaintainerToolsDeps {
+  readonly host?: Context
   readonly paths: SpacePaths
   readonly store: MemorySqliteStore
   readonly getTokenLimit: () => number
@@ -22,12 +26,17 @@ export interface MaintainerToolsDeps {
 export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[] {
   const writeBriefTool = defineTool({
     name: 'memory_write_brief',
-    description: 'Write MEMORY.md for this memory space with automatic pre-write snapshot and strict token-budget enforcement. Rejected if content exceeds the configured token limit.',
+    description: 'Write MEMORY.md (working agent memory) or SUPERVISOR.md (supervisor core thought & speaking style) for this memory space with automatic pre-write snapshot and strict token-budget enforcement.',
     parameters: {
+      target: {
+        type: 'string',
+        enum: ['memory', 'supervisor'],
+        description: 'Which brief file to write: "memory" (MEMORY.md, default) or "supervisor" (SUPERVISOR.md).',
+      },
       content: {
         type: 'string',
         required: true,
-        description: 'Complete new contents for MEMORY.md.',
+        description: 'Complete new contents for the selected brief file.',
       },
       reason: {
         type: 'string',
@@ -40,6 +49,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
         additionalProperties: false,
         properties: {
           ok: { type: 'boolean', required: true },
+          target: { type: 'string', required: true },
           tokens: { type: 'number', required: true },
           limit: { type: 'number', required: true },
           bytes: { type: 'number', required: true },
@@ -48,32 +58,35 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `Saved MEMORY.md (${value.tokens} / ${value.limit} tokens, ${value.bytes} bytes) at ${value.path}`,
+        text: `Saved ${value.target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'} (${value.tokens} / ${value.limit} tokens, ${value.bytes} bytes) at ${value.path}`,
       }],
     },
     async execute(args) {
+      const target: BriefTarget = args.target === 'supervisor' ? 'supervisor' : 'memory'
+      const label = briefFileLabel(target)
       const content = String(args.content ?? '')
       const reason = typeof args.reason === 'string' && args.reason.trim().length > 0
         ? args.reason.trim()
-        : 'maintainer update MEMORY.md'
+        : `maintainer update ${label}`
       const limit = deps.getTokenLimit()
       const currentTokens = estimateTokens(content)
       if (currentTokens > limit) {
         const bytes = Buffer.byteLength(content, 'utf8')
-        throw new MemoryBudgetError(currentTokens, limit, bytes)
+        throw new MemoryBudgetError(currentTokens, limit, bytes, label)
       }
       const before = captureSpaceSnapshotFiles(deps.paths)
-      const prevText = readMemoryText(deps.paths)
+      const prevText = readBriefText(deps.paths, target)
       if (prevText !== content.replace(/\r\n/g, '\n')) {
         deps.store.saveSnapshot(`before: ${reason}`, before)
       }
-      const saved = writeMemoryTextEnforced(deps.paths, content, limit)
+      const saved = writeBriefTextEnforced(deps.paths, target, content, limit)
       return {
         ok: true,
+        target,
         tokens: saved.tokens,
         limit,
         bytes: saved.bytes,
-        path: deps.paths.memoryFile,
+        path: saved.path,
       }
     },
   })
@@ -307,5 +320,22 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
     },
   })
 
-  return [writeBriefTool, dialoguesTool, sourcesTool]
+  const blind = defineTool({
+    name: 'memory_blind_test',
+    description: '检验对实际交稿的取舍。空参数自动抽题，优先同领域正反例；domain 限定本地题组。历史单题用 sourceKey 与 replyOffset。复试用 revision 提交尚未写入记忆的假说，换新题验证。每题两个无工具新子会话，均独立作答后才揭晓，另计用量。',
+    parameters: {
+      sourceKey: { type: 'string', description: '对话 key 或唯一前缀。' },
+      replyOffset: { type: 'number', description: '要遮住的用户回答位置，0 起算，前一条必须是助手交付。' },
+      snapshotId: { type: 'number', description: '可选更早的快照编号，不能晚于交稿。' },
+      domain: { type: 'string', description: '只考本地 judgments.json 中指定的领域，不找无关对话代替。' },
+      revision: { type: 'string', description: '只给出待检验的新理解（最多900字），不能包含考题和答案。可与 domain 合用。' },
+    },
+    output: { schema: { type: 'string' }, render: (_, text) => [{type:'text', text}] },
+    async execute(args, exec) {
+      if (!deps.host || !exec.agent) throw new Error('需要 DSH 维护会话。')
+      const result = await runBlindExam(deps.host, exec.agent, deps.store, deps.paths, args, exec.signal)
+      return JSON.stringify(result)
+    },
+  })
+  return [writeBriefTool, dialoguesTool, sourcesTool, ...(deps.host ? [blind] : [])]
 }

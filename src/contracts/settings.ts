@@ -9,7 +9,7 @@ export const DEFAULT_SPACE_CONFIG: MemorySpaceConfig = {
   id: 'default',
   label: '默认',
   workspacePrefixes: [],
-  memoryTokenLimit: 1000,
+  memoryTokenLimit: 300,
 }
 
 export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
@@ -29,7 +29,7 @@ export const MEMORY_SPACE_SCHEMA: z<MemorySpaceConfig> = z.object({
   label: z.string().default('默认'),
   path: z.string().default(''),
   workspacePrefixes: z.array(z.string()).default([]),
-  memoryTokenLimit: z.number().min(200).max(16000).default(1000),
+  memoryTokenLimit: z.number().min(100).max(16000).default(300),
   maintainerSessionId: z.string().default(''),
   maintainerPreset: z.string().default(''),
   maintainerProvider: z.string().default(''),
@@ -73,7 +73,7 @@ export function normalizeMemorySettings(raw?: unknown): MemorySettings {
             .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
             .map(p => p.trim())
         : [],
-      memoryTokenLimit: clampInt(item?.memoryTokenLimit, 200, 16000, 1000),
+      memoryTokenLimit: clampInt(item?.memoryTokenLimit, 100, 16000, 300),
       ...(typeof item?.maintainerSessionId === 'string' && item.maintainerSessionId.trim().length > 0
         ? { maintainerSessionId: item.maintainerSessionId.trim() }
         : {}),

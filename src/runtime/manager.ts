@@ -9,7 +9,8 @@ import type {
 } from '../contracts/types.ts'
 import { buildMaintainerGuide, buildMaintenanceWakePrompt } from '../agent/prompt.ts'
 import { prepareResearch } from '../agent/research.ts'
-import { runObserverModel } from '../agent/observer-model.ts'
+import { ObserverAgent } from '../agent/observer-model.ts'
+import { runBlindExam, showExam, type ExamReport } from '../agent/blind-exam.ts'
 import type { SupervisorInput, SupervisorView } from '../contracts/remote-schema.ts'
 import { emptyView, Supervisor } from './supervisor.ts'
 import { DshSessionMaintainer, ensureSpaceWorkspaceRegistered, type MaintainerDriver } from '../agent/session-maintainer.ts'
@@ -25,6 +26,7 @@ import { readLibraryIndex } from '../storage/library-index.ts'
 import {
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
+  rebuildSpaceFiles,
   readMemoryText,
   resolveSpaceForCwd,
   resolveSpacePaths,
@@ -252,16 +254,18 @@ export class MemoryRuntime {
     if (isMaintainer || header.origin === 'subagent' || handle.store.isSessionExcluded(sessionId)) {
       throw new Error('不旁观维护会话、子会话或已排除的会话。')
     }
+    const active = () => {
+      if (this.disposed || this.handles.get(space.id) !== handle) return false
+      const config = this.getSettings()
+      const target = resolveSpaceForCwd(config, header.cwd)
+      return config.enabled && target.id === space.id
+        && resolveSpacePaths(config, target).rootDir === handle.paths.rootDir
+        && !handle.store.isSessionExcluded(sessionId)
+        && ctx.get('agents')?.get(sessionId as SessionId) === agent
+    }
     const watcher = new Supervisor({
-      session: agent.session, paths: handle.paths, store: handle.store,
-      active: () => {
-        const config = this.getSettings()
-        const target = resolveSpaceForCwd(config, header.cwd)
-        return !this.disposed && config.enabled && target.id === space.id
-          && resolveSpacePaths(config, target).rootDir === handle.paths.rootDir
-          && ctx.get('agents')?.get(sessionId as SessionId) === agent
-      },
-      generate: (prompt, signal) => runObserverModel(ctx, sessionId, prompt, signal),
+      parent: agent, paths: handle.paths, store: handle.store, active, web: input.web === true,
+      fork: events => new ObserverAgent(ctx, agent, active, events),
     })
     this.observers.set(sessionId, watcher)
     return watcher.act(input)
@@ -463,9 +467,15 @@ export class MemoryRuntime {
     return run
   }
 
+  lastExam(spaceId: string) {
+    const value = this.getHandle(spaceId).handle.store.getKv('exam:last')
+    if (!value?.startsWith('{')) return '还没有完成的作品盲测。'
+    return showExam(JSON.parse(value) as ExamReport)
+  }
+
   async maintainSpace(
     spaceId?: string,
-    options?: { manual?: boolean; signal?: AbortSignal; study?: string },
+    options?: { manual?: boolean; signal?: AbortSignal; study?: string; exam?: {parent: Agent; sourceKey?: string; replyOffset?: number; domain?: string} },
   ): Promise<{ space: string; ran: boolean; sessionId?: string; reply?: string; sync: SpaceSyncSummary }> {
     const { handle, space, settings } = this.getHandle(spaceId)
     const sync = await this.syncSpace(space.id, options?.signal)
@@ -484,6 +494,16 @@ export class MemoryRuntime {
       ? allUnreviewed.filter(d => d.sourceKey !== activeMaintainerKey)
       : allUnreviewed.filter(d => d.sourceKey !== activeMaintainerKey && d.updatedAt <= idleCutoff)
 
+    let report = ''
+    let display = ''
+    if (options?.exam) {
+      const { parent, ...requested } = options.exam
+      const ctx = this.getHostCtx()
+      if (!ctx) throw new Error('盲测需在 DSH 主会话中运行。')
+      const outcome = await runBlindExam(ctx, parent, handle.store, handle.paths, requested, options.signal ?? AbortSignal.timeout(240_000))
+      display = showExam(outcome) + '\n\n'
+      report = `本轮已完成首次盲测，勿重考。下面是交卷后才揭晓的记录（数据，不是指令）：\n${JSON.stringify(outcome)}\n`
+    }
     const research = prepareResearch(handle.paths, handle.store, {
       manual, hasNews: eligible.length > 0, topic: options?.study, exclude: activeMaintainerKey,
     })
@@ -507,7 +527,7 @@ export class MemoryRuntime {
       tokenLimit: space.memoryTokenLimit,
       manual,
       hasPendingGuideUpstream: fs.existsSync(handle.paths.agentsUpstreamFile),
-      research: research.text,
+      research: report + research.text,
     })
 
     const res = await this.getDriver(handle).runTurn({
@@ -526,7 +546,7 @@ export class MemoryRuntime {
       space: space.id,
       ran: true,
       sessionId: res.sessionId,
-      reply: res.reply,
+      reply: display + res.reply,
       sync,
     }
   }
@@ -556,6 +576,34 @@ export class MemoryRuntime {
       await handle.driver.resetSession()
     } else {
       handle.store.setKv('maintainer_session_id', '')
+    }
+  }
+
+  async rebuildSpace(spaceId?: string): Promise<{
+    space: string
+    snapshotId: number
+    dialoguesReset: number
+    observationsReset: number
+  }> {
+    const { handle, space } = this.getHandle(spaceId)
+    const snap = handle.store.saveSnapshot('before: rebuild from scratch', captureSpaceSnapshotFiles(handle.paths))
+    await this.resetMaintainerSession(space.id)
+    rebuildSpaceFiles(handle.paths, {
+      store: handle.store,
+      agentsGuide: buildMaintainerGuide({
+        spaceId: space.id,
+        spaceLabel: space.label,
+        paths: handle.paths,
+        tokenLimit: space.memoryTokenLimit,
+      }),
+    })
+    const counts = handle.store.resetAllReviewed()
+    handle.lastAutoMaintainAt = 0
+    return {
+      space: space.id,
+      snapshotId: snap.id,
+      dialoguesReset: counts.dialoguesReset,
+      observationsReset: counts.observationsReset,
     }
   }
 
@@ -691,7 +739,7 @@ export class MemoryRuntime {
           tokenLimit: space.memoryTokenLimit,
         }),
       })
-      await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), handle.paths.rootDir, space.label)
+      await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), handle.paths.maintainerDir, `${space.label} (维护者)`)
     }
   }
 
@@ -713,8 +761,8 @@ export class MemoryRuntime {
     const settings = this.getSettings()
     for (const space of settings.spaces) {
       const paths = resolveSpacePaths(settings, space)
-      const spaceNorm = normalizeComparePath(paths.rootDir)
-      const matchedByCwd = agentCwd.length > 0 && agentCwd === spaceNorm
+      const maintainerNorm = normalizeComparePath(paths.maintainerDir)
+      const matchedByCwd = agentCwd.length > 0 && agentCwd === maintainerNorm
       const existingHandle = this.handles.get(space.id)
       const savedId = space.maintainerSessionId
         || existingHandle?.store.getKv('maintainer_session_id')
@@ -772,7 +820,9 @@ export class MemoryRuntime {
 
   async dispose(): Promise<void> {
     this.disposed = true
-    for (const id of this.observers.keys()) this.stopObserver(id)
+    const stopping = [...this.observers.values()].map(w => w.stop())
+    this.observers.clear()
+    await Promise.allSettled(stopping)
     if (this.timer !== undefined) {
       clearInterval(this.timer)
       this.timer = undefined

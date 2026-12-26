@@ -493,14 +493,21 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
   const otherFiles: string[] = []
   let libraryFileCount = 0
 
-  const scan = (dir: string, scope: 'library' | 'archive'): void => {
-    for (const rel of walkLibraryFiles(dir)) {
-      if (scope === 'library') libraryFileCount++
-      const file = /\.(?:md|markdown|txt)$/i.test(rel)
-        ? parseMarkdownFile(path.join(dir, rel), rel, scope, searching)
+  const scan = (
+    dir: string,
+    scope: 'library' | 'archive',
+    skipRoot?: ReadonlySet<string>,
+    catalogCollect = scope === 'library',
+    relPrefix = '',
+  ): void => {
+    for (const rawRel of walkLibraryFiles(dir, '', skipRoot)) {
+      const rel = relPrefix ? `${relPrefix}/${rawRel}` : rawRel
+      if (catalogCollect) libraryFileCount++
+      const file = /\.(?:md|markdown|txt)$/i.test(rawRel)
+        ? parseMarkdownFile(path.join(dir, rawRel), rel, scope, searching)
         : undefined
       if (!file) {
-        if (scope === 'library' && otherFiles.length < maxItems) otherFiles.push(rel)
+        if (catalogCollect && otherFiles.length < maxItems) otherFiles.push(rel)
         continue
       }
       const score = workspaceScore(context, file)
@@ -508,7 +515,7 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
         libraryHits.push(...searchFile(file, query, score > 0))
         if (libraryHits.length > limit) libraryHits.sort(compareHits).splice(limit)
       }
-      if (scope !== 'library' || !maxItems) continue
+      if (!catalogCollect || !maxItems) continue
       // The walk is alphabetical. A stronger workspace match can always displace
       // the last entry, even when discovered after the visible catalog is full.
       if (ranked.length >= maxItems && score <= ranked.at(-1)!.score) continue
@@ -524,8 +531,11 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
       if (ranked.length > maxItems) ranked.pop()
     }
   }
-  scan(paths.libraryDir, 'library')
-  if (searching && options.includeArchive !== false) scan(paths.archiveDir, 'archive')
+  scan(paths.memoryDir, 'library', new Set(['MEMORY.md']), true)
+  if (searching) {
+    scan(paths.supervisorDir, 'library', new Set(['SUPERVISOR.md']), false, '../supervisor')
+  }
+  if (searching && options.includeArchive !== false) scan(paths.archiveDir, 'archive', undefined, false)
 
   const libraryEntries = ranked.map(({ entry }, i) => {
     if (i < maxHighlighted || !entry.matchedWorkspace) return entry
@@ -539,9 +549,33 @@ export function indexLibraryEntries(paths: SpacePaths, options?: CatalogOptions)
   return readLibraryIndex(paths, options).libraryEntries
 }
 
+export function readSupervisorIndex(paths: SpacePaths, cwd = ''): LibraryEntrySummary[] {
+  const context = workspaceContext(cwd)
+  const items: Array<{ score: number; entry: LibraryEntrySummary }> = []
+  const skip = new Set(['SUPERVISOR.md'])
+  for (const rel of walkLibraryFiles(paths.supervisorDir, '', skip)) {
+    const file = /\.(?:md|markdown|txt)$/i.test(rel)
+      ? parseMarkdownFile(path.join(paths.supervisorDir, rel), rel, 'library', false)
+      : undefined
+    if (!file) continue
+    const score = workspaceScore(context, file)
+    items.push({
+      score,
+      entry: {
+        path: rel,
+        sizeBytes: file.sizeBytes,
+        summary: file.summary,
+        matchedWorkspace: score > 0,
+        headings: score > 0 ? formatOutlineHeadings(file.headings) : [],
+      },
+    })
+  }
+  return items.sort((a, b) => b.score - a.score).map(x => x.entry)
+}
+
 export function formatLibraryLocation(dir: string, shown: number, total: number): string {
   const count = shown < total ? `showing ${shown} of ${total} files` : total ? `${total} files` : 'empty'
-  return `library/: ${dir} (${count})`
+  return `memory/: ${dir} (${count})`
 }
 
 function formatCompactSize(bytes: number): string {
@@ -552,15 +586,21 @@ function formatCompactSize(bytes: number): string {
 /**
  * Render progressive L0/L1 library blocks for `recall()` (shared by DSH foreground tool and CLI).
  */
-export function formatLibraryRecallBlocks(entries: readonly LibraryEntrySummary[]): string {
+export function formatLibraryRecallBlocks(entries: readonly LibraryEntrySummary[], memoryText = ''): string {
   if (entries.length === 0) return ''
 
   const blocks: string[] = []
   const current = entries.filter(e => e.matchedWorkspace)
-  const rest = entries.filter(e => !e.matchedWorkspace)
+  const indexedText = memoryText.replace(/\\/g, '/')
+  const isIndexed = (relPath: string): boolean => {
+    if (!indexedText.trim()) return false
+    const clean = relPath.replace(/\\/g, '/')
+    return indexedText.includes(clean)
+  }
+  const rest = entries.filter(e => !e.matchedWorkspace && !isIndexed(e.path))
 
   if (current.length > 0) {
-    const lines = [`[Current Project in library/]`]
+    const lines = [`[Current Project in memory/]`]
     for (const item of current) {
       const desc = item.summary ? ` — ${item.summary}` : ''
       lines.push(`- ${item.path} (${formatCompactSize(item.sizeBytes)})${desc}`)
@@ -572,9 +612,11 @@ export function formatLibraryRecallBlocks(entries: readonly LibraryEntrySummary[
   }
 
   if (rest.length > 0) {
-    const heading = current.length > 0
-      ? `[Other Library Files (L0 — open full file on demand)]`
-      : `[Library Index (L0 — open full file on demand)]`
+    const heading = indexedText.trim()
+      ? `[Unindexed Memory Files (L0 — open full file on demand)]`
+      : current.length > 0
+        ? `[Other Memory Files (L0 — open full file on demand)]`
+        : `[Memory Index (L0 — open full file on demand)]`
     const lines = [heading]
     for (const item of rest) {
       const desc = item.summary ? ` — ${item.summary}` : ''

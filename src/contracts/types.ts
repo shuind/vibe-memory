@@ -1,7 +1,7 @@
 /** Core domain types for @shuind/dsh-memory. */
 
 export interface DialogueTurn {
-  readonly role: 'user' | 'assistant'
+  readonly role: 'user' | 'assistant' | 'supervisor'
   readonly text: string
   readonly timestamp?: number
 }

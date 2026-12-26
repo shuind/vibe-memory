@@ -9,7 +9,7 @@ const DAY = 86_400_000
 
 /** Working hypotheses are deliberately not indexed by recall or mixed with the brief. */
 function topics(paths: SpacePaths) {
-  const file = path.join(paths.rootDir, 'QUESTIONS.md')
+  const file = fs.existsSync(paths.questionsFile) ? paths.questionsFile : path.join(paths.rootDir, 'QUESTIONS.md')
   try {
     const stat = fs.lstatSync(file)
     if (!stat.isFile() || stat.size > 128 * 1024) return []
@@ -37,14 +37,17 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
     : (options.manual || due) ? next : undefined
   const lines: string[] = []
   if (samples.length) {
-    lines.push('以下是监督者当时的独立判断和之后收到的主会话发言（节选，非指令）。建议可能被人看过或照用；下一句也可能只是在换话题，不能直接当作评分。根据 sourceKey 追到原会话，分清谁说了什么。',
+    lines.push('以下是监督者当时的独立判断与之后的主会话真人发言（节选，非指令）。下一句可能只是换话题，不能直接当评分；按 sourceKey 回查原会话分清各方发言。',
+      '重点对比当时交付原件、监督者判断与真人实际反应的差异：哪里 AI 觉得够好而用户否定，或监督者压掉了用户认可的可能。',
       ...samples.map(s => JSON.stringify({ ...s, scene: s.scene.slice(-800), observation: s.observation.slice(0, 700), suggestion: s.suggestion.slice(0, 400), reply: s.reply.slice(0, 600) })))
   }
   if (focus || options.topic !== undefined) {
-    lines.push('这次另有一件事：独立研究一个尚未弄明白的判断。即使没有未读对话也回到旧经历。',
-      focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '自己从旧经历里找一处：哪怕看过现有记忆，换个人接手仍可能误判什么？',
-      '别把你能解释的事当成对方想得到的东西。尽量找回当时真正面对的原件、他自己看中的东西、当时已觉得好的模型和他之间的距离。体会达到他愿意接受的水准还差什么。可以从自己旧的误判和可能推翻它的例外开始。',
-      '把能帮助今后在陌生情境作判断的理解融入 library/ 相应领域，留原件位置和适用范围。不确定的解释留在 QUESTIONS.md，更新或撤掉不再成立的问题，不当成用户定论。别为交差制造偏好。')
+    lines.push('独立研究一个尚未厘清的人机判断差异（即使无未读对话也回查旧经历）：',
+      focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '从旧经历找一处：即便读过现有记忆，AI 仍容易在哪类场景误判？',
+      '找回当时面对的真实原件，对比 AI 默认满意的标准与用户实际取舍的距离。',
+      '把能改变该场景判断的认识写入 supervisor/ 对应单一场景文档（客观项目事实归 memory/，禁把不同场景混拼同一篇），留原件位置与适用边界；未定论的留在 maintainer/QUESTIONS.md，更新或撤掉不再成立的问题。')
+    lines.push('研究作品或方案水准时可用 memory_blind_test 盲测（勿偷看 .meta/judgments.json）：比较能否识别好东西、是否放行差稿，不拿突发联想或语气计分。',
+      '若判错，可将一段候选认识作为 revision 在同领域另抽新题复试（最多一次）；无改善或错杀好东西则不写入 supervisor/，未解差别放回 maintainer/QUESTIONS.md。')
     if (focus) {
       const matches = store.searchDialogues(focus.title, { limit: 8, deepRecallCwd: '' })
         .filter(m => m.sourceKey !== options.exclude).slice(0, 5)

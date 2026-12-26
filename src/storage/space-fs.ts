@@ -11,18 +11,27 @@ export const AGENTS_MANAGED_START = '<!-- vibe-memory:managed:start -->'
 export const AGENTS_MANAGED_END = '<!-- vibe-memory:managed:end -->'
 
 const DEFAULT_CUSTOM_SECTION = [
-  '## 本空间自定义约定（升级插件时自动保留，优先级高于上方默认指引）',
+  '## 补充约定',
   '',
-  '<!-- 可直接在此补充只属于本空间的规则、偏好或调整；插件升级只更新上方默认区块，不会覆盖这里。 -->',
+].join('\n')
+
+export const DEFAULT_SUPERVISOR_BRIEF = [
+  '- 判断准则：首先理解用户当前场景，结合 `supervisor/` 对应记忆与历史原例，把握该场景下用户与 AI 的判断差异（重点识别 AI 默认满意、自认周全或精巧而用户否定之处，同时不错杀用户认可之处）。',
   '',
 ].join('\n')
 
 export interface SpacePaths {
   readonly id: string
   readonly rootDir: string
+  readonly memoryDir: string
   readonly memoryFile: string
+  readonly supervisorDir: string
+  readonly supervisorFile: string
+  readonly maintainerDir: string
   readonly agentsFile: string
   readonly agentsUpstreamFile: string
+  readonly questionsFile: string
+  /** Alias for `memoryDir` kept for recall/UI contract compatibility. */
   readonly libraryDir: string
   readonly archiveDir: string
   readonly metaDir: string
@@ -31,15 +40,17 @@ export interface SpacePaths {
   readonly exportCacheDir: string
 }
 
+export type BriefTarget = 'memory' | 'supervisor'
+
 export class MemoryBudgetError extends Error {
   readonly currentTokens: number
   readonly limitTokens: number
   readonly bytes: number
 
-  constructor(currentTokens: number, limitTokens: number, bytes: number) {
+  constructor(currentTokens: number, limitTokens: number, bytes: number, label = 'MEMORY.md') {
     super(
-      `MEMORY.md exceeds budget: ${currentTokens} / ${limitTokens} tokens (${bytes} bytes). `
-      + `Condense MEMORY.md or move detailed material into library/ before saving.`,
+      `${label} exceeds budget: ${currentTokens} / ${limitTokens} tokens (${bytes} bytes). `
+      + `Condense ${label} or move detailed material into memory/ or supervisor/ files before saving.`,
     )
     this.name = 'MemoryBudgetError'
     this.currentTokens = currentTokens
@@ -59,14 +70,22 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
   const rootDir = space.path && space.path.trim().length > 0
     ? path.resolve(expandHome(space.path.trim()))
     : path.join(resolveMemoriesRoot(settings), space.id)
+  const memoryDir = path.join(rootDir, 'memory')
+  const supervisorDir = path.join(rootDir, 'supervisor')
+  const maintainerDir = path.join(rootDir, 'maintainer')
   const metaDir = path.join(rootDir, '.meta')
   return {
     id: space.id,
     rootDir,
-    memoryFile: path.join(rootDir, 'MEMORY.md'),
-    agentsFile: path.join(rootDir, 'AGENTS.md'),
+    memoryDir,
+    memoryFile: path.join(memoryDir, 'MEMORY.md'),
+    supervisorDir,
+    supervisorFile: path.join(supervisorDir, 'SUPERVISOR.md'),
+    maintainerDir,
+    agentsFile: path.join(maintainerDir, 'AGENTS.md'),
     agentsUpstreamFile: path.join(metaDir, 'AGENTS.upstream.md'),
-    libraryDir: path.join(rootDir, 'library'),
+    questionsFile: path.join(maintainerDir, 'QUESTIONS.md'),
+    libraryDir: memoryDir,
     archiveDir: path.join(rootDir, 'archive'),
     metaDir,
     dbFile: path.join(metaDir, 'state.sqlite'),
@@ -232,6 +251,16 @@ export function syncAgentsGuideFile(
     }
   }
 
+  fs.mkdirSync(path.dirname(paths.agentsFile), { recursive: true })
+  for (const legacyRootGuide of [path.join(paths.rootDir, 'MAINTAINER.md'), path.join(paths.rootDir, 'AGENTS.md')]) {
+    if (!fs.existsSync(paths.agentsFile) && fs.existsSync(legacyRootGuide)) {
+      try { fs.renameSync(legacyRootGuide, paths.agentsFile) } catch {}
+    } else if (fs.existsSync(legacyRootGuide)) {
+      try { fs.rmSync(legacyRootGuide, { force: true }) } catch {}
+    }
+  }
+  try { fs.rmSync(path.join(paths.metaDir, 'MAINTAINER.upstream.md'), { force: true }) } catch {}
+
   if (!fs.existsSync(paths.agentsFile)) {
     atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
     persistManagedRecord()
@@ -306,18 +335,61 @@ export function syncAgentsGuideFile(
   return 'staged-upstream'
 }
 
+function cleanupOrMigrateLegacyRootLayout(paths: SpacePaths): void {
+  const migrateOrRemoveFile = (legacyFile: string, targetFile: string): void => {
+    if (!fs.existsSync(legacyFile)) return
+    try {
+      const legacyText = fs.readFileSync(legacyFile, 'utf8')
+      if (!fs.existsSync(targetFile) || (fs.readFileSync(targetFile, 'utf8').trim().length === 0 && legacyText.trim().length > 0)) {
+        fs.mkdirSync(path.dirname(targetFile), { recursive: true })
+        atomicWriteText(targetFile, legacyText)
+      }
+      fs.rmSync(legacyFile, { force: true })
+    } catch {}
+  }
+
+  migrateOrRemoveFile(path.join(paths.rootDir, 'MEMORY.md'), paths.memoryFile)
+  migrateOrRemoveFile(path.join(paths.rootDir, 'SUPERVISOR.md'), paths.supervisorFile)
+  for (const legacyGuide of [path.join(paths.rootDir, 'MAINTAINER.md'), path.join(paths.rootDir, 'AGENTS.md')]) {
+    migrateOrRemoveFile(legacyGuide, paths.agentsFile)
+  }
+
+  const legacyLibraryDir = path.join(paths.rootDir, 'library')
+  if (fs.existsSync(legacyLibraryDir)) {
+    try {
+      for (const rel of walkLibraryFiles(legacyLibraryDir)) {
+        const src = path.join(legacyLibraryDir, rel)
+        const dst = path.join(paths.memoryDir, rel)
+        if (!fs.existsSync(dst)) {
+          fs.mkdirSync(path.dirname(dst), { recursive: true })
+          fs.renameSync(src, dst)
+        }
+      }
+      if (walkLibraryFiles(legacyLibraryDir).next().done === true) {
+        fs.rmSync(legacyLibraryDir, { recursive: true, force: true })
+      }
+    } catch {}
+  }
+}
+
 export function ensureSpaceLayout(
   paths: SpacePaths,
   options?: { agentsGuide?: string; forceRefreshGuide?: boolean; store?: AgentsGuideSyncStore },
 ): void {
   fs.mkdirSync(paths.rootDir, { recursive: true })
-  fs.mkdirSync(paths.libraryDir, { recursive: true })
+  fs.mkdirSync(paths.memoryDir, { recursive: true })
+  fs.mkdirSync(paths.supervisorDir, { recursive: true })
+  fs.mkdirSync(paths.maintainerDir, { recursive: true })
   fs.mkdirSync(paths.archiveDir, { recursive: true })
   fs.mkdirSync(paths.metaDir, { recursive: true })
   fs.mkdirSync(paths.sourcesDir, { recursive: true })
   fs.mkdirSync(paths.exportCacheDir, { recursive: true })
+  cleanupOrMigrateLegacyRootLayout(paths)
   if (!fs.existsSync(paths.memoryFile)) {
     atomicWriteText(paths.memoryFile, '')
+  }
+  if (!fs.existsSync(paths.supervisorFile)) {
+    atomicWriteText(paths.supervisorFile, DEFAULT_SUPERVISOR_BRIEF)
   }
   if (options?.agentsGuide !== undefined) {
     if (options.store !== undefined) {
@@ -342,9 +414,45 @@ export function atomicWriteText(filePath: string, content: string): void {
   }
 }
 
+export function briefFilePath(paths: SpacePaths, target: BriefTarget = 'memory'): string {
+  return target === 'supervisor' ? paths.supervisorFile : paths.memoryFile
+}
+
+export function briefFileLabel(target: BriefTarget = 'memory'): 'MEMORY.md' | 'SUPERVISOR.md' {
+  return target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'
+}
+
+export function readBriefText(paths: SpacePaths, target: BriefTarget = 'memory'): string {
+  const file = briefFilePath(paths, target)
+  if (!fs.existsSync(file)) return ''
+  return fs.readFileSync(file, 'utf8')
+}
+
 export function readMemoryText(paths: SpacePaths): string {
-  if (!fs.existsSync(paths.memoryFile)) return ''
-  return fs.readFileSync(paths.memoryFile, 'utf8')
+  return readBriefText(paths, 'memory')
+}
+
+export function readSupervisorText(paths: SpacePaths): string {
+  return readBriefText(paths, 'supervisor')
+}
+
+export function writeBriefTextEnforced(
+  paths: SpacePaths,
+  target: BriefTarget,
+  content: string,
+  tokenLimit: number,
+): { tokens: number; bytes: number; path: string; label: 'MEMORY.md' | 'SUPERVISOR.md' } {
+  const label = briefFileLabel(target)
+  const file = briefFilePath(paths, target)
+  const normalized = content.replace(/\r\n/g, '\n')
+  const tokens = estimateTokens(normalized)
+  const bytes = Buffer.byteLength(normalized, 'utf8')
+  if (tokens > tokenLimit) {
+    throw new MemoryBudgetError(tokens, tokenLimit, bytes, label)
+  }
+  ensureSpaceLayout(paths)
+  atomicWriteText(file, normalized)
+  return { tokens, bytes, path: file, label }
 }
 
 export function writeMemoryTextEnforced(
@@ -352,14 +460,7 @@ export function writeMemoryTextEnforced(
   content: string,
   tokenLimit: number,
 ): { tokens: number; bytes: number } {
-  const normalized = content.replace(/\r\n/g, '\n')
-  const tokens = estimateTokens(normalized)
-  const bytes = Buffer.byteLength(normalized, 'utf8')
-  if (tokens > tokenLimit) {
-    throw new MemoryBudgetError(tokens, tokenLimit, bytes)
-  }
-  ensureSpaceLayout(paths)
-  atomicWriteText(paths.memoryFile, normalized)
+  const { tokens, bytes } = writeBriefTextEnforced(paths, 'memory', content, tokenLimit)
   return { tokens, bytes }
 }
 
@@ -375,8 +476,8 @@ export function resolveSafeSpacePath(rootDir: string, relPath: string): string {
   return resolved
 }
 
-/** Walk a changing library/archive without following links or dropping sibling directories on a read error. */
-export function* walkLibraryFiles(dir: string, prefix = ''): Generator<string> {
+/** Walk a changing memory/supervisor/archive dir without following links or indexing the directory's top-level brief file. */
+export function* walkLibraryFiles(dir: string, prefix = '', skipRootNames?: ReadonlySet<string>): Generator<string> {
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -385,28 +486,30 @@ export function* walkLibraryFiles(dir: string, prefix = ''): Generator<string> {
   }
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.startsWith('.')) continue
+    if (!prefix && entry.isFile() && skipRootNames?.has(entry.name)) continue
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name
     if (entry.isDirectory()) yield* walkLibraryFiles(path.join(dir, entry.name), rel)
     else if (entry.isFile()) yield rel
   }
 }
 
+const SKIP_MEMORY_ROOT = new Set(['MEMORY.md'])
+
 /** Legacy path-only listing; workspace-aware recall uses the ranked catalog instead. */
 export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
   const results: string[] = []
-  for (const rel of walkLibraryFiles(paths.libraryDir)) {
+  for (const rel of walkLibraryFiles(paths.memoryDir, '', SKIP_MEMORY_ROOT)) {
     if (results.length >= maxItems) break
     results.push(rel)
   }
   return results.sort()
 }
 
-/** Collect all user-facing memory files (MEMORY.md, AGENTS.md, library/**, archive/**) as relative POSIX paths. */
+/** Collect all user-facing memory files (memory/**, supervisor/**, maintainer/AGENTS.md, maintainer/QUESTIONS.md, archive/**). */
 export function listSpaceContentFiles(paths: SpacePaths): string[] {
   const results: string[] = []
-  if (fs.existsSync(paths.memoryFile)) results.push('MEMORY.md')
-  if (fs.existsSync(paths.agentsFile)) results.push('AGENTS.md')
-  if (fs.existsSync(path.join(paths.rootDir, 'QUESTIONS.md'))) results.push('QUESTIONS.md')
+  if (fs.existsSync(paths.agentsFile)) results.push('maintainer/AGENTS.md')
+  if (fs.existsSync(paths.questionsFile)) results.push('maintainer/QUESTIONS.md')
   const walk = (absDir: string, prefix: string): void => {
     if (!fs.existsSync(absDir)) return
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -417,7 +520,8 @@ export function listSpaceContentFiles(paths: SpacePaths): string[] {
       else if (entry.isFile()) results.push(rel)
     }
   }
-  walk(paths.libraryDir, 'library')
+  walk(paths.memoryDir, 'memory')
+  walk(paths.supervisorDir, 'supervisor')
   walk(paths.archiveDir, 'archive')
   return results.sort()
 }
@@ -436,23 +540,65 @@ export function captureSpaceSnapshotFiles(paths: SpacePaths): Record<string, str
   return files
 }
 
+function normalizeSnapshotRelPath(rawRel: string): string | undefined {
+  if (rawRel === 'MEMORY.md') return 'memory/MEMORY.md'
+  if (rawRel === 'SUPERVISOR.md') return 'supervisor/SUPERVISOR.md'
+  if (rawRel === 'QUESTIONS.md' || rawRel === 'maintainer/QUESTIONS.md') return 'maintainer/QUESTIONS.md'
+  if (rawRel.startsWith('library/')) return `memory/${rawRel.slice('library/'.length)}`
+  if (rawRel.startsWith('memory/') || rawRel.startsWith('supervisor/') || rawRel.startsWith('archive/')) return rawRel
+  return undefined
+}
+
 export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: Record<string, string>): void {
   ensureSpaceLayout(paths)
+  const normalizedTarget: Record<string, string> = {}
+  for (const [rawRel, content] of Object.entries(files)) {
+    const mapped = normalizeSnapshotRelPath(rawRel)
+    if (mapped) normalizedTarget[mapped] = content
+  }
   const existing = new Set(listSpaceContentFiles(paths))
   for (const rel of existing) {
-    if (!(rel in files) && rel !== 'MEMORY.md' && rel !== 'AGENTS.md') {
+    if (!(rel in normalizedTarget) && rel !== 'memory/MEMORY.md' && rel !== 'supervisor/SUPERVISOR.md' && rel !== 'maintainer/AGENTS.md') {
       const abs = resolveSafeSpacePath(paths.rootDir, rel)
       try { fs.rmSync(abs, { force: true }) } catch {}
     }
   }
-  for (const [rel, content] of Object.entries(files)) {
-    if (rel !== 'MEMORY.md' && rel !== 'QUESTIONS.md' && !rel.startsWith('library/') && !rel.startsWith('archive/')) continue
+  for (const [rel, content] of Object.entries(normalizedTarget)) {
     const abs = resolveSafeSpacePath(paths.rootDir, rel)
     atomicWriteText(abs, content)
   }
-  if (!('MEMORY.md' in files)) {
+  if (!('memory/MEMORY.md' in normalizedTarget)) {
     atomicWriteText(paths.memoryFile, '')
   }
+  if (!('supervisor/SUPERVISOR.md' in normalizedTarget)) {
+    atomicWriteText(paths.supervisorFile, DEFAULT_SUPERVISOR_BRIEF)
+  }
+}
+
+/** Wipe all markdown memories in memory/, supervisor/, archive/, and QUESTIONS.md back to a clean slate for rebuilding. */
+export function rebuildSpaceFiles(
+  paths: SpacePaths,
+  options?: { agentsGuide?: string; store?: AgentsGuideSyncStore },
+): void {
+  for (const dir of [paths.memoryDir, paths.supervisorDir, paths.archiveDir]) {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+  for (const extra of [
+    paths.questionsFile,
+    path.join(paths.rootDir, 'QUESTIONS.md'),
+    path.join(paths.rootDir, 'MEMORY.md'),
+    path.join(paths.rootDir, 'SUPERVISOR.md'),
+    path.join(paths.rootDir, 'AGENTS.md'),
+    path.join(paths.rootDir, 'MAINTAINER.md'),
+    path.join(paths.rootDir, 'library'),
+  ]) {
+    try { fs.rmSync(extra, { recursive: true, force: true }) } catch {}
+  }
+  ensureSpaceLayout(paths, {
+    ...(options?.agentsGuide !== undefined ? { agentsGuide: options.agentsGuide } : {}),
+    ...(options?.store !== undefined ? { store: options.store } : {}),
+    forceRefreshGuide: true,
+  })
 }
 
 /** Write a clean pure-dialogue text file into .meta/export-cache/ and prune oldest files over budget. */

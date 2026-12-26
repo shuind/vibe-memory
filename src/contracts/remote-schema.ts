@@ -149,16 +149,26 @@ export const exportDialogueOutputSchema = z.object({
 })
 
 export const SUPERVISOR_TEXT_LIMIT = 4000
+export const SUPERVISOR_AUTO_LIMIT = 6
 
 export const supervisorInputSchema = z.object({
   sessionId: z.string().min(1).max(512),
-  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh']),
+  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto']),
+  auto: z.boolean().optional(),
+  limit: z.number().int().min(1).max(SUPERVISOR_AUTO_LIMIT).optional(),
+  web: z.boolean().optional(),
   text: z.string().max(SUPERVISOR_TEXT_LIMIT).optional(),
 })
 
 export const supervisorViewSchema = z.object({
   enabled: z.boolean(),
   busy: z.boolean(),
+  auto: z.boolean(),
+  sent: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  canAsk: z.boolean(),
+  web: z.boolean(),
+  research: z.string(),
   activity: z.string(),
   observation: z.string(),
   suggestion: z.string(),

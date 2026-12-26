@@ -1,52 +1,135 @@
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-agent'
-import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
-import type { FinishReason } from '@deepseek-ai/dsh-llm/types'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { buildForkSeed, buildSessionHeader, checkSessionLog, SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 
-declare module '@deepseek-ai/dsh-llm/types' {
-  interface LlmRequestPurposeMap {
-    'memory-observer': true
+/** One frozen parent prefix plus a private tail, or an entirely blank exam. */
+export class ObserverAgent {
+  private handle: AgentHandle | undefined
+  private ended = false
+  private pending: Promise<unknown> = Promise.resolve()
+  private steps = 0
+  private progress: ((tool: string) => void) | undefined
+  private readonly ctx: Context
+  private readonly parent: Agent
+  private readonly seed: readonly SessionEvent[] | 'exam'
+  private readonly active: () => boolean
+
+  constructor(ctx: Context, parent: Agent, active: () => boolean, seed: readonly SessionEvent[] | 'exam') {
+    this.ctx = ctx
+    this.parent = parent
+    this.seed = seed
+    this.active = active
   }
-}
 
-/** Run one tool-free request on the live conversation's model, outside its agent loop. */
-export async function runObserverModel(
-  ctx: Context,
-  sessionId: string,
-  prompt: string,
-  signal: AbortSignal,
-): Promise<string> {
-  signal.throwIfAborted()
-  const agent = ctx.get('agents')?.get(sessionId as SessionId)
-  if (!agent) throw new Error('Memory observer requires a live DSH session.')
-  const route = agent.model.current()
-  if (!route) throw new Error('No model selected for the observed session.')
-  const llm = ctx.get('llm')
-  if (!llm) throw new Error('DSH llm service is unavailable.')
+  run(prompt: string, signal: AbortSignal, progress?: (tool: string) => void): Promise<string> {
+    // Abort does not imply idle. A replacement may start only after the old driver has drained.
+    const next = this.pending.then(() => this.turn(prompt, signal, progress))
+    this.pending = next.catch(() => {})
+    return next
+  }
 
-  // Keep the session ID out of the stream: session-bound middleware can checkpoint it.
-  const stream = llm.stream({
-    ...route,
-    purpose: 'memory-observer',
-    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-    signal,
-  })
-  const assembler = new BlockAssembler()
-  // BlockAssembler.finish defaults to stop even if the stream ended prematurely.
-  let finish: FinishReason | undefined
-  for await (const chunk of stream) {
+  private async turn(prompt: string, signal: AbortSignal, progress?: (tool: string) => void) {
     signal.throwIfAborted()
-    assembler.push(chunk)
-    if (chunk.type === 'finish') finish = chunk.reason
+    const agents = this.ctx.get('agents')
+    const service = this.ctx.get('sessionData')
+    const parent = this.parent
+    const live = () => !this.ended && this.active() && agents?.get(parent.id) === parent
+    if (!agents?.createFromData || !service) throw new Error('监督者需要支持内存会话的 DSH 宿主。')
+    if (!live()) throw new Error('主会话已离线或记忆空间已切换。')
+    const route = parent.model.current()
+    if (!route) throw new Error('主会话尚未选择模型。')
+    if (!this.handle) {
+      const blind = this.seed === 'exam'
+      const events = blind ? [] : this.seed
+      const boundary = events.at(-1)?.seq
+      const seed = boundary === undefined ? [] : buildForkSeed(events, boundary)
+      const id = SessionId(`vibe-${blind ? 'exam' : 'observer'}-${randomUUID()}`)
+      const { cwd, delegationDepth } = parent.session.header
+      const presets = (this.ctx as unknown as { get(key: 'agentPresets'): {
+        composeFrom(child: Context, source: Context): void
+        composedPreset?(source: Context): string | undefined
+      } | undefined }).get('agentPresets')
+      const agentPreset = blind ? undefined : presets?.composedPreset?.(parent.ctx) ?? parent.session.header.agentPreset
+      const header = buildSessionHeader(id, {
+        origin: 'subagent', parentSession: parent.id, delegationDepth: (delegationDepth ?? 0) + 1,
+        isSeeded: boundary !== undefined,
+        ...(!blind && cwd !== undefined ? { cwd } : {}), ...(agentPreset ? { agentPreset } : {}),
+      })
+      // Marker and synthetic open-turn closers belong to the child, not the inherited cut.
+      const log = checkSessionLog(id, header, seed, SessionLogOffset(events.length), 'snapshot')
+      const data = new ArraySessionData(log, service)
+      const handle = await agents.createFromData(data, {
+        mode: 'create', agentOptions: { ...route }, signal,
+        setup: child => {
+          if (blind) {
+            // No preset, workspace, tool root, parent transcript, or access to current memory.
+            const tools = child.get('tools')!
+            tools.restrict({ allow: [] })
+            tools.setRoot({ get: () => undefined, getAll: () => [], include: () => () => {},
+              register: () => { throw new Error('盲测会话禁用工具。') } })
+            tools.guard(() => '盲测会话禁用工具。')
+          } else {
+            // Join the live preset generation, including the parent's native/PTC tool root.
+            presets?.composeFrom(child, parent.ctx)
+          }
+          child.on('agent/pre-step', async ({ agent }, next) => {
+            const decision = await next()
+            if (agent.id === id && (!live() || ++this.steps > (blind ? 1 : 8))) return { kind: 'reject' as const }
+            return decision
+          })
+          child.on('session/event', (session, event) => {
+            if (session.id === id && event.type === 'tool/call') this.progress?.(event.data.name)
+          })
+        },
+      })
+      if (!live() || signal.aborted) {
+        await handle.dispose()
+        signal.throwIfAborted()
+        throw new Error('监督者已停止。')
+      }
+      this.handle = handle
+    }
+    const { agent } = this.handle
+    if (this.seed === 'exam' && this.steps > 0) throw new Error('每份考卷必须启用全新的子会话。')
+    if (agents.get(agent.id) !== agent || agent.status !== 'idle') throw new Error('旁观会话已不可用，请重新开启。')
+    const selected = agent.model.current()
+    if (selected?.provider !== route.provider || selected.model !== route.model
+      || selected.reasoningEffort !== route.reasoningEffort) agent.model.select(route)
+    const start = agent.session.seq
+    this.steps = 0
+    this.progress = progress
+    const cancel = () => { try { agent.cancel({ kind: 'user' }) } catch { /* disposed by host */ } }
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      signal.throwIfAborted()
+      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] }))
+      await agent.whenIdle()
+      signal.throwIfAborted()
+      const events = await agent.session.readEvents(start)
+      signal.throwIfAborted()
+      const end = events.findLast(e => e.type === 'turn/end')
+      const last = events.findLast(e => e.type === 'assistant/message')
+      if (this.seed === 'exam' && this.steps > 1) throw new Error('盲测子会话不能调用工具。')
+      if (this.steps > 8) throw new Error('本次已达 8 步，未取得完整判断。')
+      if (end?.data.reason.kind === 'error') throw new Error(`监督者请求失败：${end.data.reason.error.message}`)
+      if (end?.data.reason.kind !== 'completed' || !last || last.data.turn !== end.data.turn)
+        throw new Error(`监督者未完成这一轮：${end?.data.reason.kind ?? '缺少结束事件'}`)
+      return extractTextBlocks(last.data.message.content)
+    } finally {
+      this.progress = undefined
+      signal.removeEventListener('abort', cancel)
+    }
   }
-  signal.throwIfAborted()
-  if (finish?.kind === 'error' || finish?.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
-  if (finish?.kind !== 'stop') throw new Error(`Incomplete observer response: ${finish?.kind ?? 'missing finish'}.`)
 
-  const blocks = assembler.blocks()
-  if (blocks.some(block => block.type === 'tool-call')) throw new Error('Observer unexpectedly requested a tool.')
-  const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('')
-  if (!text.trim()) throw new Error('Observer returned no text.')
-  return text
+  async dispose() {
+    this.ended = true
+    const handle = this.handle
+    this.handle = undefined
+    await handle?.dispose()
+    await this.pending
+  }
 }

@@ -8,6 +8,15 @@ import type { DialogueTurn, PureDialogueDocument } from '../contracts/types.ts'
 import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 
+export const SUPERVISOR_SOURCE = 'vibe-memory-supervisor' as const
+export const SUPERVISOR_LABEL = '[监督者代发]'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    [SUPERVISOR_SOURCE]: { kind: typeof SUPERVISOR_SOURCE; form: 'relay' }
+  }
+}
+
 export interface SessionQueryLike {
   listSessions(signal?: AbortSignal): Promise<SessionRecord[]>
   readSession(sessionId: SessionId): Promise<SessionLogSnapshot>
@@ -157,18 +166,19 @@ export function projectDshEventsToDialogue(
         source?: { kind?: unknown }
       } | undefined
       const msg = data?.message !== undefined && typeof data.message === 'object' ? data.message : data
-      if (!isHumanUserMessage(msg)) continue
+      const relay = msg?.source?.kind === SUPERVISOR_SOURCE
+      if (!relay && !isHumanUserMessage(msg)) continue
       const text = extractTextBlocks(msg?.content)
       if (text.length === 0) continue
-      if (isSyntheticPluginPrompt(text)) {
+      if (!relay && isSyntheticPluginPrompt(text)) {
         skipSyntheticReply = true
         continue
       }
       skipSyntheticReply = false
       recordTime(evTime)
       turns.push({
-        role: 'user',
-        text,
+        role: relay ? 'supervisor' : 'user',
+        text: relay && !text.startsWith(SUPERVISOR_LABEL) ? `${SUPERVISOR_LABEL} ${text}` : text,
         ...(evTime !== undefined ? { timestamp: evTime } : {}),
       })
     } else if (ev.type === 'assistant/message') {

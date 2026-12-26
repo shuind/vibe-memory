@@ -27,7 +27,7 @@ function readCallerSessionId(exec: { agent?: unknown }): string | undefined {
 export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefinition[] {
   const recallTool = defineTool({
     name: 'recall',
-    description: 'Recall the user\'s current bounded memory (MEMORY.md), the live L0 library/ catalog with one-line summaries (plus L1 heading outline for the current workspace project), and recent cross-harness dialogues from the same workspace. Call this with no arguments when prior experience, taste, collaboration boundaries, or recent activity may help.',
+    description: 'Recall the bounded memory index (memory/MEMORY.md), L1 heading outline for any project file in memory/ matching the current workspace (plus L0 fallback for unindexed memory/ files), and recent cross-harness dialogues from the same workspace.',
     parameters: {},
     output: {
       schema: {
@@ -80,8 +80,9 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         },
       },
       render: (_args, value) => {
-        const libraryBlock = formatLibraryRecallBlocks(value.libraryEntries)
+        const libraryBlock = formatLibraryRecallBlocks(value.libraryEntries, value.memory)
         const recentBlock = formatRecentDialoguesWindow(value.recentDialogues)
+        const tailBlocks = [libraryBlock, recentBlock].filter(Boolean)
         return [{
           type: 'text',
           text: [
@@ -90,9 +91,8 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
             formatLibraryLocation(value.libraryDir, value.libraryEntries.length, value.libraryFileCount),
             `archive/: ${value.archiveDir}`,
             ``,
-            value.memory.trim().length > 0 ? value.memory : '(MEMORY.md is currently empty.)',
-            ...(libraryBlock ? [``, libraryBlock] : []),
-            ...(recentBlock ? [``, recentBlock] : []),
+            value.memory.trim().length > 0 ? value.memory.trim() : '(MEMORY.md is currently empty.)',
+            ...(tailBlocks.length > 0 ? [``, tailBlocks.join('\n\n')] : []),
           ].join('\n'),
         }]
       },
@@ -111,11 +111,11 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
 
   const deepRecallTool = defineTool({
     name: 'deeprecall',
-    description: 'Fast, pure-local, first-hand retrieval over library/, archive/, and cross-harness pure dialogues (zero LLM summarization). Pass `query` to search sections & dialogues (supports keywords, questions, and session IDs/prefixes), pass `sourceKey` to read verbatim dialogue turns directly (supports exact sourceKey, sessionId, or unique prefix, plus `offset`/`tail`/`maxChars`), or omit both to browse library L0/L1 and list cross-harness dialogues.',
+    description: 'Fast, pure-local, first-hand retrieval over memory/, supervisor/, archive/, and cross-harness pure dialogues (zero LLM summarization). Pass `query` to search sections & dialogues (supports keywords, questions, and session IDs/prefixes), pass `sourceKey` to read verbatim dialogue turns directly (supports exact sourceKey, sessionId, or unique prefix, plus `offset`/`tail`/`maxChars`), or omit both to browse memory/ L0/L1 and list cross-harness dialogues.',
     parameters: {
       query: {
         type: 'string',
-        description: 'Keywords, question, or session ID fragment to search across library/, archive/, and pure dialogues.',
+        description: 'Keywords, question, or session ID fragment to search across memory/, supervisor/, archive/, and pure dialogues.',
       },
       sourceKey: {
         type: 'string',

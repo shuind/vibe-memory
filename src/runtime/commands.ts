@@ -23,7 +23,7 @@ interface CommandsRuntime {
   }): () => void
 }
 
-const USAGE = 'Usage: /memory [status | sync | run | study [topic] | export | reset | rollback <id>]'
+const USAGE = 'Usage: /memory [status | sync | run | study [topic] | exam [last | domain | sourceKey replyOffset] | export | reset | rebuild | rollback <id>]'
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`
@@ -73,17 +73,22 @@ export function registerMemoryCommand(ctx: Context, runtime: MemoryRuntime): () 
           }
         }
 
-        if (sub === 'run' || sub === 'study') {
+        if (sub === 'run' || sub === 'study' || sub === 'exam') {
+          if (sub === 'exam' && parts.length > 2 && (parts.length !== 3 || !/^\d+$/.test(parts[2]!))) return {kind:'error', text:USAGE}
           const st = runtime.resolveSpaceConfig({ ...(cwd !== undefined ? { cwd } : {}) })
+          if (sub === 'exam' && parts[1] === 'last' && parts.length === 2) return {kind:'success', text:runtime.lastExam(st.id)}
           if (runtime.getSpaceStatus(st.id).maintainerSessionId === sessionId) {
             return { kind: 'error', text: '已在维护会话里，直接说想研究的问题即可。' }
           }
           const res = await runtime.maintainSpace(st.id, {
             manual: true, signal: invocation.signal, ...(sub === 'study' ? { study: parts.slice(1).join(' ') } : {}),
+            ...(sub === 'exam' ? {study: '', exam: { parent: invocation.agent,
+              ...(parts.length === 2 ? {domain:parts[1]!} : {}),
+              ...(parts.length === 3 ? {sourceKey: parts[1]!, replyOffset: Number(parts[2])} : {}) }} : {}),
           })
           return {
             kind: 'success',
-            text: `Maintained space "${st.id}" (session ${res.sessionId ?? 'n/a'}, synced +${res.sync.totalIngested}).\n${res.reply ? `\n${res.reply}` : ''}`,
+            text: sub === 'exam' ? res.reply ?? '没有可核对的结果。' : `Maintained space "${st.id}" (session ${res.sessionId ?? 'n/a'}, synced +${res.sync.totalIngested}).\n${res.reply ? `\n${res.reply}` : ''}`,
           }
         }
 
@@ -100,7 +105,16 @@ export function registerMemoryCommand(ctx: Context, runtime: MemoryRuntime): () 
           await runtime.resetMaintainerSession(st.id)
           return {
             kind: 'success',
-            text: `Reset maintainer session for space "${st.id}". MEMORY.md, library/, archive/, and pure-dialogue SQLite are untouched.`,
+            text: `Reset maintainer session for space "${st.id}". memory/, supervisor/, archive/, and pure-dialogue SQLite are untouched.`,
+          }
+        }
+
+        if (sub === 'rebuild') {
+          const st = runtime.resolveSpaceConfig({ ...(cwd !== undefined ? { cwd } : {}) })
+          const res = await runtime.rebuildSpace(st.id)
+          return {
+            kind: 'success',
+            text: `Cleared markdown memories for space "${res.space}" (saved snapshot #${res.snapshotId}) and marked ${res.dialoguesReset} dialogues unreviewed. Open <space>/maintainer or run \`/memory run\` to rebuild from scratch.`,
           }
         }
 

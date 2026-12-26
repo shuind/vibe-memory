@@ -6,6 +6,8 @@ import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-p
 import { memoryRemoteContribution, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import type { MemorySpaceStatus } from '../contracts/types.ts'
 import { SupervisorEntry, supervisorEn, supervisorZh } from './supervisor.tsx'
+import { supervisorChannels } from './supervisor-channel.ts'
+import { SupervisorOverlay } from './supervisor-overlay.tsx'
 
 const NS = 'dsh-memory' as const
 
@@ -533,6 +535,8 @@ export function applyMemoryClient(ctx: Context): void {
 
   const disposers: Array<() => void> = []
   const headerSlot = 'conversation.session.header.utilities'
+  const overlaySlot = 'conversation.input.overlay'
+  const injectSupervisor = supervisorChannels(supervise)
   disposers.push(
     slots.inject(headerSlot, () =>
       slots.register({
@@ -540,8 +544,16 @@ export function applyMemoryClient(ctx: Context): void {
         id: 'dsh-memory-supervisor',
         order: 35,
         locale: NS,
-        inject: () => ({ supervise }),
+        inject: injectSupervisor,
       }, SupervisorEntry),
+    ),
+    slots.inject(overlaySlot, () =>
+      slots.register({
+        name: overlaySlot,
+        id: 'dsh-memory-suggestion',
+        order: 35,
+        inject: injectSupervisor,
+      }, SupervisorOverlay),
     ),
   )
   disposers.push(

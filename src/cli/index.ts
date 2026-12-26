@@ -15,15 +15,20 @@ import {
   writeSharedConfigIfMissing,
 } from '../storage/shared-config.ts'
 import {
+  briefFileLabel,
+  briefFilePath,
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
+  rebuildSpaceFiles,
+  readBriefText,
   readMemoryText,
   resolveSpaceForCwd,
   resolveSpacePaths,
   restoreSpaceSnapshotFiles,
   syncAgentsGuideFile,
+  writeBriefTextEnforced,
   writeExportCacheFile,
-  writeMemoryTextEnforced,
+  type BriefTarget,
 } from '../storage/space-fs.ts'
 import {
   executeLocalDeepRecall,
@@ -173,8 +178,9 @@ function printHelp(): void {
     '',
     'Maintainer commands:',
     '  vibe-memory init [--space <id>] [--refresh-guide]',
+    '  vibe-memory rebuild [--space <id>] [--json]',
     '  vibe-memory spaces [--json]',
-    '  vibe-memory write-brief [--space <id>] [--file <path>] [--reason "..."]   (reads --file or stdin)',
+    '  vibe-memory write-brief [--space <id>] [--target memory|supervisor] [--file <path>] [--reason "..."]   (reads --file or stdin)',
     '  vibe-memory dialogues sync [--space <id>] [--json]',
     '  vibe-memory dialogues list [--space <id>] [--harness <name>] [--unreviewed] [--sort recent|longest] [--limit 30] [--offset 0] [--json]',
     '  vibe-memory dialogues search <query...> [--space <id>] [--harness <name>] [--limit 20] [--json]',
@@ -268,7 +274,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     } else {
       process.stdout.write(`Config: ${resolveSharedConfigPath()}${createdConfig ? ' (created)' : ''}\n`)
       for (const item of initialized) {
-        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n  AGENTS.md: ${item.agentsFile} (${item.guideStatus})\n`)
+        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n  maintainer/AGENTS.md: ${item.agentsFile} (${item.guideStatus})\n`)
         if (item.upstreamFile) {
           process.stdout.write(`  Pending upstream merge: ${item.upstreamFile}\n`)
         }
@@ -324,17 +330,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (asJson) {
       process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
     } else {
-      const libraryBlock = formatLibraryRecallBlocks(libraryEntries)
+      const libraryBlock = formatLibraryRecallBlocks(libraryEntries, memory)
       const recentBlock = formatRecentDialoguesWindow(recentDialogues, { scoped: !allRecent })
+      const tailBlocks = [libraryBlock, recentBlock].filter(Boolean)
       process.stdout.write([
         `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
         `MEMORY.md: ${paths.memoryFile}`,
         formatLibraryLocation(paths.libraryDir, libraryEntries.length, libraryFileCount),
         `archive/: ${paths.archiveDir}`,
         '',
-        memory.trim().length > 0 ? memory : '(MEMORY.md is currently empty.)',
-        ...(libraryBlock ? ['', libraryBlock] : []),
-        ...(recentBlock ? ['', recentBlock] : []),
+        memory.trim().length > 0 ? memory.trim() : '(MEMORY.md is currently empty.)',
+        ...(tailBlocks.length > 0 ? ['', tailBlocks.join('\n\n')] : []),
         '',
       ].join('\n'))
     }
@@ -398,27 +404,31 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (cmd === 'write-brief') {
     ensureSpaceLayout(paths)
+    const targetFlag = flagStr(flags, 'target')
+    const target: BriefTarget = flagBool(flags, 'supervisor') || targetFlag === 'supervisor' ? 'supervisor' : 'memory'
+    const label = briefFileLabel(target)
+    const targetPath = briefFilePath(paths, target)
     const fileArg = flagStr(flags, 'file')
     const content = fileArg !== undefined
       ? fs.readFileSync(path.resolve(fileArg), 'utf8')
       : await readStdinText()
-    const reason = flagStr(flags, 'reason') ?? 'cli write-brief'
+    const reason = flagStr(flags, 'reason') ?? `cli write-brief (${label})`
     const store = new MemorySqliteStore(paths.dbFile)
     try {
-      const prev = readMemoryText(paths)
+      const prev = readBriefText(paths, target)
       const normalized = content.replace(/\r\n/g, '\n')
       // Validate budget BEFORE taking snapshot.
       const tokens = estimateTokens(normalized)
       if (tokens > space.memoryTokenLimit) {
         throw new Error(
-          `MEMORY.md exceeds budget: ${tokens} / ${space.memoryTokenLimit} tokens. Condense MEMORY.md or move details into library/.`,
+          `${label} exceeds budget: ${tokens} / ${space.memoryTokenLimit} tokens. Condense ${label} or move details into memory/ or supervisor/ files.`,
         )
       }
       if (prev !== normalized) {
         store.saveSnapshot(`before: ${reason}`, captureSpaceSnapshotFiles(paths))
       }
-      const saved = writeMemoryTextEnforced(paths, normalized, space.memoryTokenLimit)
-      process.stdout.write(`Saved MEMORY.md (${saved.tokens} / ${space.memoryTokenLimit} tokens, ${saved.bytes} bytes) at ${paths.memoryFile}\n`)
+      const saved = writeBriefTextEnforced(paths, target, normalized, space.memoryTokenLimit)
+      process.stdout.write(`Saved ${label} (${saved.tokens} / ${space.memoryTokenLimit} tokens, ${saved.bytes} bytes) at ${targetPath}\n`)
       return 0
     } finally {
       store.close()
@@ -630,6 +640,34 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         return 0
       }
       throw new Error(`Unknown sources subcommand: ${sub ?? '(none)'}`)
+    } finally {
+      store.close()
+    }
+  }
+
+  if (cmd === 'rebuild') {
+    ensureSpaceLayout(paths)
+    const store = new MemorySqliteStore(paths.dbFile)
+    try {
+      const snap = store.saveSnapshot('before: rebuild from scratch', captureSpaceSnapshotFiles(paths))
+      rebuildSpaceFiles(paths, {
+        store,
+        agentsGuide: buildMaintainerGuide({
+          spaceId: space.id,
+          spaceLabel: space.label,
+          paths,
+          tokenLimit: space.memoryTokenLimit,
+        }),
+      })
+      const counts = store.resetAllReviewed()
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({ space: space.id, rootDir: paths.rootDir, snapshotId: snap.id, ...counts }, null, 2)}\n`)
+      } else {
+        process.stdout.write(
+          `Rebuilt space [${space.id}] (${paths.rootDir}) to clean slate (backup snapshot #${snap.id}; ${counts.dialoguesReset} dialogues marked unreviewed).\n`,
+        )
+      }
+      return 0
     } finally {
       store.close()
     }
