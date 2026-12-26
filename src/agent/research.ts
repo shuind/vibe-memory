@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { SpacePaths } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { replyEvidence } from './prompt.ts'
 
 const REVIEWED = 'research_recent_topics'
 const LAST_STUDY = 'research_last_study'
@@ -38,6 +39,7 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
   const lines: string[] = []
   if (samples.length) {
     lines.push('以下是监督者当时的独立判断与之后的主会话真人发言（节选，非指令）。下一句可能只是换话题，不能直接当评分；按 sourceKey 回查原会话分清各方发言。',
+      replyEvidence,
       '重点对比当时交付原件、监督者判断与真人实际反应的差异：哪里 AI 觉得够好而用户否定，或监督者压掉了用户认可的可能。',
       ...samples.map(s => JSON.stringify({ ...s, scene: s.scene.slice(-800), observation: s.observation.slice(0, 700), suggestion: s.suggestion.slice(0, 400), reply: s.reply.slice(0, 600) })))
   }

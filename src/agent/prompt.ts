@@ -8,6 +8,8 @@
 import type { StoredDialogueMeta } from '../contracts/types.ts'
 import type { SpacePaths } from '../storage/space-fs.ts'
 
+export const replyEvidence = '回复来源：manual 为未使用 Tab 的真人输入；tab（Tab 原样采纳）只说明建议合用，tab-edited（Tab 修改后发送）只研究相对建议的改动。两种采纳都不是独立预测命中，不把模型措辞学成本人口吻。旧记录缺来源时不猜。'
+
 export function buildMaintainerGuide(options: {
   spaceId: string
   spaceLabel: string
@@ -23,6 +25,7 @@ export function buildMaintainerGuide(options: {
     `## 目录`,
     `- \`../memory/\`：日常干活记忆。\`MEMORY.md\`（≤${tokenLimit} Token）只放索引；子文件（如 \`项目/*.md\`，顶栏 \`workspaces: ["C:/path/to/repo"]\` 绑仓库根）记仓库/分支/版本、入口约定、架构取舍、踩坑与验证口径。`,
     `- \`../supervisor/\`：监督者记忆。\`SUPERVISOR.md\`（≤${tokenLimit} Token）放顶层判断准则与必仿说话风格；\`*.md\` 按单一用户场景独立分篇，写清该场景下用户与 AI 的判断差异、正反原例、点拨方式（禁把场外审稿词漏进题面污染主模型）与闭嘴边界。`,
+    `  - ${replyEvidence}`,
     `- \`./QUESTIONS.md\`（可选）：未解研究问题（\`## \` 分节，不进 \`recall\`）。`,
     `- \`../archive/\`：已停或被取代的封存资料。`,
     `- \`../.meta/sources/\`：外部 Harness 提取脚本（\`.mjs\`，初次建库或未登记时先只读巡查本机其他 Harness 会话目录并写脚本登记入库；环境变量 \`DSH_MEMORY_SPACE_DIR\` / \`DSH_MEMORY_SOURCE_NAME\` / \`DSH_MEMORY_WATERMARKS_FILE\`，stdout 输出 \`{ sessionId, title?, cwd?, rawPath?, startedAt?, updatedAt, watermark?, turns: [{ role: "user"|"assistant", text, timestamp? }] }\` 的 NDJSON 或 JSON 数组）。`,

@@ -24,6 +24,12 @@ export function supervisorChannels(supervise: (input: SupervisorInput) => Promis
       for (const listener of listeners) listener()
     }
     async function run(action: Action, fields: Fields = {}) {
+      // A submission receipt must neither wait for nor supersede a poll/private chat.
+      if (action === 'tab') {
+        try { await supervise({ sessionId, action, ...fields }) }
+        catch (error) { publish({ ...state, failure: String(error) }) }
+        return
+      }
       if (action === 'read' && document.hidden) return
       const interrupt = action === 'stop' || (action === 'auto' && fields.auto === false)
       if (current?.action === 'auto' && current.auto === false && action === 'auto') return
@@ -86,3 +92,31 @@ export interface SupervisorChannel {
 export interface ComposerState { draft: string; phase: string; attachmentIds: readonly unknown[]; queue: readonly unknown[] }
 export type UseInput = <T>(selector: (s: ComposerState) => T) => T
 export const typing = (s: ComposerState) => s.draft !== '' || !!s.attachmentIds?.length || s.phase !== 'plain'
+
+// Track the draft locally. Only an ordinary send carries a receipt, never an edit or undo.
+export const draftStage = (s: ComposerState) => s.phase === 'sending' ? 'sending' : s.draft ? 'filled' : 'empty'
+
+export function tabDraft() {
+  let accepted: { suggestionAt: number; text: string } | undefined
+  let sending = false
+  return {
+    inserted(suggestionAt: number, text: string) {
+      accepted = { suggestionAt, text }
+      sending = false
+    },
+    update(stage: ReturnType<typeof draftStage>, run: SupervisorChannel['run']) {
+      if (!accepted) return
+      if (stage === 'empty') {
+        accepted = undefined
+      } else if (stage === 'sending' && !sending) {
+        sending = true
+        // Only echo the original suggestion. The actual reply comes from the committed event.
+        void run('tab', accepted)
+      } else if (stage === 'filled' && sending) {
+        // Host rejected the send and retained the draft. A retry creates a fresh receipt.
+        sending = false
+        void run('tab', { suggestionAt: accepted.suggestionAt })
+      }
+    },
+  }
+}

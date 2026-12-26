@@ -111,11 +111,11 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
 
   const deepRecallTool = defineTool({
     name: 'deeprecall',
-    description: 'Fast, pure-local, first-hand retrieval over memory/, supervisor/, archive/, and cross-harness pure dialogues (zero LLM summarization). Pass `query` to search sections & dialogues (supports keywords, questions, and session IDs/prefixes), pass `sourceKey` to read verbatim dialogue turns directly (supports exact sourceKey, sessionId, or unique prefix, plus `offset`/`tail`/`maxChars`), or omit both to browse memory/ L0/L1 and list cross-harness dialogues.',
+    description: 'Fast, pure-local, first-hand retrieval over memory/, archive/, and cross-harness pure dialogues (zero LLM summarization). Pass `query` to search sections & dialogues (supports keywords, questions, and session IDs/prefixes), pass `sourceKey` to read verbatim dialogue turns directly (supports exact sourceKey, sessionId, or unique prefix, plus `offset`/`tail`/`maxChars`), or omit both to browse memory/ L0/L1 and list cross-harness dialogues.',
     parameters: {
       query: {
         type: 'string',
-        description: 'Keywords, question, or session ID fragment to search across memory/, supervisor/, archive/, and pure dialogues.',
+        description: 'Keywords, question, or session ID fragment to search across memory/, archive/, and pure dialogues.',
       },
       sourceKey: {
         type: 'string',

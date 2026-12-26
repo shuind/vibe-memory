@@ -54,7 +54,9 @@
 - **只读是提示词要求，不是权限隔离。** 监督者保留主会话的工具能力和宿主权限；公开搜索开关也是提示词约束。盲测仍使用无工具、无工作区、无历史的空白会话。
 - **私聊与建议。** 主会话空闲时可在刚作出判断的分叉里继续问，私聊不会改写已锁定的判断。下一次查看或主会话新输入会释放分叉，私聊不落盘、不进入纯对话。空白输入框出现灰色建议时，`Tab` 只填入可编辑草稿，**不发送**，可用 `Ctrl+Z` 一步撤销。打字或 `Esc` 隐藏建议，输入法组字、候选菜单打开时不占用 `Tab`。
 - **自动代发建议。** 可选连续 1–6 轮（默认 6）。打开时会使用当前已结束回合的建议；主会话运行中则等交卷。每次只发一步，建议为 `null`、达到上限或出错即停。在主输入框打字、关掉代发或点停止可接管，不会取消真人自己发起的回合。
-- **分开记账。** 本地只把已完成的旁观判断和主会话下一条真人输入配对，每空间最多保存 200 组。`vibe-memory dialogues observations --limit 5` 查看对照。私聊和代发不当作真人反馈。纯对话保留前后稿和单独标注的 `[监督者代发]`，供维护者复盘，不把代发归为用户意见或授权。
+- **模仿用户。** 先判断本人看到当前进度会在意什么、会不会开口，再用本人的话提出下一句。即使能挑出问题，本人不会打断时也不给建议。
+- **分开记账。** `vibe-memory dialogues observations --limit 5` 查看已完成的旁观判断和真人回复对照，每空间最多保存 200 组。`replySource` 区分未使用 Tab（`manual`）、Tab 原样采纳（`tab`）、Tab 修改后发送（`tab-edited`）。以实际提交为准，撤销或丢弃不记采纳；不靠文字相同猜来源，不追标历史记录。手动复制粘贴不属于可识别的 Tab 操作。
+- **学习边界。** 采纳说明建议合用，不算独立预测命中；修改只研究改动，不把建议学成本人口吻。两类 Tab 消息在纯对话里仍是用户发言，另标来源，不作独立盲测答案。自动代发仍单列为 `[监督者代发]`，不算真人意见或授权；私聊和代发不进入真人反馈对照。
 - 在普通 DSH 会话执行 `/memory study [问题]`，维护者会回查包括已阅会话在内的旧经历。可把未解问题放在空间根目录的 `QUESTIONS.md`，每个问题以 `## ` 开头，下方自由写线索。它会随快照保存，但不进入 `recall` 或 `deeprecall`。启用自动维护后，研究问题每天至多选一个；没有新材料时，同一问题不会反复触发研究。手动 `/memory run` 也可继续研究。
 
 ## 安装
@@ -63,7 +65,7 @@
 
 ```powershell
 # 从 GitHub Release 下载 shuind-vibe-memory-<version>.tgz 后全局安装（需 Node >= 24.9）
-npm install -g ./shuind-vibe-memory-0.3.3.tgz
+npm install -g ./shuind-vibe-memory-0.3.4.tgz
 
 # 初始化共享配置与空间 maintainer/AGENTS.md
 vibe-memory init
@@ -73,10 +75,10 @@ vibe-memory init
 
 ```powershell
 # CLI / 默认 profile
-dsh plugin add ./shuind-vibe-memory-0.3.3.tgz
+dsh plugin add ./shuind-vibe-memory-0.3.4.tgz
 
 # DSH Desktop（Windows）
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.3.3.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.3.4.tgz
 ```
 
 ## 开发与验证

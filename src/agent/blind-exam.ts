@@ -42,7 +42,7 @@ function oldMemory(store: MemorySqliteStore, id: number, clues: string) {
 /** A direction or an isolated idea may pass without the whole work passing. */
 function fromDialogue(store: MemorySqliteStore, doc: StoredDialogue, i: number, options: ExamOptions): Question | undefined {
   const answer = doc.turns[i], submission = doc.turns[i - 1]
-  if (!Number.isSafeInteger(i) || answer?.role !== 'user' || submission?.role !== 'assistant') return
+  if (!Number.isSafeInteger(i) || answer?.role !== 'user' || answer.adoption || submission?.role !== 'assistant') return
   const expected = directVerdict(answer.text)
   const work = submission.text.trim()
   if (!expected || work.length < 160 || work.length > 24000 || !submission.timestamp || !answer.timestamp

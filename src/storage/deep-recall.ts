@@ -68,7 +68,6 @@ export interface LocalDeepRecallResult {
   readonly rootDir: string
   readonly memoryFile: string
   readonly libraryDir: string
-  readonly supervisorDir: string
   readonly libraryFiles: string[]
   readonly libraryFileCount: number
   readonly libraryEntries: LibraryEntrySummary[]
@@ -109,7 +108,6 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
     rootDir: input.paths.rootDir,
     memoryFile: input.paths.memoryFile,
     libraryDir: input.paths.libraryDir,
-    supervisorDir: input.paths.supervisorDir,
     archiveDir: input.paths.archiveDir,
   }
 
@@ -294,10 +292,9 @@ export function formatLocalDeepRecall(
       `[Deep Recall · Search · ${result.label} (${result.space})]`,
       `Query: ${result.query}${filterSuffix}`,
       formatLibraryLocation(result.libraryDir, result.libraryFileCount, result.libraryFileCount),
-      `supervisor/: ${result.supervisorDir}`,
       `archive/: ${result.archiveDir}`,
       '',
-      libraryHitsBlock || '[Memory, Supervisor & Archive Matches (0)]',
+      libraryHitsBlock || '[Memory & Archive Matches (0)]',
       '',
       `[Pure Dialogue Matches (${result.dialogueHits.length})]`,
       ...result.dialogueHits.map(h => formatDialogueHitLine(h, cwd, true)),

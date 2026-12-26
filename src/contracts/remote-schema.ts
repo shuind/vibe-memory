@@ -153,7 +153,8 @@ export const SUPERVISOR_AUTO_LIMIT = 6
 
 export const supervisorInputSchema = z.object({
   sessionId: z.string().min(1).max(512),
-  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto']),
+  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'tab']),
+  suggestionAt: z.number().int().positive().optional(),
   auto: z.boolean().optional(),
   limit: z.number().int().min(1).max(SUPERVISOR_AUTO_LIMIT).optional(),
   web: z.boolean().optional(),

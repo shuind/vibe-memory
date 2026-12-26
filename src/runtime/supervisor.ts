@@ -5,7 +5,7 @@ import { observe, privatePrompt, toolSummary } from '../agent/observe.ts'
 import type { ObserverAgent } from '../agent/observer-model.ts'
 import { SUPERVISOR_AUTO_LIMIT, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import type { SpacePaths } from '../storage/space-fs.ts'
-import type { MemorySqliteStore, ObserverCase } from '../storage/sqlite-store.ts'
+import { adoptionLabel, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
 import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_LABEL, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
 
 export const emptyView = (): SupervisorView => ({
@@ -13,7 +13,7 @@ export const emptyView = (): SupervisorView => ({
   research: '', activity: '', observation: '', suggestion: '', error: '', updatedAt: 0, history: [],
 })
 
-type Forecast = Omit<ObserverCase, 'replySeq' | 'reply' | 'repliedAt'>
+type Forecast = Omit<ObserverCase, 'replySeq' | 'reply' | 'repliedAt' | 'replySource'>
 interface ObserverOptions {
   parent: Agent
   paths: SpacePaths
@@ -32,6 +32,7 @@ export class Supervisor {
   private readonly queued = new Set<UserMessage['id']>()
   private timer: ReturnType<typeof setInterval> | undefined
   private forecast: Forecast | undefined
+  private tab?: { suggestionAt: number; text: string; messageId?: UserMessage['id'] }
   private completed = false
   private owned: UserMessage | undefined
   private note = ''
@@ -92,7 +93,14 @@ export class Supervisor {
   }
 
   act(input: SupervisorInput) {
-    if (input.action === 'auto') {
+    if (input.action === 'tab') {
+      const { suggestionAt, text } = input
+      if (text && suggestionAt && this.forecast && suggestionAt <= this.view.updatedAt) {
+        this.tab = { suggestionAt, text }
+      } else if (this.tab?.suggestionAt === suggestionAt && !this.tab?.messageId) {
+        delete this.tab
+      }
+    } else if (input.action === 'auto') {
       if (!input.auto) this.takeOver()
       else if (!this.view.auto) {
         if (this.request?.privateChat) throw new Error('请等待本次私聊结束后再开启代发。')
@@ -122,10 +130,12 @@ export class Supervisor {
     if (!this.view.enabled || (!isHumanUserMessage(message) && message.source.kind !== SUPERVISOR_SOURCE)) return
     if (discarded) {
       this.queued.delete(message.id)
+      if (this.tab?.messageId === message.id) delete this.tab
       if (this.owned?.id === message.id) { this.owned = undefined; this.view.auto = false }
       return
     }
     this.queued.add(message.id)
+    if (this.tab && !this.tab.messageId && isHumanUserMessage(message)) this.tab.messageId = message.id
     if (message.source.kind !== SUPERVISOR_SOURCE) this.takeOver()
     this.release()
     this.view.suggestion = ''
@@ -155,13 +165,22 @@ export class Supervisor {
       this.view.activity = relay ? '监督者已代发' : '收到新消息'
       const prediction = this.forecast
       this.forecast = undefined
+      const tab = this.tab && (!this.tab.messageId || this.tab.messageId === event.data.id) ? this.tab : undefined
+      if (tab) delete this.tab
       const reply = extractTextBlocks(event.data.content)
       this.feedback = ''
-      if (!relay && prediction && reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
-        this.feedback = reply.slice(0, 2000)
+      if (!relay && (prediction || tab) && reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
+        const adoption = tab ? (reply === tab.text ? 'tab' : 'tab-edited') : undefined
+        const body = reply.slice(0, 2000)
+        this.feedback = adoption === 'tab-edited' ? `[${adoptionLabel(adoption)}] 原建议：${tab!.text}\n实际发送：${body}`
+          : adoption ? `[${adoptionLabel(adoption)}] ${body}` : body
         try {
-          this.options.store.saveObserverCase({ ...prediction, replySeq: Number(event.seq),
-            repliedAt: event.time, reply: this.feedback })
+          if (adoption) this.options.store.recordTabAdoption(this.options.parent.session.id, event.data.id, adoption)
+          // A refresh while the user edited may have replaced the displayed forecast.
+          if (prediction && (!tab || tab.suggestionAt === this.view.updatedAt)) {
+            this.options.store.saveObserverCase({ ...prediction, replySeq: Number(event.seq),
+              repliedAt: event.time, reply: body, replySource: adoption ?? 'manual' })
+          }
         } catch { this.view.error = '本次对照未能保存。' }
       }
     } else if (event.type === 'tool/call') {
@@ -179,6 +198,7 @@ export class Supervisor {
         const { nextTurn, nextStep } = this.options.parent.inbox
         const pending = new Set([...nextTurn, ...nextStep].map(message => message.id))
         for (const id of this.queued) if (!pending.has(id)) this.queued.delete(id)
+        if (this.tab?.messageId && !this.queued.has(this.tab.messageId)) delete this.tab
       }
       this.owned = undefined
       this.view.activity = '本轮已结束'
@@ -245,6 +265,7 @@ export class Supervisor {
       const completed = last?.type === 'turn/end' && last.data.reason.kind === 'completed'
       this.child = fork(events)
       const result = await observe({ paths, header: session.header, events, note: this.note, feedback: this.feedback,
+        adoptions: this.options.store.tabAdoptions(session.id),
         web: this.view.web, generate })
       signal.throwIfAborted()
       if (completed && parent.status !== 'idle') await parent.whenIdle()

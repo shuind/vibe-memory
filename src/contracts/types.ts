@@ -1,8 +1,12 @@
 /** Core domain types for @shuind/dsh-memory. */
 
+export type TabAdoption = 'tab' | 'tab-edited'
+
 export interface DialogueTurn {
   readonly role: 'user' | 'assistant' | 'supervisor'
   readonly text: string
+  /** The user sent this message, but the supervisor supplied its initial wording. */
+  readonly adoption?: TabAdoption
   readonly timestamp?: number
 }
 

@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionLogSnapshot, SessionRecord } from '@deepseek-ai/dsh-session-query'
-import type { DialogueTurn, PureDialogueDocument } from '../contracts/types.ts'
+import type { DialogueTurn, PureDialogueDocument, TabAdoption } from '../contracts/types.ts'
 import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 
@@ -140,6 +140,7 @@ export function projectDshEventsToDialogue(
   header: SessionHeader,
   events: readonly SessionEvent[],
   title?: string,
+  adoptions?: ReadonlyMap<string, TabAdoption>,
 ): PureDialogueDocument {
   const turns: DialogueTurn[] = []
   let startedAt = 0
@@ -160,7 +161,8 @@ export function projectDshEventsToDialogue(
     if (ev.type === 'user/message') {
       // Real DSH v4 stores `UserMessage` directly on `ev.data`; also tolerate legacy `{ message }` wrappers.
       const data = ev.data as {
-        message?: { content?: unknown; role?: unknown; source?: { kind?: unknown } }
+        message?: { id?: string; content?: unknown; role?: unknown; source?: { kind?: unknown } }
+        id?: string
         content?: unknown
         role?: unknown
         source?: { kind?: unknown }
@@ -176,9 +178,11 @@ export function projectDshEventsToDialogue(
       }
       skipSyntheticReply = false
       recordTime(evTime)
+      const adoption = !relay && msg?.id ? adoptions?.get(msg.id) : undefined
       turns.push({
         role: relay ? 'supervisor' : 'user',
         text: relay && !text.startsWith(SUPERVISOR_LABEL) ? `${SUPERVISOR_LABEL} ${text}` : text,
+        ...(adoption ? { adoption } : {}),
         ...(evTime !== undefined ? { timestamp: evTime } : {}),
       })
     } else if (ev.type === 'assistant/message') {
@@ -292,7 +296,7 @@ export async function syncDshSessions(
         } catch {}
       }
 
-      const doc = projectDshEventsToDialogue(snapshot.session, snapshot.events, title)
+      const doc = projectDshEventsToDialogue(snapshot.session, snapshot.events, title, store.tabAdoptions(header.id))
       if (doc.turns.length === 0) {
         if (diskStat !== undefined) {
           store.setKv(`empty_wm:${sourceKey}`, diskStat.watermark)
@@ -347,7 +351,7 @@ export async function syncSingleDshSession(
       title = (await sessionQuery.readTitle(sessionId, options?.signal))?.title
     } catch {}
   }
-  const doc = projectDshEventsToDialogue(header, snapshot.events, title)
+  const doc = projectDshEventsToDialogue(header, snapshot.events, title, store.tabAdoptions(header.id))
   if (doc.turns.length === 0) return { ingested: false, skipped: true }
   const res = store.upsertDialogue({ doc, watermark })
   return { ingested: res.changed, skipped: !res.changed }

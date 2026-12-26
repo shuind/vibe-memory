@@ -670,7 +670,7 @@ export class MemoryRuntime {
         title = (await sessionQuery.readTitle(sessionId as SessionId))?.title
       } catch {}
     }
-    const doc = projectDshEventsToDialogue(snapshot.session, snapshot.events, title)
+    const doc = projectDshEventsToDialogue(snapshot.session, snapshot.events, title, handle.store.tabAdoptions(sessionId))
     const text = formatPureDialogueText({
       ...(doc.title !== undefined ? { title: doc.title } : {}),
       harness: 'dsh',

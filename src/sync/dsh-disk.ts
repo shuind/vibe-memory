@@ -150,7 +150,7 @@ export function syncDshSessionsFromDisk(
 
       const title = readCachedDshTitle(dshHome, sessionId)
       const doc = {
-        ...projectDshEventsToDialogue(header, events, title),
+        ...projectDshEventsToDialogue(header, events, title, store.tabAdoptions(sessionId)),
         rawPath: filePath,
       }
       if (doc.turns.length === 0) {

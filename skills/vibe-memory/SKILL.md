@@ -1,6 +1,6 @@
 ---
 name: vibe-memory
-description: Recall cross-harness memory (`memory/MEMORY.md` index, project facts in `memory/`, and `supervisor/` guidance) using the `vibe-memory` CLI across DSH, Codex, Claude Code, and Antigravity.
+description: Recall cross-harness memory (`memory/MEMORY.md` index, project facts in `memory/`, and past dialogues) using the `vibe-memory` CLI across DSH, Codex, Claude Code, and Antigravity.
 ---
 
 # Vibe Memory (Universal User Skill)
@@ -22,13 +22,13 @@ This prints:
 - `archive/` path
 - `[Recent Dialogues]` sliding window of recent cross-harness sessions in the same workspace (omitted when none match; pass `--all-recent` to include other directories)
 
-Read any relevant file or line range in `memory/` directly with normal file-reading tools. When explicitly acting in a supervisor/review/driving role, read `supervisor/SUPERVISOR.md` and matching scenario files under `supervisor/`.
+Read any relevant file or line range in `memory/` directly with normal file-reading tools.
 
 ## Deep Recall (When `memory/` Index Is Not Enough)
 
 `deeprecall` is a pure-local, zero-LLM first-hand retrieval and reading command:
 
-- **Search** `memory/`, `supervisor/`, `archive/` sections + ranked cross-harness dialogues (supports keywords, Chinese questions, and session IDs/prefixes):
+- **Search** `memory/` & `archive/` sections + ranked cross-harness dialogues (supports keywords, Chinese questions, and session IDs/prefixes):
   ```bash
   vibe-memory deeprecall "<query>" --cwd "$PWD" [--harness <name>] [--limit 12]
   ```

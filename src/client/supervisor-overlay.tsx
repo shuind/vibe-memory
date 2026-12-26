@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { typing, type SupervisorChannel, type UseInput } from './supervisor-channel.ts'
+import { draftStage, tabDraft, typing, type SupervisorChannel, type UseInput } from './supervisor-channel.ts'
 
 interface Insertion { readonly start: number; readonly end: number; readonly draftRev: number }
 
@@ -22,6 +22,9 @@ const menu = '[data-trigger-menu], [role="listbox"], [role="menu"]'
 function Composer({ useSupervisor, useInput, inputActions, run }: OverlayProps) {
   const { view, pending } = useSupervisor(s => s)
   const hasDraft = useInput(typing)
+  const stage = useInput(s => view?.enabled ? draftStage(s) : 'empty')
+  const [tab] = useState(tabDraft)
+  useLayoutEffect(() => tab.update(stage, run), [stage, run, tab])
   const queued = useInput(s => s.queue.length > 0)
   const anchor = useRef<HTMLSpanElement>(null)
   const [dismissed, dismiss] = useState<number>()
@@ -55,12 +58,15 @@ function Composer({ useSupervisor, useInput, inputActions, run }: OverlayProps) 
       e.preventDefault()
       e.stopPropagation()
       dismiss(stamp)
-      if (e.key !== 'Tab') return
+      if (e.key !== 'Tab' || stamp === undefined) return
       const span = inputActions.captureInsertion?.()
-      if (span && inputActions.insertText?.(text, span)) return
-      // A rejected insertion can mean the editor has changed. Never overwrite a newer draft.
-      if (span && inputActions.captureInsertion?.().draftRev !== span.draftRev) return
-      if (editor.isContentEditable && editor.dataset.phase === 'plain' && !editor.textContent) inputActions.setDraft(text)
+      if (!span || !inputActions.insertText?.(text, span)) {
+        // A rejected insertion can mean the editor has changed. Never overwrite a newer draft.
+        if (span && inputActions.captureInsertion?.().draftRev !== span.draftRev) return
+        if (!editor.isContentEditable || editor.dataset.phase !== 'plain' || editor.textContent) return
+        inputActions.setDraft(text)
+      }
+      tab.inserted(stamp, text)
     }
     card.addEventListener('keydown', key, true)
     editor.addEventListener('compositionstart', takeOver)
@@ -87,7 +93,7 @@ function Composer({ useSupervisor, useInput, inputActions, run }: OverlayProps) 
       editor.removeEventListener('compositionstart', takeOver)
       editor.removeEventListener('beforeinput', takeOver)
     }
-  }, [auto, inputActions, run, text, stamp])
+  }, [auto, inputActions, run, text, stamp, tab])
 
   return <span ref={anchor} aria-hidden="true" style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
     {text && <span className="dsh-mem-ghost"><span>{text}</span><kbd>Tab</kbd></span>}

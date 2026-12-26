@@ -12,6 +12,7 @@ import type {
   SnapshotRecord,
   StoredDialogue,
   StoredDialogueMeta,
+  TabAdoption,
 } from '../contracts/types.ts'
 
 export interface DialogueSearchHit extends StoredDialogueMeta {
@@ -30,6 +31,16 @@ export interface ObserverCase {
   replySeq: number
   repliedAt: number
   reply: string
+  /** Missing on old records; absence is not evidence of independent wording. */
+  replySource?: 'manual' | TabAdoption
+}
+
+export function adoptionLabel(adoption: TabAdoption): string {
+  return adoption === 'tab' ? 'Tab 原样采纳' : 'Tab 修改后发送'
+}
+
+function attributedText(turn: DialogueTurn | undefined, text: string): string {
+  return turn?.adoption ? `[${adoptionLabel(turn.adoption)}] ${text}` : text
 }
 
 export type DialogueResolution =
@@ -74,7 +85,8 @@ export function formatDialogueSlice(
     if (body.length === 0) continue
     if (turn.role === 'user') {
       userIdx++
-      numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}】\n${body}` })
+      const source = turn.adoption ? ` · ${adoptionLabel(turn.adoption)}` : ''
+      numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}${source}】\n${body}` })
     } else if (turn.role === 'supervisor') {
       numbered.push({ turnIdx: i, block: `【监督者代发】\n${body}` })
     } else {
@@ -239,10 +251,12 @@ const TRIVIAL_ACK_RE = /^(?:ok|okay|yes|no|y|n|\d+|go|done|next|sure|好|好的|
 function pickSubstantiveLastUserText(turns: readonly DialogueTurn[], maxChars: number): string {
   let fallback = ''
   for (let i = turns.length - 1; i >= 0; i--) {
-    if (turns[i]!.role !== 'user') continue
-    const cleaned = turns[i]!.text.replace(/\s+/g, ' ').trim()
+    const turn = turns[i]!
+    if (turn.role !== 'user') continue
+    const cleaned = turn.text.replace(/\s+/g, ' ').trim()
     if (cleaned.length === 0) continue
-    const clipped = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+    const labeled = attributedText(turn, cleaned)
+    const clipped = labeled.length > maxChars ? `${labeled.slice(0, maxChars - 1)}…` : labeled
     if (!fallback) fallback = clipped
     if (cleaned.length >= 4 && !TRIVIAL_ACK_RE.test(cleaned)) {
       return clipped
@@ -354,6 +368,13 @@ export class MemorySqliteStore {
         payload_zstd BLOB NOT NULL,
         UNIQUE(source_key, reply_seq)
       );
+
+      CREATE TABLE IF NOT EXISTS dsh_tab_adoptions (
+        session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        adoption TEXT NOT NULL,
+        PRIMARY KEY(session_id, message_id)
+      ) WITHOUT ROWID;
     `)
 
     // One-time migration: drop legacy uncompressed FTS5 copy (which bloated DB ~8x) and reclaim space.
@@ -418,6 +439,18 @@ export class MemorySqliteStore {
     }
   }
 
+  // A re-sync can rebuild a whole dialogue long after its 200-case comparison window expired.
+  recordTabAdoption(sessionId: string, messageId: string, adoption: TabAdoption): void {
+    this.db.prepare('INSERT OR IGNORE INTO dsh_tab_adoptions VALUES (?, ?, ?)').run(sessionId, messageId, adoption)
+  }
+
+  tabAdoptions(sessionId: string): Map<string, TabAdoption> {
+    if (!this.hasTable('dsh_tab_adoptions')) return new Map()
+    const rows = this.db.prepare('SELECT message_id, adoption FROM dsh_tab_adoptions WHERE session_id = ?')
+      .all(sessionId) as Array<{ message_id: string; adoption: TabAdoption }>
+    return new Map(rows.map(r => [r.message_id, r.adoption]))
+  }
+
   saveObserverCase(sample: ObserverCase): void {
     if (sample.throughSeq >= sample.replySeq || sample.observedAt > sample.repliedAt) return
     this.db.prepare(`INSERT OR IGNORE INTO observer_cases(source_key, reply_seq, payload_zstd)
@@ -468,6 +501,7 @@ export class MemorySqliteStore {
       .map(t => ({
         role: t.role,
         text: t.text.trim(),
+        ...(t.adoption ? { adoption: t.adoption } : {}),
         ...(t.timestamp !== undefined ? { timestamp: t.timestamp } : {}),
       }))
       .filter(t => t.text.length > 0)
@@ -779,9 +813,10 @@ export class MemorySqliteStore {
         const fullLower = `${metaHaystack}\n${joined.toLowerCase()}`
         if (!terms.every(t => fullLower.includes(t))) continue
         const best = findBestMatchingTurn(turns, terms, [])
+        const snippet = best.text ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : terms) : (extractMatchSnippet(joined, terms) || title)
         hits.push({
           ...rowToMeta(row),
-          snippet: best.text ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : terms) : (extractMatchSnippet(joined, terms) || title),
+          snippet: attributedText(turns[best.turnIndex ?? -1], snippet),
           ...(best.turnIndex !== undefined ? { matchedTurn: best.turnIndex } : {}),
         })
         if (hits.length >= limit) break
@@ -865,7 +900,7 @@ export class MemorySqliteStore {
       ranked.push({
         hit: {
           ...rowToMeta(row),
-          snippet: snippet || title,
+          snippet: attributedText(turns[best.turnIndex ?? -1], snippet || title),
           ...(best.turnIndex !== undefined ? { matchedTurn: best.turnIndex } : {}),
         },
         score,

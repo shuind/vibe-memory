@@ -532,9 +532,6 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
     }
   }
   scan(paths.memoryDir, 'memory', new Set(['MEMORY.md']), true)
-  if (searching) {
-    scan(paths.supervisorDir, 'supervisor', new Set(['SUPERVISOR.md']), false)
-  }
   if (searching && options.includeArchive !== false) scan(paths.archiveDir, 'archive', undefined, false)
 
   const libraryEntries = ranked.map(({ entry }, i) => {
@@ -708,10 +705,10 @@ function searchFile(file: ParsedLibraryFile, query: RecallQuery, matchedWorkspac
   return metadataOnlyHit ? [metadataOnlyHit] : []
 }
 
-/** Render Tier-1 memory/supervisor/archive section matches for `vibe-memory deeprecall`. */
+/** Render Tier-1 memory/archive section matches for `vibe-memory deeprecall`. */
 export function formatLibrarySearchHits(hits: readonly LibrarySearchHit[]): string {
   if (hits.length === 0) return ''
-  const lines = [`[Memory, Supervisor & Archive Matches (${hits.length})]`]
+  const lines = [`[Memory & Archive Matches (${hits.length})]`]
   for (const hit of hits) {
     const loc = `${hit.scope}/${hit.path}:L${hit.startLine}-L${hit.endLine}`
     const tag = hit.matchedWorkspace ? ' [current project]' : ''
