@@ -6,8 +6,8 @@ import type { SpacePaths } from '../storage/space-fs.ts'
 
 /** The same question for a live observer and a reader sitting an exam. */
 export const standpoint = [
-  '先认清用户在这件事上追的是什么、处在哪个阶段：什么是重点，什么不该展开。',
-  '只看眼前真实原件（区分已做出的实况与汇报自评）。模型默认把形式完满（像标准答案、闭环、周全、可辩护）当好；按该场景要起的作用判断起没起，真起作用的一笔要认得出、留得住，局部亮点不替整体过关。',
+  '先认清当前是什么场景、处在哪个阶段：什么是眼下的重点，什么不该展开。',
+  '按对应监督记忆切到用户在该场景的站位，只看眼前真实原件（区分实际交付内容与模型的汇报自评），对齐该场景下的 Taste、方向与驱使方式。',
 ].join('\n')
 
 export const digest = (text: string) => createHash('sha256').update(text).digest('hex')

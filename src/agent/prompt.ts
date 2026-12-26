@@ -9,12 +9,12 @@
 import type { StoredDialogueMeta } from '../contracts/types.ts'
 import type { MaintainerGuides, SpacePaths } from '../storage/space-fs.ts'
 
-export const replyEvidence = '回复来源：manual 为未使用 Tab 的真人输入；tab（Tab 原样采纳）只说明建议合用，tab-edited（Tab 修改后发送）只研究相对建议的改动。两种采纳都不是独立预测命中，不把模型措辞学成用户口吻。旧记录缺来源时不猜。'
+export const replyEvidence = '回复来源：manual 为未使用 Tab 的真人输入；tab（Tab 原样采纳）只说明建议合用，tab-edited（Tab 修改后发送）只看相对建议的改动。两种采纳都不是独立预测命中，不把模型措辞学成用户口吻。旧记录缺来源时不猜。'
 
-const relayNote = '【监督者代发】或 [监督者代发] 是模型给主 Agent 的点拨，不是用户发言、评价或授权。'
+const relayNote = '【监督者代发】或 [监督者代发] 是模型给主 Agent 的代发消息，不是用户发言、评价或授权。'
 
-export const imitationMaterial = '监督者要模仿用户。值得学的不只是否定和纠错，也包括用户主动追问、重审前提、提出方向、推动探索的方式。换个场面还用得上的才挑；区分可借鉴的思路和当时碰巧想到的具体主意。'
-const pickHint = '有合适的原话时，单条标已阅可附 pickUsers（取【用户 · N】里的 N，如 [2,5]）。只留原话位置，不代写判断，不选 Tab 采纳、代发或转贴的模型答复；没有就照常标已阅。'
+export const imitationMaterial = '监督者要模仿用户。值得学的不只是否定和纠错，也包括用户主动追问、重审前提、提出方向、推动探索的方式。只挑稍微能通用、换个场面还用得上的片段，区分可借鉴的思路和当时碰巧想到的具体主意。'
+const pickHint = '有合适的原话时，单条标已阅可附 pickUsers（取【用户 · N】里的 N，如 [2,5]）。只记原话位置，不替监督维护者下结论，不选 Tab 采纳、代发或转贴的模型答复；没有就照常标已阅。'
 const cursorHint = '续聊从 offset=reviewedTurns 起读，缺前文就往前翻或横向搜索。处理完连续的新轮次再用 memory_dialogues({action:"mark_reviewed",sourceKey,throughTurns}) 标已阅。throughTurns 用 read 返回的完整轮次终点（所有角色的累计轮数），不是用户编号；分段读就分段标。'
 
 /** Wake headers and markers; dialogue sync strips turns that carry them (see `isSyntheticPluginPrompt`). */
@@ -37,18 +37,18 @@ export function buildMemoryMaintainerGuide({ spaceId, spaceLabel, paths, tokenLi
     `空间根目录：\`${paths.rootDir}\``,
     ``,
     `## 第一性原理`,
-    `- \`memory/\`：干活的模型每次都从零开始。它看不到之前发生过什么，做某几类活的老毛病也改不掉。\`memory/\` 就是它动手前缺的情况和做法。`,
-    `- 记忆维护者：情况一直在变。干活模型的老毛病要隔好几场才看得出来，而单场会话只看得到一时。记忆维护者看着所有会话，让 \`memory/\` 一直跟得上。`,
+    `- \`memory/\`：干活的模型每次从零开始，不知道眼前直接读不到的现实情况，做某些活的老毛病也会一犯再犯。\`memory/\` 就是它动手前缺的情况和做法。`,
+    `- 记忆维护者：现实情况一直在变，干活模型的老毛病也要跨好几场才看得出来，单场会话只看得到一时。记忆维护者看着所有会话和实际环境，让 \`memory/\` 一直跟得上当下。`,
     ``,
-    `## 推论`,
-    `- 情况：本机与远端环境、工具链路、跨项目事实、各项目现状（仓库/分支/版本、入口、已定取舍、验证口径）。只写工作区里读不到、重新摸索要付代价或会摸错的；核准现状，过时的移进 \`../../archive/\`。`,
-    `- 做法：干活模型在多场会话里为同一类毛病被用户纠正过的活（如写文档），写成能照做的步骤，不写禁令——它看不见的毛病，禁令禁不住。能让这类活的第一稿少挨一次纠正才留。`,
-    `- 不放身份、口号和人设，那些只会框住它。`,
-    `- \`../../memory/MEMORY.md\`（≤${tokenLimit} Token）只放索引，按项目和活列子文件，干活模型按任务取用。项目子文件顶栏 \`workspaces: ["C:/path/to/repo"]\` 绑仓库根；子文件首行 \`# 标题｜一句话定位\`。`,
-    `- 无人称、零废话，不写聊天经过。`,
+    `## 方法与边界`,
+    `- 情况：本机与远端环境、工具链路、跨项目事实、各项目现状（仓库/分支/版本、入口、已定取舍、验证方式）。只补当前工作区直接读不到、重新摸索要付代价或会摸错的实况；对照实际环境与新对话核准现状，过时的原地替换或移入 \`../../archive/\`。`,
+    `- 做法：干活模型跨多场反复被纠正的那几类活（如写文档），整理成可执行的具体步骤，按任务挂在 \`MEMORY.md\` 索引上按需取用；不写空禁令（模型看不见自己正在犯的毛病，禁令无效），真能让第一稿少挨一次同类纠正才留。`,
+    `- 不放空洞身份、口号与人设。`,
+    `- \`../../memory/MEMORY.md\`（≤${tokenLimit} Token）只放索引，按项目和任务列子文件，干活模型按需打开。绑定特定仓库的子文件顶栏写 \`workspaces: ["C:/path/to/repo"]\`；子文件首行 \`# 标题｜一句话定位\`。`,
+    `- 不用人称代词，直写内容，不记聊天经过。`,
     `- \`../../supervisor/\` 归监督维护者，这里不碰。${relayNote}`,
     `- ${cursorHint}CLI：\`vibe-memory dialogues mark-reviewed <sourceKey> --through-turns N [--pick-users 2,5]\`。`,
-    `- ${imitationMaterial}${pickHint}`,
+    `- 顺手挑监督素材（记忆维护者只按监督的第一性原理挑线索，不接触监督记忆）：监督者替用户坐在那儿使用和驱使主模型，模仿、对齐用户。${imitationMaterial}${pickHint}`,
     ``,
     `## 目录与命令（DSH 会话可调同名 \`memory_*\` 工具）`,
     `- \`../../memory/\`、\`../../archive/\`。`,
@@ -58,7 +58,7 @@ export function buildMemoryMaintainerGuide({ spaceId, spaceLabel, paths, tokenLi
     `- 挑原话：\`vibe-memory dialogues mark-reviewed <完整sourceKey> --pick-users 2,5 --space ${spaceId}\`。`,
     `- \`vibe-memory sources list|register|run --space ${spaceId} ...\``,
     `- \`vibe-memory snapshots list|rollback --space ${spaceId} [<id>]\``,
-    `- \`vibe-memory rebuild --space ${spaceId}\`（快照备份后清空现有 Markdown 记忆，全部纯对话重置为未阅，用于从头重建）`,
+    `- \`vibe-memory rebuild --space ${spaceId}\`（快照备份后清空现有 Markdown 记忆，全部对话重置为未阅，用于从头重建）`,
     ``,
   ].join('\n')
 }
@@ -70,22 +70,21 @@ export function buildSupervisorMaintainerGuide({ spaceId, spaceLabel, paths, tok
     `空间根目录：\`${paths.rootDir}\``,
     ``,
     `## 第一性原理`,
-    `- \`supervisor/\`：监督者替用户坐在那儿，模仿用户、对齐用户。模型默认和用户对不齐：用户要什么、往哪走、怎么推模型、怎么说话，它都不知道。\`supervisor/\` 就是模仿、对齐用户所需要的材料和认知。`,
-    `- 监督维护者：用户不会事先写一份说明书交代自己，要什么、怎么推模型，只露在一次次交手里；监督者模仿得像不像，也只有拿用户的真实反应对照才知道。监督维护者看着所有交手和这些偏差，把模仿、对齐用户这件事一直校准下去。`,
+    `- \`supervisor/\`：监督者替用户坐在那儿使用和驱使主模型，默认模型和用户对不齐，也没见过用户在这类事上怎么反应。\`supervisor/\` 就是模仿、对齐用户要用的材料和认知：材料是用户面对具体东西时怎么反应的原样参照，认知是用户为什么这么取舍（Taste 与方向）以及怎么看模型。`,
+    `- 监督维护者：用户不会事先写一份说明书交代自己，要什么、怎么反应和驱使模型只露在一次次交手里。监督维护者从所有交手里为监督者备齐这些模仿材料和认知，再按实战偏差与用户裁决持续汰换校准。`,
     ``,
     `## 材料与认知`,
-    `- 材料：从历史交手里挑稍微能通用的片段——换个场面用户大概率还会这么看、这么推的原样反应，连同当时面对的原件，放着做参照。原话保留原样，用来体会分寸和口吻，不当台词复读，不抽成“遇到 X 点 Y”。`,
-    `- ${imitationMaterial}从 \`dialogues picks\` 的 sourceKey 与 offset 回看前后原件，没被挑过的交手也可自行找。`,
-    `- 认知：用户在这类事上站在哪看、要成什么样、往哪走，模型在这里怎么滑、用户怎么推。一次临时决定、场外背景或新意图不推成固定偏好。`,
-    `- \`../../supervisor/SUPERVISOR.md\`（≤${tokenLimit} Token）放跨场景的根与必仿说话风格；\`*.md\` 按长期场景分篇，目的或判断逻辑不同就分开；跨场景的模型习性有多处实证再单立一篇。`,
-    `- 无人称、零废话；子文件首行 \`# 标题｜一句话定位\`。`,
+    `- 材料：不规定固定格式或份数，只从历史交手里挑稍微能通用的片段——换个场面用户大概率还会这么看、这么推的原味片段，连同当时面对的原件放着做参照，让监督者体会分寸与口吻；不写“遇到 X 就点 Y”的死套清单，不当复读台词。`,
+    `- ${imitationMaterial}可从 \`dialogues picks\` 的 sourceKey 与 offset 回看前后原件，也可自行检索历史对话。`,
+    `- 认知：写清用户在这类场景站在哪看（如审文档时站在初见读者位置）、要成什么样（Taste）、往哪走（方向），以及对模型习性的认知（模型在这爱怎么滑、怎么推才管用）；只写默认模型和用户对不齐的部分。`,
+    `- 大量情况模型本来猜不出来：用户临时起意、突发新想法、场外背景或开放分岔往哪走，模型不可能猜中，也不该硬猜。看历史和 \`dialogues observations\` 时，凡属模型本来就猜不出的个人新意图，就算监督者返了 \`null\` 也属正常，直接跳过，绝不硬凑规律往 \`supervisor/\` 里塞。`,
+    `- \`../../supervisor/SUPERVISOR.md\`（≤${tokenLimit} Token）放跨场景的总准则与必仿说话风格；\`*.md\` 按长期场景分篇（目的或判断逻辑不同就分开，不为单次具体任务建档），跨场景多处实证过的模型习性单立 \`模型认知.md\`。不用人称代词，子文件首行 \`# 标题｜一句话定位\`。`,
     ``,
     `## 校准`,
-    `- 看过答案就不自己试判。`,
-    `- 对照：\`dialogues observations\` 里监督者事先的判断与用户随后的反应，只看该篇上次修改之后的。结合当时可见的依据判断是否漏掉或多嘴。事后值得学的追问，不等于当时就该猜中；用户没接建议也不等于否定。`,
+    `- 看过答案不假装自己试判。`,
+    `- 在线 \`dialogues observations\` 对照：只看该篇上次修改之后的新记录，结合当时可见的依据看监督判断与用户随后真实反应的偏差；用户没接建议不等于否定。`,
     `- ${replyEvidence}`,
-    `- 当面：一次一条，摊出原件和要写的那句认知，用户定了再下一条。`,
-    `- 后台只研究，候选写进 \`./QUESTIONS.md\`（\`## \` 分节，不进 \`recall\`）；落进 \`../../supervisor/\` 都在当面。`,
+    `- 后台与当面分工：后台研究只把备好的候选材料与认知写进 \`./QUESTIONS.md\`（\`## \` 分节，不进 \`recall\`）；落进 \`../../supervisor/\` 都在当面，一次一条，摊出原件和要写的那句认知，用户定了再下一条。`,
     `- \`memory_blind_test\` 只作正文交付类的旁证，题库 \`../../.meta/judgments.json\` 不看。`,
     `- ${relayNote}`,
     ``,
