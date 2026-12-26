@@ -2,7 +2,7 @@
  * Foreground tools exposed to ordinary DSH sessions.
  *
  * Strictly TWO tools, ZERO system-prompt injection:
- * - `recall()`: zero-parameter immediate read of the active space's MEMORY.md + L0/L1 library/ + same-workspace recent dialogues.
+ * - `recall()`: active space index, project outline and recent dialogues after a bounded local refresh.
  * - `deeprecall(...)`: pure-local, zero-LLM first-hand retrieval & verbatim reading across library/, archive/, and cross-harness pure dialogues.
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -176,7 +176,10 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
       const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : undefined
       const tail = typeof args.tail === 'number' && Number.isFinite(args.tail) ? args.tail : undefined
       const maxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : undefined
+      const callerSessionId = readCallerSessionId(exec)
       const res = await runtime.deepRecall({
+        ...(callerSessionId !== undefined ? { callerSessionId } : {}),
+        ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
         ...(query !== undefined ? { query } : {}),
         ...(sourceKey !== undefined ? { sourceKey } : {}),

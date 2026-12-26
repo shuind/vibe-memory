@@ -6,8 +6,13 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { normalizeMemorySettings } from '../contracts/settings.ts'
-import type { MemorySettings } from '../contracts/types.ts'
+import {
+  DEFAULT_SPACE_CONFIG,
+  MEMORY_SETTINGS_DEFAULTS,
+  normalizeMemorySettings,
+  sanitizeSpaceId,
+} from '../contracts/settings.ts'
+import type { MemorySettings, MemorySettingsPatch, MemorySpaceConfig } from '../contracts/types.ts'
 
 export function expandHome(input: string): string {
   if (input === '~') return os.homedir()
@@ -76,20 +81,83 @@ function isUntouchedDefaultSpaces(spaces: MemorySettings['spaces'] | undefined):
     && !only.maintainerModel
 }
 
-export function mergeWithSharedConfig(hostSettings: Partial<MemorySettings> | undefined): MemorySettings {
-  const shared = readSharedConfigRaw()
+const MERGE_SCALAR_KEYS = [
+  'enabled',
+  'defaultSpace',
+  'autoMaintain',
+  'syncIntervalMinutes',
+  'idleThresholdMinutes',
+  'maintainIntervalMinutes',
+  'maxExportCacheBytes',
+] as const
+
+function mergeSpacesWithShared(
+  sharedSpaces: readonly Partial<MemorySpaceConfig>[] | undefined,
+  hostSpaces: readonly Partial<MemorySpaceConfig>[] | undefined,
+  explicitHost: boolean,
+): Partial<MemorySpaceConfig>[] | undefined {
+  if (!Array.isArray(sharedSpaces) || sharedSpaces.length === 0) {
+    return Array.isArray(hostSpaces) ? [...hostSpaces] : undefined
+  }
+  if (!Array.isArray(hostSpaces) || hostSpaces.length === 0 || (!explicitHost && isUntouchedDefaultSpaces(hostSpaces as MemorySpaceConfig[]))) {
+    return [...sharedSpaces]
+  }
+  const sharedById = new Map<string, Partial<MemorySpaceConfig>>()
+  for (const item of sharedSpaces) {
+    const id = sanitizeSpaceId(item?.id)
+    if (id) sharedById.set(id, item)
+  }
+  return hostSpaces.map(hs => {
+    const id = sanitizeSpaceId(hs?.id)
+    const ss = id ? sharedById.get(id) : undefined
+    if (!ss) return hs
+    const hostLimit = hs?.memoryTokenLimit
+    const sharedLimit = ss.memoryTokenLimit
+    const pickSharedLimit = sharedLimit !== undefined
+      && (hostLimit === undefined || (!explicitHost && hostLimit === DEFAULT_SPACE_CONFIG.memoryTokenLimit))
+    return {
+      ...ss,
+      ...hs,
+      ...(!hs?.path && ss.path ? { path: ss.path } : {}),
+      ...((!hs?.workspacePrefixes || hs.workspacePrefixes.length === 0) && ss.workspacePrefixes?.length
+        ? { workspacePrefixes: ss.workspacePrefixes }
+        : {}),
+      ...(pickSharedLimit ? { memoryTokenLimit: sharedLimit } : {}),
+    }
+  })
+}
+
+export function mergeWithSharedConfig(
+  hostSettings: Partial<MemorySettings> | undefined,
+  options?: { explicitHost?: boolean; configPath?: string },
+): MemorySettings {
+  const shared = readSharedConfigRaw(options?.configPath)
   if (shared === undefined) return normalizeMemorySettings(hostSettings)
   if (hostSettings === undefined) return normalizeMemorySettings(shared)
+  const explicitHost = options?.explicitHost === true
+  const mergedScalars: Record<string, unknown> = {}
+  for (const key of MERGE_SCALAR_KEYS) {
+    const hVal = hostSettings[key]
+    const sVal = shared[key]
+    if (hVal === undefined) {
+      if (sVal !== undefined) mergedScalars[key] = sVal
+    } else if (sVal !== undefined && !explicitHost && hVal === MEMORY_SETTINGS_DEFAULTS[key]) {
+      // Schema-filled default on a normalized host object must never clobber an explicit shared config value.
+      mergedScalars[key] = sVal
+    } else {
+      mergedScalars[key] = hVal
+    }
+  }
   const hostRoot = typeof hostSettings.rootDir === 'string' && hostSettings.rootDir.trim().length > 0
     ? hostSettings.rootDir
     : undefined
-  const useSharedSpaces = Array.isArray(shared.spaces) && shared.spaces.length > 0
-    && (hostSettings.spaces === undefined || isUntouchedDefaultSpaces(hostSettings.spaces))
+  const mergedSpaces = mergeSpacesWithShared(shared.spaces, hostSettings.spaces, explicitHost)
   return normalizeMemorySettings({
     ...shared,
     ...hostSettings,
+    ...mergedScalars,
     ...(hostRoot !== undefined ? { rootDir: hostRoot } : shared.rootDir ? { rootDir: shared.rootDir } : {}),
-    ...(useSharedSpaces ? { spaces: shared.spaces } : {}),
+    ...(mergedSpaces !== undefined ? { spaces: mergedSpaces } : {}),
   })
 }
 
@@ -104,4 +172,37 @@ export function writeSharedConfigIfMissing(settings?: MemorySettings, configPath
   }
   fs.writeFileSync(configPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
   return true
+}
+
+const SCALAR_KEYS = ['enabled', 'autoMaintain', 'syncIntervalMinutes', 'maintainIntervalMinutes', 'idleThresholdMinutes'] as const
+
+/**
+ * Merge runtime-tunable settings into the shared config (`VIBE_MEMORY_CONFIG` or `~/.vibe-memory/config.json`).
+ * Unrelated keys in the file are kept; a token budget change patches only the named space.
+ */
+export function writeSharedConfigPatch(
+  patch: MemorySettingsPatch,
+  current: MemorySettings,
+  configPath = resolveSharedConfigPath(),
+): void {
+  const raw = (readSharedConfigRaw(configPath) ?? {}) as Record<string, unknown>
+  const next: Record<string, unknown> = { ...raw }
+  for (const key of SCALAR_KEYS) if (patch[key] !== undefined) next[key] = patch[key]
+  if (patch.memoryTokenLimit !== undefined) {
+    const target = patch.spaceId ?? current.defaultSpace
+    const spaces = Array.isArray(raw.spaces) && raw.spaces.length > 0
+      ? (raw.spaces as Array<Record<string, unknown>>)
+      : current.spaces.map(s => ({ ...s }) as Record<string, unknown>)
+    if (!spaces.some(s => s.id === target)) {
+      const known = current.spaces.find(s => s.id === target)
+      if (known) spaces.push({ ...known })
+    }
+    next.spaces = spaces.map(s => s.id === target ? { ...s, memoryTokenLimit: patch.memoryTokenLimit } : s)
+    if (!next.rootDir && current.rootDir) next.rootDir = current.rootDir
+    if (!next.defaultSpace) next.defaultSpace = current.defaultSpace
+  }
+  fs.mkdirSync(path.dirname(configPath), { recursive: true })
+  const tmp = `${configPath}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+  fs.renameSync(tmp, configPath)
 }

@@ -8,6 +8,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import {
   MEMORY_SETTINGS_NAMESPACE,
   readHostSettings,
+  readHostUserSettings,
 } from '../contracts/settings.ts'
 import type { MemorySettings } from '../contracts/types.ts'
 import { mergeWithSharedConfig } from '../storage/shared-config.ts'
@@ -32,6 +33,10 @@ export function apply(ctx: Context): void {
   let workspaceCtx: Context | undefined
 
   const resolveLiveSettings = (): MemorySettings => {
+    const prefUser = readHostUserSettings<MemorySettings>(ctx, 'dsh-memory-preferences')
+    if (prefUser.found) return mergeWithSharedConfig(prefUser.user, { explicitHost: true })
+    const mainUser = readHostUserSettings<MemorySettings>(ctx, MEMORY_SETTINGS_NAMESPACE)
+    if (mainUser.found) return mergeWithSharedConfig(mainUser.user, { explicitHost: true })
     if (prefsService !== undefined && typeof prefsService.current === 'function') {
       return mergeWithSharedConfig(prefsService.current())
     }

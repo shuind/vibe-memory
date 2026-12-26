@@ -8,7 +8,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildMaintainerGuide } from '../agent/prompt.ts'
+import { buildMaintainerGuides } from '../agent/prompt.ts'
 import {
   loadStandaloneSettings,
   resolveSharedConfigPath,
@@ -19,6 +19,8 @@ import {
   briefFilePath,
   captureSpaceSnapshotFiles,
   ensureSpaceLayout,
+  MAINTAINER_ROLES,
+  maintainerLayout,
   rebuildSpaceFiles,
   readBriefText,
   readMemoryText,
@@ -40,7 +42,7 @@ import {
   readLibraryIndex,
 } from '../storage/library-index.ts'
 import {
-  formatDialogueSlice,
+  formatDialogueRead,
   formatPureDialogueText,
   formatRecentDialoguesWindow,
   MemorySqliteStore,
@@ -150,17 +152,17 @@ async function maybeQuickSync(
   if (skip) return
   const lastQuick = Number(store.getKv(KV_LAST_QUICK_SYNC_AT) ?? 0) || 0
   if (Date.now() - lastQuick < CLI_QUICK_SYNC_COOLDOWN_MS) return
-  store.setKv(KV_LAST_QUICK_SYNC_AT, String(Date.now()))
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), CLI_QUICK_SYNC_TIMEOUT_MS)
   try {
-    await syncSpaceDialogues({
+    const result = await syncSpaceDialogues({
       settings,
       space,
       spaceDir,
       store,
       signal: ac.signal,
     })
+    if (!ac.signal.aborted && !result.errors.length) store.setKv(KV_LAST_QUICK_SYNC_AT, String(Date.now()))
   } catch {
     // Non-fatal: recall/deeprecall must still return local memory cleanly.
   } finally {
@@ -186,7 +188,9 @@ function printHelp(): void {
     '  vibe-memory dialogues search <query...> [--space <id>] [--harness <name>] [--limit 20] [--json]',
     '  vibe-memory dialogues observations [--space <id>] [--unreviewed] [--limit 10]',
     '  vibe-memory dialogues read <sourceKey|prefix> [--space <id>] [--offset 0] [--tail <n>] [--max-chars 24000]',
-    '  vibe-memory dialogues mark-reviewed <sourceKey...> [--space <id>]',
+    '  vibe-memory dialogues mark-reviewed <sourceKey...> [--through-turns <n>] [--pick-users <N,N,...>] [--space <id>]',
+    '    Read from --offset <reviewedTurns>; mark one exact key through the last fully processed turn (all roles).',
+    '  vibe-memory dialogues picks [--space <id>] [--limit 24]',
     '  vibe-memory dialogues export <sourceKey> [--space <id>] [--path-only]',
     '  vibe-memory sources list [--space <id>] [--json]',
     '  vibe-memory sources register <name> <scriptPath> [--space <id>] [--command <cmd>] [--description "..."]',
@@ -218,7 +222,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         id: s.id,
         label: s.label,
         rootDir: paths.rootDir,
-        agentsFile: paths.agentsFile,
+        memoryAgentsFile: paths.memoryAgentsFile,
+        supervisorAgentsFile: paths.supervisorAgentsFile,
         memoryTokens: estimateTokens(mem),
         memoryTokenLimit: s.memoryTokenLimit,
         workspacePrefixes: s.workspacePrefixes,
@@ -243,29 +248,28 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const targets = explicitSpace
       ? settings.spaces.filter(s => s.id === explicitSpace)
       : settings.spaces
-    const initialized: Array<{ id: string; rootDir: string; agentsFile: string; guideStatus: string; upstreamFile?: string }> = []
+    const initialized: Array<{ id: string; rootDir: string; guides: Array<{ role: string; file: string; status: string; upstreamFile?: string }> }> = []
     for (const space of targets) {
       const paths = resolveSpacePaths(settings, space)
       ensureSpaceLayout(paths)
       const store = new MemorySqliteStore(paths.dbFile)
-      let guideStatus = 'unchanged'
+      const guides = buildMaintainerGuides({
+        spaceId: space.id,
+        spaceLabel: space.label,
+        paths,
+        tokenLimit: space.memoryTokenLimit,
+      })
+      const results: Array<{ role: string; file: string; status: string; upstreamFile?: string }> = []
       try {
-        guideStatus = syncAgentsGuideFile(paths, store, buildMaintainerGuide({
-          spaceId: space.id,
-          spaceLabel: space.label,
-          paths,
-          tokenLimit: space.memoryTokenLimit,
-        }), { forceRefresh: refreshGuide })
+        for (const role of MAINTAINER_ROLES) {
+          const layout = maintainerLayout(paths, role)
+          const status = syncAgentsGuideFile(paths, store, guides[role], { forceRefresh: refreshGuide, role })
+          results.push({ role, file: layout.agentsFile, status, ...(status === 'staged-upstream' ? { upstreamFile: layout.upstreamFile } : {}) })
+        }
       } finally {
         store.close()
       }
-      initialized.push({
-        id: space.id,
-        rootDir: paths.rootDir,
-        agentsFile: paths.agentsFile,
-        guideStatus,
-        ...(guideStatus === 'staged-upstream' ? { upstreamFile: paths.agentsUpstreamFile } : {}),
-      })
+      initialized.push({ id: space.id, rootDir: paths.rootDir, guides: results })
     }
     const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
     const skillPath = path.join(pkgRoot, 'skills', 'vibe-memory', 'SKILL.md')
@@ -274,9 +278,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     } else {
       process.stdout.write(`Config: ${resolveSharedConfigPath()}${createdConfig ? ' (created)' : ''}\n`)
       for (const item of initialized) {
-        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n  maintainer/AGENTS.md: ${item.agentsFile} (${item.guideStatus})\n`)
-        if (item.upstreamFile) {
-          process.stdout.write(`  Pending upstream merge: ${item.upstreamFile}\n`)
+        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n`)
+        for (const g of item.guides) {
+          process.stdout.write(`  maintainer/${g.role}/AGENTS.md: ${g.file} (${g.status})\n`)
+          if (g.upstreamFile) process.stdout.write(`  Pending upstream merge: ${g.upstreamFile}\n`)
         }
       }
       if (fs.existsSync(skillPath)) {
@@ -437,9 +442,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (cmd === 'dialogues') {
     const sub = positionals[1]
-    const isReadOnlySub = sub === 'list' || sub === 'search' || sub === 'read' || sub === 'observations'
+    const isReadOnlySub = sub === 'list' || sub === 'search' || sub === 'read' || sub === 'observations' || sub === 'picks'
     if (isReadOnlySub && !fs.existsSync(paths.dbFile)) {
-      if (sub === 'observations') { process.stdout.write('[]\n'); return 0 }
+      if (sub === 'observations' || sub === 'picks') { process.stdout.write('[]\n'); return 0 }
       if (sub === 'list') {
         const sort = flagStr(flags, 'sort') === 'longest' ? 'longest' : 'recent'
         if (asJson) process.stdout.write(`${JSON.stringify({ count: 0, sort, items: [] }, null, 2)}\n`)
@@ -456,6 +461,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (!isReadOnlySub) ensureSpaceLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile, { readOnly: isReadOnlySub })
     try {
+      if (sub === 'picks') {
+        process.stdout.write(`${JSON.stringify(store.pendingPicks(flagNum(flags, 'limit')), null, 2)}\n`)
+        return 0
+      }
       if (sub === 'observations') {
         process.stdout.write(`${JSON.stringify(store.observerCases(flagNum(flags, 'limit') ?? 10, flagBool(flags, 'unreviewed')), null, 2)}\n`)
         return 0
@@ -491,7 +500,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           for (const d of items) {
             const date = new Date(d.updatedAt).toISOString().slice(0, 16).replace('T', ' ')
             const mark = d.reviewedAt === null ? '[new]' : '[ok] '
-            process.stdout.write(`${mark} ${d.sourceKey} | [${d.harness}] ${d.title} (${d.turnCount} turns, ${date}${d.cwd ? `, cwd=${d.cwd}` : ''})\n`)
+            process.stdout.write(`${mark} ${d.sourceKey} | [${d.harness}] ${d.title} (${d.turnCount} turns, reviewedTurns=${d.reviewedTurns}, new offset=${d.reviewedTurns}, ${date}${d.cwd ? `, cwd=${d.cwd}` : ''})\n`)
           }
         }
         return 0
@@ -530,28 +539,26 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const offset = flagNum(flags, 'offset')
         const tail = flagNum(flags, 'tail')
         const maxChars = flagNum(flags, 'max-chars') ?? flagNum(flags, 'maxChars') ?? 24_000
-        const slice = formatDialogueSlice(dlg.turns, {
+        const text = formatDialogueRead(dlg, {
           ...(offset !== undefined ? { offset } : {}),
           ...(tail !== undefined ? { tail } : {}),
           maxChars,
         })
-        const header = [
-          `sourceKey: ${dlg.sourceKey}`,
-          `harness: ${dlg.harness}`,
-          `title: ${dlg.title}`,
-          dlg.cwd ? `cwd: ${dlg.cwd}` : '',
-          dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
-          `turns: ${dlg.turnCount} (showing #${Math.min(slice.startTurn + 1, Math.max(1, dlg.turnCount))}-#${Math.max(slice.startTurn + 1, slice.endTurn)}, offset=${slice.startTurn})`,
-        ].filter(Boolean).join('\n')
-        process.stdout.write(`${header}\n\n${slice.text}\n`)
+        process.stdout.write(`${text}\n`)
         return 0
       }
 
       if (sub === 'mark-reviewed') {
         const keys = positionals.slice(2).filter(Boolean)
         if (keys.length === 0) throw new Error('Usage: vibe-memory dialogues mark-reviewed <sourceKey...>')
-        const updated = store.markReviewed(keys)
-        process.stdout.write(`${JSON.stringify({ updated, keys })}\n`)
+        const pickUsers = flagStr(flags, 'pick-users')?.split(',').map(Number) ?? []
+        if (flags.has('pick-users') && !pickUsers.length) throw new Error('Usage: --pick-users 1,3')
+        const throughTurns = flagNum(flags, 'through-turns') ?? flagNum(flags, 'throughTurns')
+        if ((flags.has('through-turns') || flags.has('throughTurns')) && throughTurns === undefined) {
+          throw new Error('Usage: --through-turns <n>')
+        }
+        const updated = store.markReviewed(keys, Date.now(), pickUsers, throughTurns)
+        process.stdout.write(`${JSON.stringify({ updated, keys, pickUsers, throughTurns })}\n`)
         return 0
       }
 
@@ -652,7 +659,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const snap = store.saveSnapshot('before: rebuild from scratch', captureSpaceSnapshotFiles(paths))
       rebuildSpaceFiles(paths, {
         store,
-        agentsGuide: buildMaintainerGuide({
+        guides: buildMaintainerGuides({
           spaceId: space.id,
           spaceLabel: space.label,
           paths,

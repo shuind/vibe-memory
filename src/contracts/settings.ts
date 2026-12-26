@@ -19,7 +19,7 @@ export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
   autoMaintain: true,
   syncIntervalMinutes: 5,
   idleThresholdMinutes: 20,
-  maintainIntervalMinutes: 60,
+  maintainIntervalMinutes: 720,
   maxExportCacheBytes: 20 * 1024 * 1024,
   spaces: [DEFAULT_SPACE_CONFIG],
 }
@@ -44,7 +44,7 @@ export const MEMORY_SETTINGS_SCHEMA: z<MemorySettings> = z.object({
   autoMaintain: z.boolean().default(true),
   syncIntervalMinutes: z.number().min(1).max(1440).default(5),
   idleThresholdMinutes: z.number().min(1).max(1440).default(20),
-  maintainIntervalMinutes: z.number().min(5).max(10080).default(60),
+  maintainIntervalMinutes: z.number().min(5).max(10080).default(MEMORY_SETTINGS_DEFAULTS.maintainIntervalMinutes),
   maxExportCacheBytes: z.number().min(1024 * 1024).max(512 * 1024 * 1024).default(20 * 1024 * 1024),
   spaces: z.array(MEMORY_SPACE_SCHEMA).default([DEFAULT_SPACE_CONFIG]),
 })
@@ -102,7 +102,7 @@ export function normalizeMemorySettings(raw?: unknown): MemorySettings {
     autoMaintain: typeof merged.autoMaintain === 'boolean' ? merged.autoMaintain : true,
     syncIntervalMinutes: clampInt(merged.syncIntervalMinutes, 1, 1440, 5),
     idleThresholdMinutes: clampInt(merged.idleThresholdMinutes, 1, 1440, 20),
-    maintainIntervalMinutes: clampInt(merged.maintainIntervalMinutes, 5, 10080, 60),
+    maintainIntervalMinutes: clampInt(merged.maintainIntervalMinutes, 5, 10080, MEMORY_SETTINGS_DEFAULTS.maintainIntervalMinutes),
     maxExportCacheBytes: clampInt(merged.maxExportCacheBytes, 1024 * 1024, 512 * 1024 * 1024, 20 * 1024 * 1024),
     spaces,
   }
@@ -124,12 +124,37 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
 }
 
 export function readHostSettings<T>(ctx: Context, ns: string): Partial<T> | undefined {
-  const settings = ctx.get('settings') as { describe?: () => Array<{ ns: string; value?: unknown }> } | undefined
+  const settings = ctx.get('settings') as {
+    describe?: () => Array<{ ns: string; value?: unknown }> | { namespaces?: Array<{ ns: string; value?: unknown }> }
+  } | undefined
   if (settings === undefined || typeof settings.describe !== 'function') return undefined
   try {
-    const entry = settings.describe().find(item => item.ns === ns)
+    const raw = settings.describe()
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.namespaces) ? raw.namespaces : []
+    const entry = list.find(item => item.ns === ns)
     return entry?.value as Partial<T> | undefined
   } catch {
     return undefined
+  }
+}
+
+/**
+ * Read ONLY the explicit user-overridden fields of a host settings namespace (excluding Schema defaults).
+ * `found: true` means `dsh-settings` owns the namespace, so `user === undefined` indicates zero user overrides.
+ */
+export function readHostUserSettings<T>(ctx: Context, ns: string): { found: boolean; user: Partial<T> | undefined } {
+  const settings = ctx.get('settings') as {
+    describe?: () => Array<{ ns: string; user?: unknown }> | { namespaces?: Array<{ ns: string; user?: unknown }> }
+  } | undefined
+  if (settings === undefined || typeof settings.describe !== 'function') return { found: false, user: undefined }
+  try {
+    const raw = settings.describe()
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.namespaces) ? raw.namespaces : []
+    const entry = list.find(item => item.ns === ns)
+    if (entry === undefined) return { found: false, user: undefined }
+    const user = entry.user !== null && typeof entry.user === 'object' ? (entry.user as Partial<T>) : undefined
+    return { found: true, user }
+  } catch {
+    return { found: false, user: undefined }
   }
 }

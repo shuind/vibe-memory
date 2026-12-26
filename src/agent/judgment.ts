@@ -6,9 +6,8 @@ import type { SpacePaths } from '../storage/space-fs.ts'
 
 /** The same question for a live observer and a reader sitting an exam. */
 export const standpoint = [
-  '首先理解用户当前场景与实际要判断的用途，只看眼前的真实交付原件（区分已做出的实况与汇报自评）。',
-  '结合提供的记忆与历史原例，把握该场景下用户与 AI 的判断差异：重点识别 AI 默认满意、自认周全或精巧而用户否定之处，同时不错杀用户认可之处；局部亮点不替整体过关。',
-  '需要点拨时只点最能改变下一步的那一处，不代列结论与步骤；正常推进或已到位时不硬凑意见。',
+  '先认清用户在这件事上追的是什么、处在哪个阶段：什么是重点，什么不该展开。',
+  '只看眼前真实原件（区分已做出的实况与汇报自评）。模型默认把形式完满（像标准答案、闭环、周全、可辩护）当好；按该场景要起的作用判断起没起，真起作用的一笔要认得出、留得住，局部亮点不替整体过关。',
 ].join('\n')
 
 export const digest = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -48,25 +47,6 @@ export function decks(paths: SpacePaths): Deck[] {
   return all
 }
 
-/** Two same-domain originals, never an answer key or a general-purpose list of rules. */
-export function contrasts(d: Deck, omit = new Set<string>()) {
-  const examples = d.cases.filter(c => c.role === 'example' && !omit.has(c.family))
-  const pair = (['够','未到'] as const).map(r => examples.find(c => c.ruling === r))
-  if (!pair[0] || !pair[1]) return []
-  return [pair[0],pair[1]].map(c => ({
-    target: c.target, work: c.work.slice(0, 2100), response: c.response,
-  }))
-}
-
-export function liveContrasts(paths: SpacePaths, context: string) {
-  try {
-    const lower = context.toLowerCase()
-    const match = decks(paths).find(d => d.keywords.some(k => lower.includes(k.toLowerCase())))
-    if (match) return contrasts(match)
-  } catch { /* Invalid optional decks are reported by /memory exam, not during ordinary work. */ }
-  return []
-}
-
 export interface Paper { target: string; work: string; context: string[] }
 export function paperFor({ target, work, context }: Paper, memory: string[]) {
   return [standpoint,
@@ -95,12 +75,4 @@ export function score(expected: Ruling, vote: Ballot) {
   if (vote.decision === '看不出') return '未判断'
   if (expected === vote.decision) return '相符'
   return expected === '够' ? '错杀' : '误放'
-}
-
-/** Only unambiguous standalone appraisals. Corrections, commands, explanations and references are not labels. */
-export function directVerdict(text: string): Ruling | undefined {
-  const s = text.trim().replace(/[。！!]+$/,'')
-  if (/^(?:这个|这份|这一版|这版|这个方案|这个开头|这段|这篇)?(?:确实|真的|挺|很|非常|真|相当)?(?:不错|很好|很喜欢|很满意|写得好|写得很好|有意思|值得保留|有吸引力|可以定稿|可以直接开书)$/.test(s)) return '够'
-  if (/^(?:这版|这一版|这份|这篇|这段|这个开头|这个方案|感觉|这个)?(?:还是|真的|完全|确实|根本|太)?(?:不行|不太行|不满意|没意思|没有吸引力|不好看|不合格|不够好|很差|太差了|一坨屎|写得太差|不能开书)$/.test(s)) return '未到'
-  return undefined
 }

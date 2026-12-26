@@ -3,7 +3,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { runBlindExam } from './blind-exam.ts'
-import type { BriefTarget, SpacePaths } from '../storage/space-fs.ts'
+import type { BriefTarget, MaintainerRole, SpacePaths } from '../storage/space-fs.ts'
 import {
   briefFileLabel,
   captureSpaceSnapshotFiles,
@@ -11,12 +11,18 @@ import {
   readBriefText,
   writeBriefTextEnforced,
 } from '../storage/space-fs.ts'
-import { formatDialogueSlice, type MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { formatDialogueRead, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import { runRegisteredSourceScript } from '../sync/script-runner.ts'
 
 export interface MaintainerToolsDeps {
   readonly host?: Context
+  /** Memory maintainer: memory brief, sources, reviewed cursor. Supervisor maintainer: supervisor brief, observations, exam. */
+  readonly role?: MaintainerRole
+  /** Only these source keys, up to their counts at wake time, can be acknowledged. */
+  readonly reviewLimits?: ReadonlyMap<string, number>
+  /** Live variant for a persistent session: wake-time limits while a plugin wake runs, none in face-to-face chat. */
+  readonly getReviewLimits?: () => ReadonlyMap<string, number> | undefined
   readonly paths: SpacePaths
   readonly store: MemorySqliteStore
   readonly getTokenLimit: () => number
@@ -24,6 +30,8 @@ export interface MaintainerToolsDeps {
 }
 
 export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[] {
+  const role = deps.role
+  const reviewLimits = () => deps.getReviewLimits?.() ?? deps.reviewLimits
   const writeBriefTool = defineTool({
     name: 'memory_write_brief',
     description: 'Write MEMORY.md (working agent memory) or SUPERVISOR.md (supervisor core thought & speaking style) for this memory space with automatic pre-write snapshot and strict token-budget enforcement.',
@@ -62,7 +70,10 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       }],
     },
     async execute(args) {
-      const target: BriefTarget = args.target === 'supervisor' ? 'supervisor' : 'memory'
+      const target: BriefTarget = args.target === 'supervisor' || (args.target === undefined && role === 'supervisor') ? 'supervisor' : 'memory'
+      if (role !== undefined && target !== role) {
+        throw new Error(target === 'supervisor' ? 'SUPERVISOR.md 归监督维护者。' : 'MEMORY.md 归记忆维护者。')
+      }
       const label = briefFileLabel(target)
       const content = String(args.content ?? '')
       const reason = typeof args.reason === 'string' && args.reason.trim().length > 0
@@ -91,6 +102,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
     },
   })
 
+  const dialogueActions = ['sync', 'list', 'search', 'read', 'mark_reviewed', 'observations', 'picks']
   const dialoguesTool = defineTool({
     name: 'memory_dialogues',
     description: 'Sync, list, full-text search, read (zstd-decompressed), or mark reviewed pure dialogues stored in this space SQLite database.',
@@ -98,8 +110,8 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       action: {
         type: 'string',
         required: true,
-        enum: ['sync', 'list', 'search', 'read', 'mark_reviewed', 'observations'],
-        description: 'Operation on the dialogue store. observations lists separate before/after supervisor cases, NOT user opinions. Supports limit / onlyUnreviewed.',
+        enum: dialogueActions,
+        description: 'Operation on the dialogue store. picks lists pending original user turns selected for study. observations lists separate before/after supervisor cases, NOT user opinions.',
       },
       sort: {
         type: 'string',
@@ -123,6 +135,14 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
         items: { type: 'string' },
         description: 'List of sourceKeys for action="mark_reviewed".',
       },
+      throughTurns: {
+        type: 'number',
+        description: 'With mark_reviewed and one exact sourceKey: absolute count through the last fully processed turn (all roles). Use the read header, so later appends stay unread.',
+      },
+      pickUsers: {
+        type: 'array', items: { type: 'number' },
+        description: 'Optional with mark_reviewed and one exact sourceKey: N from 【用户 · N】 for reusable original examples of initiative, questions, reframing, exploration or correction. No Tab replies.',
+      },
       onlyUnreviewed: {
         type: 'boolean',
         description: 'When true with action="list", return only unreviewed dialogues.',
@@ -133,7 +153,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       },
       offset: {
         type: 'number',
-        description: 'Offset for pagination (or turn offset for action="read").',
+        description: 'Zero-based offset. For assigned memory work, read starts at reviewedTurns by default. Pass 0 to read from the beginning.',
       },
       tail: {
         type: 'number',
@@ -156,6 +176,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
     },
     async execute(args, exec) {
       const action = String(args.action)
+      if (!dialogueActions.includes(action)) throw new Error(`Unsupported memory_dialogues action: ${action}`)
       const harness = typeof args.harness === 'string' && args.harness.trim().length > 0 ? args.harness.trim() : undefined
       const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20
       const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : 0
@@ -170,6 +191,10 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
 
       if (action === 'observations') {
         return { text: JSON.stringify(deps.store.observerCases(Math.min(limit, 20), args.onlyUnreviewed === true)) }
+      }
+
+      if (action === 'picks') {
+        return { text: JSON.stringify(deps.store.pendingPicks(limit)) }
       }
 
       if (action === 'list') {
@@ -202,32 +227,27 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
           return { text: JSON.stringify({ found: false, ambiguous: true, sourceKey, matches: resolved.matches }, null, 2) }
         }
         const dlg = resolved.dialogue
+        const ceiling = reviewLimits()?.get(dlg.sourceKey)
         const tail = typeof args.tail === 'number' && Number.isFinite(args.tail) && args.tail > 0 ? args.tail : undefined
         const maxChars = typeof args.maxChars === 'number' && args.maxChars > 0 ? Math.min(args.maxChars, 120_000) : 24_000
-        const slice = formatDialogueSlice(dlg.turns, {
-          offset,
+        return { text: formatDialogueRead(dlg, {
+          offset: args.offset === undefined && ceiling !== undefined ? dlg.reviewedTurns : offset,
           ...(tail !== undefined ? { tail } : {}),
           maxChars,
-        })
-        const header = [
-          `sourceKey: ${dlg.sourceKey}`,
-          `harness: ${dlg.harness}`,
-          `title: ${dlg.title}`,
-          dlg.cwd ? `cwd: ${dlg.cwd}` : '',
-          dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
-          `turns: ${dlg.turnCount} (showing #${Math.min(slice.startTurn + 1, Math.max(1, dlg.turnCount))}-#${Math.max(slice.startTurn + 1, slice.endTurn)}, offset=${slice.startTurn})`,
-        ].filter(Boolean).join('\n')
-        return { text: `${header}\n\n${slice.text}` }
+        }, ceiling) }
       }
 
       if (action === 'mark_reviewed') {
+        if (role === 'supervisor') throw new Error('已阅标记归记忆维护者，监督维护者不标。')
         const keys = Array.isArray(args.sourceKeys)
           ? args.sourceKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
           : typeof args.sourceKey === 'string' && args.sourceKey.trim().length > 0
             ? [args.sourceKey.trim()]
             : []
-        const updated = deps.store.markReviewed(keys)
-        return { text: JSON.stringify({ updated, keys }) }
+        const pickUsers = Array.isArray(args.pickUsers) ? args.pickUsers : []
+        const throughTurns = args.throughTurns
+        const updated = deps.store.markReviewed(keys, Date.now(), pickUsers, throughTurns, reviewLimits())
+        return { text: JSON.stringify({ updated, keys, pickUsers, throughTurns }) }
       }
 
       throw new Error(`Unsupported memory_dialogues action: ${action}`)
@@ -322,20 +342,22 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
 
   const blind = defineTool({
     name: 'memory_blind_test',
-    description: '检验对实际交稿的取舍。空参数自动抽题，优先同领域正反例；domain 限定本地题组。历史单题用 sourceKey 与 replyOffset。复试用 revision 提交尚未写入记忆的假说，换新题验证。每题两个无工具新子会话，均独立作答后才揭晓，另计用量。',
+    description: '正文交付类的可选旁证：只从本地题库抽未用、未写进 supervisor/ 的正反交稿，对比无记忆与现有 supervisor/ 的判断。domain 限定题组；revision 提交尚未写入的假说，换新题验证。每题两个无工具新子会话独立作答后才揭晓，另计用量。',
     parameters: {
-      sourceKey: { type: 'string', description: '对话 key 或唯一前缀。' },
-      replyOffset: { type: 'number', description: '要遮住的用户回答位置，0 起算，前一条必须是助手交付。' },
-      snapshotId: { type: 'number', description: '可选更早的快照编号，不能晚于交稿。' },
-      domain: { type: 'string', description: '只考本地 judgments.json 中指定的领域，不找无关对话代替。' },
+      domain: { type: 'string', description: '只考本地 judgments.json 中指定的领域。' },
       revision: { type: 'string', description: '只给出待检验的新理解（最多900字），不能包含考题和答案。可与 domain 合用。' },
     },
     output: { schema: { type: 'string' }, render: (_, text) => [{type:'text', text}] },
     async execute(args, exec) {
       if (!deps.host || !exec.agent) throw new Error('需要 DSH 维护会话。')
-      const result = await runBlindExam(deps.host, exec.agent, deps.store, deps.paths, args, exec.signal)
+      const result = await runBlindExam(deps.host, exec.agent, deps.store, deps.paths, {
+        ...(typeof args.domain === 'string' ? { domain: args.domain } : {}),
+        ...(typeof args.revision === 'string' ? { revision: args.revision } : {}),
+      }, exec.signal)
       return JSON.stringify(result)
     },
   })
+  if (role === 'memory') return [writeBriefTool, dialoguesTool, sourcesTool]
+  if (role === 'supervisor') return [writeBriefTool, dialoguesTool, ...(deps.host ? [blind] : [])]
   return [writeBriefTool, dialoguesTool, sourcesTool, ...(deps.host ? [blind] : [])]
 }

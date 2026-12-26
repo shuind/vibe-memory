@@ -41,13 +41,77 @@ export const spaceStatusSchema = z.object({
   totalCompressedBytes: z.number(),
   totalRawChars: z.number(),
   maintainerSessionId: z.string().optional(),
+  supervisorMaintainerSessionId: z.string().optional(),
   maintainerRunning: z.boolean(),
+  memoryMaintainerDir: z.string(),
+  supervisorMaintainerDir: z.string(),
+  supervisorTokens: z.number(),
+  pendingPicksCount: z.number(),
   sources: z.array(registeredSourceSchema),
   snapshots: z.array(snapshotRecordSchema),
 })
 
+export const memorySettingsViewSchema = z.object({
+  enabled: z.boolean(),
+  autoMaintain: z.boolean(),
+  syncIntervalMinutes: z.number(),
+  maintainIntervalMinutes: z.number(),
+  idleThresholdMinutes: z.number(),
+})
+
 export const overviewSchema = z.object({
+  settings: memorySettingsViewSchema,
   spaces: z.array(spaceStatusSchema),
+})
+
+export const updateSettingsInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  autoMaintain: z.boolean().optional(),
+  syncIntervalMinutes: z.number().int().min(1).max(1440).optional(),
+  maintainIntervalMinutes: z.number().int().min(5).max(10080).optional(),
+  idleThresholdMinutes: z.number().int().min(1).max(1440).optional(),
+  /** With memoryTokenLimit: which space's index budget to change. */
+  spaceId: z.string().min(1).max(64).optional(),
+  memoryTokenLimit: z.number().int().min(100).max(16000).optional(),
+})
+
+export const briefTargetSchema = z.enum(['memory', 'supervisor'])
+export const maintainerRoleSchema = z.enum(['memory', 'supervisor'])
+
+export const readBriefInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  target: briefTargetSchema,
+})
+
+export const readBriefOutputSchema = z.object({
+  space: z.string(),
+  target: briefTargetSchema,
+  content: z.string(),
+  tokens: z.number(),
+  limit: z.number(),
+})
+
+export const saveBriefInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  target: briefTargetSchema,
+  content: z.string().max(500_000),
+})
+
+export const studyInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  topic: z.string().max(500).optional(),
+})
+
+export const studyOutputSchema = z.object({
+  space: z.string(),
+  ran: z.boolean(),
+  sessionId: z.string().optional(),
+  reply: z.string().optional(),
+})
+
+export const resetSessionInputSchema = z.object({
+  spaceId: z.string().min(1).max(64),
+  role: maintainerRoleSchema.optional(),
 })
 
 export const spaceIdInputSchema = z.object({
@@ -127,6 +191,7 @@ export const dialogueHitSchema = z.object({
   watermark: z.string(),
   ingestedAt: z.number(),
   reviewedAt: z.number().nullable(),
+  reviewedTurns: z.number(),
   snippet: z.string(),
 })
 
@@ -212,11 +277,15 @@ function descriptor(
 export function buildMemoryRemoteDescriptors(): readonly InvocationDescriptor[] {
   return [
     descriptor('overview', undefined, z.unknown(), overviewSchema),
+    descriptor('updateSettings', 'input', updateSettingsInputSchema, overviewSchema),
     descriptor('readMemory', 'input', spaceIdInputSchema, memoryReadOutputSchema),
     descriptor('saveMemory', 'input', memorySaveInputSchema, memorySaveOutputSchema),
+    descriptor('readBrief', 'input', readBriefInputSchema, readBriefOutputSchema),
+    descriptor('saveBrief', 'input', saveBriefInputSchema, memorySaveOutputSchema),
     descriptor('syncSpace', 'input', spaceIdInputSchema, okOutputSchema),
     descriptor('maintainNow', 'input', spaceIdInputSchema, maintainOutputSchema),
-    descriptor('resetSession', 'input', spaceIdInputSchema, okOutputSchema),
+    descriptor('studyNow', 'input', studyInputSchema, studyOutputSchema),
+    descriptor('resetSession', 'input', resetSessionInputSchema, okOutputSchema),
     descriptor('rollback', 'input', rollbackInputSchema, rollbackOutputSchema),
     descriptor('toggleSource', 'input', toggleSourceInputSchema, okOutputSchema),
     descriptor('removeSource', 'input', removeSourceInputSchema, okOutputSchema),

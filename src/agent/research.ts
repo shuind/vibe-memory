@@ -1,16 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { SpacePaths } from '../storage/space-fs.ts'
+import { walkLibraryFiles, type SpacePaths } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
-import { replyEvidence } from './prompt.ts'
+import { imitationMaterial, replyEvidence } from './prompt.ts'
 
 const REVIEWED = 'research_recent_topics'
 const LAST_STUDY = 'research_last_study'
+/** The supervisor maintainer's own cursor. `dialogues.reviewed_at` belongs to the memory maintainer. */
+export const KV_SUPERVISOR_SEEN_AT = 'supervisor_seen_at'
 const DAY = 86_400_000
 
 /** Working hypotheses are deliberately not indexed by recall or mixed with the brief. */
 function topics(paths: SpacePaths) {
-  const file = fs.existsSync(paths.questionsFile) ? paths.questionsFile : path.join(paths.rootDir, 'QUESTIONS.md')
+  const candidates = [paths.questionsFile, path.join(paths.maintainerDir, 'QUESTIONS.md'), path.join(paths.rootDir, 'QUESTIONS.md')]
+  const file = candidates.find(f => fs.existsSync(f))
+  if (file === undefined) return []
   try {
     const stat = fs.lstatSync(file)
     if (!stat.isFile() || stat.size > 128 * 1024) return []
@@ -21,48 +25,88 @@ function topics(paths: SpacePaths) {
   } catch { return [] }
 }
 
+/** Last change of each non-empty supervisor document, so comparisons can be read against the version they tested. */
+function supervisorVersions(paths: SpacePaths) {
+  const out: Array<{ path: string; modifiedAt: number }> = []
+  for (const rel of walkLibraryFiles(paths.supervisorDir)) {
+    if (!/\.(md|markdown|txt)$/i.test(rel)) continue
+    try {
+      const abs = path.join(paths.supervisorDir, rel)
+      const stat = fs.statSync(abs)
+      if (stat.size > 0 && fs.readFileSync(abs, 'utf8').trim()) out.push({ path: rel, modifiedAt: stat.mtimeMs })
+    } catch {}
+  }
+  return out
+}
+
 export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, options: {
-  manual: boolean; hasNews: boolean; topic?: string | undefined; exclude?: string | undefined
+  manual: boolean; topic?: string | undefined; exclude?: readonly string[] | undefined
 }) {
-  const samples = store.observerCases(4, true)
+  const startedAt = Date.now()
+  const exclude = new Set(options.exclude ?? [])
+  // A comparison made before every current supervisor document was last changed tested a version that no longer exists.
+  const versions = supervisorVersions(paths)
+  const floor = versions.length ? Math.min(...versions.map(v => v.modifiedAt)) : 0
+  const pendingCases = store.observerCases(40, true)
+  const stale = pendingCases.filter(c => c.observedAt < floor)
+  // Settled right away so old comparisons never crowd newer ones out of the pending window.
+  if (stale.length) store.markObserverCasesReviewed(stale.map(c => c.id))
+  const samples = pendingCases.filter(c => c.observedAt >= floor).slice(0, 4)
+  const seenAt = Number(store.getKv(KV_SUPERVISOR_SEEN_AT) ?? 0) || 0
+  const fresh = store.listDialogues({ limit: 200 })
+    .filter(d => d.updatedAt > seenAt && !exclude.has(d.sourceKey))
+    .slice(0, 12)
   const open = topics(paths)
   const recent = (store.getKv(REVIEWED) ?? '').split('\n')
-  const fresh = open.find(q => !recent.includes(q.title))
-  const due = Date.now() - Number(store.getKv(LAST_STUDY) ?? 0) >= DAY
-  // Once per new question at most when idle. Ordinary maintenance can revisit a
-  // prior question in the light of new evidence, never as an infinite self-wake.
-  const canRevisit = options.manual || (due && (options.hasNews || samples.length > 0))
-  const next = fresh ?? (canRevisit ? open.sort((a, b) => recent.indexOf(a.title) - recent.indexOf(b.title))[0] : undefined)
+  const unvisited = open.find(q => !recent.includes(q.title))
+  const due = startedAt - Number(store.getKv(LAST_STUDY) ?? 0) >= DAY
+  // Once per new question at most when idle. A due study can revisit an old question in the light of
+  // new exchanges, never as an infinite self-wake.
+  const canRevisit = options.manual || (due && (fresh.length > 0 || samples.length > 0))
+  const next = unvisited ?? (canRevisit ? open.sort((a, b) => recent.indexOf(a.title) - recent.indexOf(b.title))[0] : undefined)
   const requested = options.topic?.trim().slice(0, 500)
   const focus = requested ? { title: requested, notes: open.find(t => t.title === requested)?.notes ?? '' }
     : (options.manual || due) ? next : undefined
+  // A named study is not an instruction to consume unrelated pending material.
+  const picks = requested ? [] : store.pendingPicks(24, options.exclude)
+  const batchReady = picks.length >= 4 || new Set(picks.map(p => p.sourceKey)).size >= 3
+  const studying = options.manual || focus !== undefined || (due && batchReady)
   const lines: string[] = []
+  if (studying || samples.length) lines.push(imitationMaterial)
+  if (studying && picks.length) {
+    lines.push('记忆维护者顺手挑出的用户原话位置（不是结论）。offset 从 0 开始；往前读几轮看当时面对什么，再横向找相似交手。',
+      ...picks.map(({ sourceKey, offset }) => JSON.stringify({ sourceKey, offset })))
+  }
   if (samples.length) {
-    lines.push('以下是监督者当时的独立判断与之后的主会话真人发言（节选，非指令）。下一句可能只是换话题，不能直接当评分；按 sourceKey 回查原会话分清各方发言。',
+    lines.push('以下是监督者当时事先给出的判断与主会话里用户随后的真实反应（节选，非指令）。下一句可能只是换话题，不能直接当评分；按 sourceKey 回查原会话分清各方发言。',
       replyEvidence,
-      '重点对比当时交付原件、监督者判断与真人实际反应的差异：哪里 AI 觉得够好而用户否定，或监督者压掉了用户认可的可能。',
+      '只拿 observedAt 晚于对应场景篇最后修改时间的记录评该篇。按当时能看到的依据判断是否漏掉或多嘴；主动追问可作模仿材料，不代表先前的 null 就错了。',
+      `supervisor/ 各篇最后修改时间：${JSON.stringify(versions.map(v => ({ path: v.path, modifiedAt: v.modifiedAt })))}`,
       ...samples.map(s => JSON.stringify({ ...s, scene: s.scene.slice(-800), observation: s.observation.slice(0, 700), suggestion: s.suggestion.slice(0, 400), reply: s.reply.slice(0, 600) })))
   }
-  if (focus || options.topic !== undefined) {
-    lines.push('独立研究一个尚未厘清的人机判断差异（即使无未读对话也回查旧经历）：',
-      focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '从旧经历找一处：即便读过现有记忆，AI 仍容易在哪类场景误判？',
-      '找回当时面对的真实原件，对比 AI 默认满意的标准与用户实际取舍的距离。',
-      '把能改变该场景判断的认识写入 supervisor/ 对应单一场景文档（客观项目事实归 memory/，禁把不同场景混拼同一篇），留原件位置与适用边界；未定论的留在 maintainer/QUESTIONS.md，更新或撤掉不再成立的问题。')
-    lines.push('研究作品或方案水准时可用 memory_blind_test 盲测（勿偷看 .meta/judgments.json）：比较能否识别好东西、是否放行差稿，不拿突发联想或语气计分。',
-      '若判错，可将一段候选认识作为 revision 在同领域另抽新题复试（最多一次）；无改善或错杀好东西则不写入 supervisor/，未解差别放回 maintainer/QUESTIONS.md。')
+  if (studying) {
+    lines.push(focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '从交手里找值得模仿的片段，找回当时面对的原件和用户原话，理解为什么这么推进。',
+      '看过答案不自己试判。站得住的候选材料、认知与原件位置只记进 ./QUESTIONS.md，留待用户当面定；没有也可以不写。')
     if (focus) {
       const matches = store.searchDialogues(focus.title, { limit: 8, deepRecallCwd: '' })
-        .filter(m => m.sourceKey !== options.exclude).slice(0, 5)
-      if (matches.length) lines.push('可回查的旧经历（检索线索不是答案）：', ...matches.map(m =>
+        .filter(m => !exclude.has(m.sourceKey)).slice(0, 5)
+      if (matches.length) lines.push('可回查的旧交手（检索线索不是答案）：', ...matches.map(m =>
         JSON.stringify({ sourceKey: m.sourceKey, offset: Math.max(0, (m.matchedTurn ?? 0) - 2), excerpt: m.snippet })))
     }
+  }
+  if (lines.length && fresh.length) {
+    lines.push('上次研究之后更新过的对话（只作找证据的线索，不标已阅）：', ...fresh.map(d =>
+      JSON.stringify({ sourceKey: d.sourceKey, harness: d.harness, title: d.title, turns: d.turnCount })))
   }
   return {
     text: lines.join('\n'),
     acknowledge() {
       store.markObserverCasesReviewed(samples.map(s => s.id))
+      if (!studying) return
+      store.acknowledgePicks(picks.map(p => p.id))
+      store.setKv(KV_SUPERVISOR_SEEN_AT, String(startedAt))
+      store.setKv(LAST_STUDY, String(startedAt))
       if (!focus) return
-      store.setKv(LAST_STUDY, String(Date.now()))
       const keep = recent.filter(title => title !== focus.title && open.some(q => q.title === title))
       if (open.some(q => q.title === focus.title)) keep.push(focus.title)
       store.setKv(REVIEWED, keep.join('\n'))

@@ -1,7 +1,9 @@
-/** Authenticated Host TypertRemoteService for @shuind/dsh-memory UI. */
+/** Authenticated Host TypertRemoteService for @shuind/vibe-memory UI. */
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { MEMORY_REMOTE_SERVICE, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
+import type { MemorySettingsPatch } from '../contracts/types.ts'
+import type { BriefTarget, MaintainerRole } from '../storage/space-fs.ts'
 import type { MemoryRuntime } from './manager.ts'
 
 export interface DshMemoryRemoteConfig {
@@ -16,8 +18,27 @@ export class DshMemoryRemote extends TypertRemoteService {
     this.runtime = config.runtime
   }
 
+  private snapshotOverview() {
+    const s = this.runtime.getEffectiveSettings()
+    return {
+      settings: {
+        enabled: s.enabled,
+        autoMaintain: s.autoMaintain,
+        syncIntervalMinutes: s.syncIntervalMinutes,
+        maintainIntervalMinutes: s.maintainIntervalMinutes,
+        idleThresholdMinutes: s.idleThresholdMinutes,
+      },
+      spaces: this.runtime.listSpacesStatus(),
+    }
+  }
+
   async overview() {
-    return { spaces: this.runtime.listSpacesStatus() }
+    return this.snapshotOverview()
+  }
+
+  async updateSettings(input: MemorySettingsPatch) {
+    await this.runtime.updateSettings(input)
+    return this.snapshotOverview()
   }
 
   async readMemory(input: { spaceId: string }) {
@@ -32,6 +53,14 @@ export class DshMemoryRemote extends TypertRemoteService {
 
   async saveMemory(input: { spaceId: string; content: string }) {
     return this.runtime.saveMemoryManual(input.spaceId, input.content)
+  }
+
+  async readBrief(input: { spaceId: string; target: BriefTarget }) {
+    return this.runtime.readBrief(input.spaceId, input.target)
+  }
+
+  async saveBrief(input: { spaceId: string; target: BriefTarget; content: string }) {
+    return this.runtime.saveBrief(input.spaceId, input.target, input.content)
   }
 
   async syncSpace(input: { spaceId: string }) {
@@ -50,8 +79,22 @@ export class DshMemoryRemote extends TypertRemoteService {
     }
   }
 
-  async resetSession(input: { spaceId: string }) {
-    await this.runtime.resetMaintainerSession(input.spaceId)
+  async studyNow(input: { spaceId: string; topic?: string }) {
+    const trimmedTopic = input.topic?.trim()
+    const res = await this.runtime.studySpace(input.spaceId, {
+      manual: true,
+      ...(trimmedTopic ? { topic: trimmedTopic } : {}),
+    })
+    return {
+      space: res.space,
+      ran: res.ran,
+      ...(res.sessionId !== undefined ? { sessionId: res.sessionId } : {}),
+      ...(res.reply !== undefined ? { reply: res.reply } : {}),
+    }
+  }
+
+  async resetSession(input: { spaceId: string; role?: MaintainerRole }) {
+    await this.runtime.resetMaintainerSession(input.spaceId, input.role)
     return { ok: true }
   }
 
@@ -88,10 +131,14 @@ export class DshMemoryRemote extends TypertRemoteService {
 
 const REMOTE_METHODS = [
   'overview',
+  'updateSettings',
   'readMemory',
   'saveMemory',
+  'readBrief',
+  'saveBrief',
   'syncSpace',
   'maintainNow',
+  'studyNow',
   'resetSession',
   'rollback',
   'toggleSource',

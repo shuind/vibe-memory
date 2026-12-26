@@ -37,6 +37,8 @@ export interface StoredDialogueMeta {
   readonly watermark: string
   readonly ingestedAt: number
   readonly reviewedAt: number | null
+  /** Contiguous reviewed prefix, also the zero-based offset of the next unread turn. */
+  readonly reviewedTurns: number
 }
 
 export interface StoredDialogue extends StoredDialogueMeta {
@@ -104,7 +106,24 @@ export interface MemorySpaceStatus {
   readonly totalCompressedBytes: number
   readonly totalRawChars: number
   readonly maintainerSessionId?: string
+  readonly supervisorMaintainerSessionId?: string
   readonly maintainerRunning: boolean
+  readonly memoryMaintainerDir: string
+  readonly supervisorMaintainerDir: string
+  readonly supervisorTokens: number
+  readonly pendingPicksCount: number
   readonly sources: readonly RegisteredSource[]
   readonly snapshots: readonly SnapshotRecord[]
+}
+
+/** Runtime-tunable settings, editable from the settings page and persisted to the shared config. */
+export interface MemorySettingsPatch {
+  enabled?: boolean
+  autoMaintain?: boolean
+  syncIntervalMinutes?: number
+  maintainIntervalMinutes?: number
+  idleThresholdMinutes?: number
+  /** With memoryTokenLimit: which space's index budget to change (defaults to defaultSpace). */
+  spaceId?: string
+  memoryTokenLimit?: number
 }

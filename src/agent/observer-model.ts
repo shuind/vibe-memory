@@ -6,6 +6,11 @@ import { buildForkSeed, buildSessionHeader, checkSessionLog, SessionId, SessionL
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 
+/** Optional host service: the adapter owns transport affinity, never the DSH log or the fork's tool scope. */
+interface CodexForkHost {
+  get(key: 'openaiCodexForkCache'): { attach(observer: Agent, parent: Agent): void } | undefined
+}
+
 /** One frozen parent prefix plus a private tail, or an entirely blank exam. */
 export class ObserverAgent {
   private handle: AgentHandle | undefined
@@ -90,6 +95,14 @@ export class ObserverAgent {
         await handle.dispose()
         signal.throwIfAborted()
         throw new Error('监督者已停止。')
+      }
+      if (!blind && boundary !== undefined && route.provider === 'openai-codex') {
+        try {
+          (this.ctx as unknown as CodexForkHost).get('openaiCodexForkCache')?.attach(handle.agent, parent)
+        } catch (error) {
+          await handle.dispose()
+          throw error
+        }
       }
       this.handle = handle
     }

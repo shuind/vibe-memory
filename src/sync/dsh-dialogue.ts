@@ -5,6 +5,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionLogSnapshot, SessionRecord } from '@deepseek-ai/dsh-session-query'
 import type { DialogueTurn, PureDialogueDocument, TabAdoption } from '../contracts/types.ts'
+import { WAKE_HEADS } from '../agent/prompt.ts'
 import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 
@@ -113,26 +114,26 @@ export function isHumanUserMessage(message: unknown): boolean {
   return false
 }
 
+// Plugin wake turns, current and from earlier releases (single maintainer, pre-split).
+const WAKE_PREFIXES = [
+  WAKE_HEADS.memory.manual, WAKE_HEADS.memory.auto, WAKE_HEADS.supervisor.manual, WAKE_HEADS.supervisor.auto,
+  '后台例行维护唤醒。', '手动触发维护。',
+]
+const WAKE_MARKERS = [
+  WAKE_HEADS.memory.marker, WAKE_HEADS.supervisor.marker, '当前 MEMORY.md 用量：',
+]
+
 /** Detect plugin-generated automated wake / legacy deeprecall prompts so only genuine human dialogue turns are projected. */
 export function isSyntheticPluginPrompt(text: string): boolean {
   const trimmed = text.trim()
   if (trimmed.startsWith('[来自当前会话的 deeprecall 请求]')) return true
-  if (
-    (trimmed.startsWith('后台例行维护唤醒。') || trimmed.startsWith('手动触发维护。'))
-    && trimmed.includes('当前 MEMORY.md 用量：')
-  ) {
-    return true
-  }
-  return false
+  return WAKE_PREFIXES.some(p => trimmed.startsWith(p)) && WAKE_MARKERS.some(m => trimmed.includes(m))
 }
 
 function isSyntheticPluginTitle(title: string): boolean {
   const trimmed = title.trim()
-  return (
-    trimmed.startsWith('后台例行维护唤醒')
-    || trimmed.startsWith('手动触发维护')
+  return WAKE_PREFIXES.some(p => trimmed.startsWith(p.replace(/。$/, '')))
     || trimmed.startsWith('[来自当前会话的 deeprecall 请求]')
-  )
 }
 
 /** Project a DSH session event log into clean User <-> Assistant pure dialogue turns (stripping synthetic plugin wake turns). */

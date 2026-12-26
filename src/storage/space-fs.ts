@@ -15,10 +15,12 @@ const DEFAULT_CUSTOM_SECTION = [
   '',
 ].join('\n')
 
-export const DEFAULT_SUPERVISOR_BRIEF = [
-  '- 判断准则：首先理解用户当前场景，结合 `supervisor/` 对应记忆与历史原例，把握该场景下用户与 AI 的判断差异（重点识别 AI 默认满意、自认周全或精巧而用户否定之处，同时不错杀用户认可之处）。',
-  '',
-].join('\n')
+/** A fresh space starts empty: anything a bare model would already do is not worth writing down. */
+export const DEFAULT_SUPERVISOR_BRIEF = ''
+
+/** Two maintainers with separate working directories, guides, sessions and progress cursors. */
+export type MaintainerRole = 'memory' | 'supervisor'
+export const MAINTAINER_ROLES: readonly MaintainerRole[] = ['memory', 'supervisor']
 
 export interface SpacePaths {
   readonly id: string
@@ -27,8 +29,17 @@ export interface SpacePaths {
   readonly memoryFile: string
   readonly supervisorDir: string
   readonly supervisorFile: string
+  /** Parent of the two maintainer directories. It must never hold an AGENTS.md (parent guides are inherited). */
   readonly maintainerDir: string
+  readonly memoryMaintainerDir: string
+  readonly memoryAgentsFile: string
+  readonly memoryAgentsUpstreamFile: string
+  readonly supervisorMaintainerDir: string
+  readonly supervisorAgentsFile: string
+  readonly supervisorAgentsUpstreamFile: string
+  /** Alias for `memoryAgentsFile`. */
   readonly agentsFile: string
+  /** Alias for `memoryAgentsUpstreamFile`. */
   readonly agentsUpstreamFile: string
   readonly questionsFile: string
   /** Alias for `memoryDir` kept for recall/UI contract compatibility. */
@@ -73,7 +84,11 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
   const memoryDir = path.join(rootDir, 'memory')
   const supervisorDir = path.join(rootDir, 'supervisor')
   const maintainerDir = path.join(rootDir, 'maintainer')
+  const memoryMaintainerDir = path.join(maintainerDir, 'memory')
+  const supervisorMaintainerDir = path.join(maintainerDir, 'supervisor')
   const metaDir = path.join(rootDir, '.meta')
+  const memoryAgentsFile = path.join(memoryMaintainerDir, 'AGENTS.md')
+  const memoryAgentsUpstreamFile = path.join(metaDir, 'AGENTS.memory.upstream.md')
   return {
     id: space.id,
     rootDir,
@@ -82,9 +97,15 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
     supervisorDir,
     supervisorFile: path.join(supervisorDir, 'SUPERVISOR.md'),
     maintainerDir,
-    agentsFile: path.join(maintainerDir, 'AGENTS.md'),
-    agentsUpstreamFile: path.join(metaDir, 'AGENTS.upstream.md'),
-    questionsFile: path.join(maintainerDir, 'QUESTIONS.md'),
+    memoryMaintainerDir,
+    memoryAgentsFile,
+    memoryAgentsUpstreamFile,
+    supervisorMaintainerDir,
+    supervisorAgentsFile: path.join(supervisorMaintainerDir, 'AGENTS.md'),
+    supervisorAgentsUpstreamFile: path.join(metaDir, 'AGENTS.supervisor.upstream.md'),
+    agentsFile: memoryAgentsFile,
+    agentsUpstreamFile: memoryAgentsUpstreamFile,
+    questionsFile: path.join(supervisorMaintainerDir, 'QUESTIONS.md'),
     libraryDir: memoryDir,
     archiveDir: path.join(rootDir, 'archive'),
     metaDir,
@@ -92,6 +113,17 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
     sourcesDir: path.join(metaDir, 'sources'),
     exportCacheDir: path.join(metaDir, 'export-cache'),
   }
+}
+
+export function maintainerLayout(paths: SpacePaths, role: MaintainerRole): {
+  readonly dir: string
+  readonly agentsFile: string
+  readonly upstreamFile: string
+  readonly relAgentsFile: string
+} {
+  return role === 'supervisor'
+    ? { dir: paths.supervisorMaintainerDir, agentsFile: paths.supervisorAgentsFile, upstreamFile: paths.supervisorAgentsUpstreamFile, relAgentsFile: 'maintainer/supervisor/AGENTS.md' }
+    : { dir: paths.memoryMaintainerDir, agentsFile: paths.memoryAgentsFile, upstreamFile: paths.memoryAgentsUpstreamFile, relAgentsFile: 'maintainer/memory/AGENTS.md' }
 }
 
 function sha256Text(text: string): string {
@@ -119,9 +151,11 @@ export type AgentsGuideSyncOutcome =
   | 'staged-upstream'
   | 'skipped-older'
 
-const KV_AGENTS_MANAGED_SHA = 'agents_managed_sha256'
-const KV_AGENTS_UPSTREAM_SHA = 'agents_upstream_sha256'
-const KV_AGENTS_MANAGED_VERSION = 'agents_managed_version'
+const guideKv = (role: MaintainerRole) => ({
+  managedSha: `agents_managed_sha256:${role}`,
+  upstreamSha: `agents_upstream_sha256:${role}`,
+  managedVersion: `agents_managed_version:${role}`,
+})
 
 interface ParsedSemver {
   readonly major: number
@@ -233,38 +267,33 @@ export function syncAgentsGuideFile(
   paths: SpacePaths,
   store: AgentsGuideSyncStore,
   managedBody: string,
-  options?: { forceRefresh?: boolean; packageVersion?: string },
+  options?: { forceRefresh?: boolean; packageVersion?: string; role?: MaintainerRole },
 ): AgentsGuideSyncOutcome {
+  const { agentsFile, upstreamFile } = maintainerLayout(paths, options?.role ?? 'memory')
+  const kv = guideKv(options?.role ?? 'memory')
   const cleanBody = managedBody.replace(/\r\n/g, '\n').trim()
   const nextSha = sha256Text(cleanBody)
   const incomingVersion = options?.packageVersion ?? readPackageVersion()
-  const rawSavedSha = store.getKv(KV_AGENTS_MANAGED_SHA)
+  const rawSavedSha = store.getKv(kv.managedSha)
   const parsedSaved = parseSavedManagedSha(rawSavedSha)
   const savedManagedSha = parsedSaved.sha
-  const savedVersion = store.getKv(KV_AGENTS_MANAGED_VERSION) ?? parsedSaved.version
+  const savedVersion = store.getKv(kv.managedVersion) ?? parsedSaved.version
   const persistManagedRecord = (): void => {
     const effectiveVersion = incomingVersion ?? savedVersion
-    store.setKv(KV_AGENTS_MANAGED_SHA, encodeManagedSha(nextSha, effectiveVersion))
-    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    store.setKv(kv.managedSha, encodeManagedSha(nextSha, effectiveVersion))
+    store.setKv(kv.upstreamSha, nextSha)
     if (incomingVersion && (options?.forceRefresh === true || !savedVersion || (compareSemver(incomingVersion, savedVersion) ?? 0) >= 0)) {
-      store.setKv(KV_AGENTS_MANAGED_VERSION, incomingVersion)
+      store.setKv(kv.managedVersion, incomingVersion)
     }
   }
 
-  fs.mkdirSync(path.dirname(paths.agentsFile), { recursive: true })
-  for (const legacyRootGuide of [path.join(paths.rootDir, 'MAINTAINER.md'), path.join(paths.rootDir, 'AGENTS.md')]) {
-    if (!fs.existsSync(paths.agentsFile) && fs.existsSync(legacyRootGuide)) {
-      try { fs.renameSync(legacyRootGuide, paths.agentsFile) } catch {}
-    } else if (fs.existsSync(legacyRootGuide)) {
-      try { fs.rmSync(legacyRootGuide, { force: true }) } catch {}
-    }
-  }
-  try { fs.rmSync(path.join(paths.metaDir, 'MAINTAINER.upstream.md'), { force: true }) } catch {}
+  fs.mkdirSync(path.dirname(agentsFile), { recursive: true })
+  cleanupOrMigrateLegacyRootLayout(paths)
 
-  if (!fs.existsSync(paths.agentsFile)) {
-    atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
+  if (!fs.existsSync(agentsFile)) {
+    atomicWriteText(agentsFile, wrapManagedAgentsGuide(cleanBody))
     persistManagedRecord()
-    try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+    try { fs.rmSync(upstreamFile, { force: true }) } catch {}
     return 'created'
   }
 
@@ -276,7 +305,7 @@ export function syncAgentsGuideFile(
     }
   }
 
-  const rawExisting = fs.readFileSync(paths.agentsFile, 'utf8').replace(/\r\n/g, '\n')
+  const rawExisting = fs.readFileSync(agentsFile, 'utf8').replace(/\r\n/g, '\n')
   const startIdx = rawExisting.indexOf(AGENTS_MANAGED_START)
   const endIdx = startIdx !== -1 ? rawExisting.indexOf(AGENTS_MANAGED_END, startIdx + AGENTS_MANAGED_START.length) : -1
 
@@ -288,22 +317,22 @@ export function syncAgentsGuideFile(
 
     if (currentSha === nextSha) {
       persistManagedRecord()
-      try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+      try { fs.rmSync(upstreamFile, { force: true }) } catch {}
       return 'unchanged'
     }
 
     if (options?.forceRefresh === true || (savedManagedSha !== undefined && currentSha === savedManagedSha)) {
       const rebuilt = `${prefix}${AGENTS_MANAGED_START}\n${cleanBody}\n${AGENTS_MANAGED_END}${suffix}`
-      atomicWriteText(paths.agentsFile, rebuilt.endsWith('\n') ? rebuilt : `${rebuilt}\n`)
+      atomicWriteText(agentsFile, rebuilt.endsWith('\n') ? rebuilt : `${rebuilt}\n`)
       persistManagedRecord()
-      try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+      try { fs.rmSync(upstreamFile, { force: true }) } catch {}
       return options?.forceRefresh === true ? 'refreshed' : 'merged'
     }
 
     // Inline user edits inside the managed block: never clobber — stage upstream guide for semantic merge.
-    if (store.getKv(KV_AGENTS_UPSTREAM_SHA) !== nextSha || !fs.existsSync(paths.agentsUpstreamFile)) {
-      atomicWriteText(paths.agentsUpstreamFile, `${cleanBody}\n`)
-      store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+    if (store.getKv(kv.upstreamSha) !== nextSha || !fs.existsSync(upstreamFile)) {
+      atomicWriteText(upstreamFile, `${cleanBody}\n`)
+      store.setKv(kv.upstreamSha, nextSha)
     }
     return 'staged-upstream'
   }
@@ -311,9 +340,9 @@ export function syncAgentsGuideFile(
   // Markerless AGENTS.md: either legacy plugin v0.2.0/v0.2.1 template or completely hand-written.
   if (options?.forceRefresh === true) {
     store.saveSnapshot?.('before: refresh AGENTS.md', captureSpaceSnapshotFiles(paths))
-    atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
+    atomicWriteText(agentsFile, wrapManagedAgentsGuide(cleanBody))
     persistManagedRecord()
-    try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+    try { fs.rmSync(upstreamFile, { force: true }) } catch {}
     return 'refreshed'
   }
 
@@ -322,15 +351,15 @@ export function syncAgentsGuideFile(
     && rawExisting.includes('## 工具与命令')
   if (looksLikeLegacyTemplate) {
     store.saveSnapshot?.('before: migrate legacy AGENTS.md to mergeable layout', captureSpaceSnapshotFiles(paths))
-    atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(cleanBody))
+    atomicWriteText(agentsFile, wrapManagedAgentsGuide(cleanBody))
     persistManagedRecord()
-    try { fs.rmSync(paths.agentsUpstreamFile, { force: true }) } catch {}
+    try { fs.rmSync(upstreamFile, { force: true }) } catch {}
     return 'migrated'
   }
 
-  if (store.getKv(KV_AGENTS_UPSTREAM_SHA) !== nextSha || !fs.existsSync(paths.agentsUpstreamFile)) {
-    atomicWriteText(paths.agentsUpstreamFile, `${cleanBody}\n`)
-    store.setKv(KV_AGENTS_UPSTREAM_SHA, nextSha)
+  if (store.getKv(kv.upstreamSha) !== nextSha || !fs.existsSync(upstreamFile)) {
+    atomicWriteText(upstreamFile, `${cleanBody}\n`)
+    store.setKv(kv.upstreamSha, nextSha)
   }
   return 'staged-upstream'
 }
@@ -350,8 +379,24 @@ function cleanupOrMigrateLegacyRootLayout(paths: SpacePaths): void {
 
   migrateOrRemoveFile(path.join(paths.rootDir, 'MEMORY.md'), paths.memoryFile)
   migrateOrRemoveFile(path.join(paths.rootDir, 'SUPERVISOR.md'), paths.supervisorFile)
-  for (const legacyGuide of [path.join(paths.rootDir, 'MAINTAINER.md'), path.join(paths.rootDir, 'AGENTS.md')]) {
-    migrateOrRemoveFile(legacyGuide, paths.agentsFile)
+  for (const legacyQuestions of [path.join(paths.rootDir, 'QUESTIONS.md'), path.join(paths.maintainerDir, 'QUESTIONS.md')]) {
+    migrateOrRemoveFile(legacyQuestions, paths.questionsFile)
+  }
+  // A guide in the space root or in maintainer/ would be inherited by both maintainers (Codex and
+  // Claude Code load parent AGENTS.md files). Park the old single-maintainer guide outside the tree.
+  for (const legacyGuide of [
+    path.join(paths.rootDir, 'MAINTAINER.md'),
+    path.join(paths.rootDir, 'AGENTS.md'),
+    path.join(paths.maintainerDir, 'AGENTS.md'),
+  ]) {
+    if (!fs.existsSync(legacyGuide)) continue
+    try {
+      atomicWriteText(path.join(paths.metaDir, 'AGENTS.legacy.md'), fs.readFileSync(legacyGuide, 'utf8'))
+      fs.rmSync(legacyGuide, { force: true })
+    } catch {}
+  }
+  for (const stale of ['MAINTAINER.upstream.md', 'AGENTS.upstream.md']) {
+    try { fs.rmSync(path.join(paths.metaDir, stale), { force: true }) } catch {}
   }
 
   const legacyLibraryDir = path.join(paths.rootDir, 'library')
@@ -372,14 +417,20 @@ function cleanupOrMigrateLegacyRootLayout(paths: SpacePaths): void {
   }
 }
 
+export interface MaintainerGuides {
+  readonly memory: string
+  readonly supervisor: string
+}
+
 export function ensureSpaceLayout(
   paths: SpacePaths,
-  options?: { agentsGuide?: string; forceRefreshGuide?: boolean; store?: AgentsGuideSyncStore },
+  options?: { guides?: MaintainerGuides; forceRefreshGuide?: boolean; store?: AgentsGuideSyncStore },
 ): void {
   fs.mkdirSync(paths.rootDir, { recursive: true })
   fs.mkdirSync(paths.memoryDir, { recursive: true })
   fs.mkdirSync(paths.supervisorDir, { recursive: true })
-  fs.mkdirSync(paths.maintainerDir, { recursive: true })
+  fs.mkdirSync(paths.memoryMaintainerDir, { recursive: true })
+  fs.mkdirSync(paths.supervisorMaintainerDir, { recursive: true })
   fs.mkdirSync(paths.archiveDir, { recursive: true })
   fs.mkdirSync(paths.metaDir, { recursive: true })
   fs.mkdirSync(paths.sourcesDir, { recursive: true })
@@ -391,13 +442,20 @@ export function ensureSpaceLayout(
   if (!fs.existsSync(paths.supervisorFile)) {
     atomicWriteText(paths.supervisorFile, DEFAULT_SUPERVISOR_BRIEF)
   }
-  if (options?.agentsGuide !== undefined) {
-    if (options.store !== undefined) {
-      syncAgentsGuideFile(paths, options.store, options.agentsGuide, {
+  const guides = options?.guides
+  if (guides === undefined) return
+  for (const role of MAINTAINER_ROLES) {
+    const body = guides[role]
+    if (options?.store !== undefined) {
+      syncAgentsGuideFile(paths, options.store, body, {
+        role,
         ...(options.forceRefreshGuide !== undefined ? { forceRefresh: options.forceRefreshGuide } : {}),
       })
-    } else if (options.forceRefreshGuide === true || !fs.existsSync(paths.agentsFile)) {
-      atomicWriteText(paths.agentsFile, wrapManagedAgentsGuide(options.agentsGuide))
+    } else {
+      const { agentsFile } = maintainerLayout(paths, role)
+      if (options?.forceRefreshGuide === true || !fs.existsSync(agentsFile)) {
+        atomicWriteText(agentsFile, wrapManagedAgentsGuide(body))
+      }
     }
   }
 }
@@ -505,11 +563,12 @@ export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
   return results.sort()
 }
 
-/** Collect all user-facing memory files (memory/**, supervisor/**, maintainer/AGENTS.md, maintainer/QUESTIONS.md, archive/**). */
+const QUESTIONS_REL = 'maintainer/supervisor/QUESTIONS.md'
+const isManagedGuide = (rel: string): boolean => /^maintainer\/(?:memory|supervisor)\/AGENTS\.md$/.test(rel)
+
+/** Collect all user-facing memory files (memory/**, supervisor/**, maintainer/{memory,supervisor}/**, archive/**). */
 export function listSpaceContentFiles(paths: SpacePaths): string[] {
   const results: string[] = []
-  if (fs.existsSync(paths.agentsFile)) results.push('maintainer/AGENTS.md')
-  if (fs.existsSync(paths.questionsFile)) results.push('maintainer/QUESTIONS.md')
   const walk = (absDir: string, prefix: string): void => {
     if (!fs.existsSync(absDir)) return
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -522,6 +581,8 @@ export function listSpaceContentFiles(paths: SpacePaths): string[] {
   }
   walk(paths.memoryDir, 'memory')
   walk(paths.supervisorDir, 'supervisor')
+  walk(paths.memoryMaintainerDir, 'maintainer/memory')
+  walk(paths.supervisorMaintainerDir, 'maintainer/supervisor')
   walk(paths.archiveDir, 'archive')
   return results.sort()
 }
@@ -543,7 +604,7 @@ export function captureSpaceSnapshotFiles(paths: SpacePaths): Record<string, str
 function normalizeSnapshotRelPath(rawRel: string): string | undefined {
   if (rawRel === 'MEMORY.md') return 'memory/MEMORY.md'
   if (rawRel === 'SUPERVISOR.md') return 'supervisor/SUPERVISOR.md'
-  if (rawRel === 'QUESTIONS.md' || rawRel === 'maintainer/QUESTIONS.md') return 'maintainer/QUESTIONS.md'
+  if (rawRel === 'QUESTIONS.md' || rawRel === 'maintainer/QUESTIONS.md' || rawRel === QUESTIONS_REL) return QUESTIONS_REL
   if (rawRel.startsWith('library/')) return `memory/${rawRel.slice('library/'.length)}`
   if (rawRel.startsWith('memory/') || rawRel.startsWith('supervisor/') || rawRel.startsWith('archive/')) return rawRel
   return undefined
@@ -558,7 +619,7 @@ export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: Record<strin
   }
   const existing = new Set(listSpaceContentFiles(paths))
   for (const rel of existing) {
-    if (!(rel in normalizedTarget) && rel !== 'memory/MEMORY.md' && rel !== 'supervisor/SUPERVISOR.md' && rel !== 'maintainer/AGENTS.md') {
+    if (!(rel in normalizedTarget) && rel !== 'memory/MEMORY.md' && rel !== 'supervisor/SUPERVISOR.md' && !isManagedGuide(rel)) {
       const abs = resolveSafeSpacePath(paths.rootDir, rel)
       try { fs.rmSync(abs, { force: true }) } catch {}
     }
@@ -578,13 +639,15 @@ export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: Record<strin
 /** Wipe all markdown memories in memory/, supervisor/, archive/, and QUESTIONS.md back to a clean slate for rebuilding. */
 export function rebuildSpaceFiles(
   paths: SpacePaths,
-  options?: { agentsGuide?: string; store?: AgentsGuideSyncStore },
+  options?: { guides?: MaintainerGuides; store?: AgentsGuideSyncStore },
 ): void {
   for (const dir of [paths.memoryDir, paths.supervisorDir, paths.archiveDir]) {
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
   }
   for (const extra of [
     paths.questionsFile,
+    path.join(paths.maintainerDir, 'QUESTIONS.md'),
+    path.join(paths.maintainerDir, 'AGENTS.md'),
     path.join(paths.rootDir, 'QUESTIONS.md'),
     path.join(paths.rootDir, 'MEMORY.md'),
     path.join(paths.rootDir, 'SUPERVISOR.md'),
@@ -595,7 +658,7 @@ export function rebuildSpaceFiles(
     try { fs.rmSync(extra, { recursive: true, force: true }) } catch {}
   }
   ensureSpaceLayout(paths, {
-    ...(options?.agentsGuide !== undefined ? { agentsGuide: options.agentsGuide } : {}),
+    ...(options?.guides !== undefined ? { guides: options.guides } : {}),
     ...(options?.store !== undefined ? { store: options.store } : {}),
     forceRefreshGuide: true,
   })

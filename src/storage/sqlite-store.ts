@@ -134,28 +134,47 @@ export function formatDialogueSlice(
     }
   }
 
-  // Forward read from offset: determine how many turns began before maxChars so callers know the exact next offset.
+  // Page on whole turns. Never advance the review cursor past the start of a clipped turn.
   let cursor = 0
   let shownCount = 0
-  for (let i = 0; i < sliced.length; i++) {
-    const blockLen = sliced[i]!.block.length + (i > 0 ? 2 : 0)
-    if (cursor >= maxChars) break
+  for (const { block } of sliced) {
+    const blockLen = block.length + (shownCount ? 2 : 0)
+    if (cursor + blockLen > maxChars) break
     shownCount++
     cursor += blockLen
   }
-  const endTurn = Math.min(totalTurns, startPos + Math.max(1, shownCount))
-  const nextOffset = Math.min(totalTurns, endTurn)
-  const hint = nextOffset < totalTurns
-    ? `[truncated at ${maxChars} chars; pass offset=${nextOffset} or tail=<n> or larger maxChars to continue]`
-    : `[truncated at ${maxChars} chars; pass larger maxChars to read full final turn]`
+  const endTurn = startPos + shownCount
+  const hint = shownCount
+    ? `[truncated; pass offset=${endTurn} to continue]`
+    : `[turn #${startPos + 1} clipped at ${maxChars} chars; retry offset=${startPos} with larger maxChars]`
   return {
-    text: `${fullText.slice(0, maxChars)}\n\n${hint}`,
+    text: `${fullText.slice(0, cursor || maxChars)}\n\n${hint}`,
     totalTurns,
     startTurn: startPos,
     endTurn,
     truncated: true,
     mode: 'offset',
   }
+}
+
+/** Same review coordinates for the CLI and the dedicated maintenance tool. */
+export function formatDialogueRead(
+  dlg: StoredDialogue, options: { offset?: number; tail?: number; maxChars: number }, limit = dlg.turnCount,
+): string {
+  const slice = formatDialogueSlice(dlg.turns, options)
+  const showing = slice.text ? `showing #${slice.startTurn + 1}-#${Math.max(slice.startTurn + 1, slice.endTurn)}` : 'none'
+  const gap = slice.startTurn > dlg.reviewedTurns || (slice.mode === 'tail' && slice.truncated)
+  const header = [
+    `sourceKey: ${dlg.sourceKey}`,
+    `harness: ${dlg.harness}`,
+    `title: ${dlg.title}`,
+    dlg.cwd ? `cwd: ${dlg.cwd}` : '',
+    dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
+    `turns: ${dlg.turnCount} (${showing}, offset=${slice.startTurn})`,
+    `reviewedTurns: ${dlg.reviewedTurns} (unread: ${dlg.turnCount - dlg.reviewedTurns}, new offset=${dlg.reviewedTurns})`,
+    `throughTurns: ${Math.min(slice.endTurn, limit)}${gap ? ' (review skipped turns before marking)' : ''}`,
+  ].filter(Boolean).join('\n')
+  return `${header}\n\n${slice.text}`
 }
 
 export function formatPureDialogueText(
@@ -301,11 +320,40 @@ export class MemorySqliteStore {
     return row !== undefined
   }
 
+  private hasReviewCursor(): boolean {
+    return this.db.prepare('PRAGMA table_info(dialogues)').all().some(r => r.name === 'reviewed_turns')
+  }
+
+  private get dialogueColumns(): string {
+    // Read-only CLI/recall may open a pre-migration database. Do not select the blob for lists.
+    const cursor = !this.readOnly || this.hasReviewCursor() ? 'reviewed_turns'
+      : 'CASE WHEN reviewed_at IS NULL THEN 0 ELSE turn_count END AS reviewed_turns'
+    return `source_key, harness, session_id, title, cwd, raw_path,
+            started_at, updated_at, turn_count, raw_chars, compressed_bytes,
+            watermark, ingested_at, reviewed_at, ${cursor}`
+  }
+
+  private get unreadFilter(): string {
+    return !this.readOnly || this.hasReviewCursor() ? 'turn_count > reviewed_turns' : 'reviewed_at IS NULL'
+  }
+
+  private writeTransaction<T>(write: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = write()
+      this.db.exec('COMMIT')
+      return result
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
   private initSchema(): void {
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
 
       CREATE TABLE IF NOT EXISTS dialogues (
         source_key TEXT PRIMARY KEY,
@@ -322,6 +370,7 @@ export class MemorySqliteStore {
         watermark TEXT NOT NULL DEFAULT '',
         ingested_at INTEGER NOT NULL,
         reviewed_at INTEGER,
+        reviewed_turns INTEGER NOT NULL DEFAULT 0,
         turns_zstd BLOB NOT NULL
       );
 
@@ -369,6 +418,14 @@ export class MemorySqliteStore {
         UNIQUE(source_key, reply_seq)
       );
 
+      CREATE TABLE IF NOT EXISTS supervisor_picks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL REFERENCES dialogues(source_key) ON DELETE CASCADE,
+        turn_offset INTEGER NOT NULL,
+        reviewed_at INTEGER,
+        UNIQUE(source_key, turn_offset)
+      );
+
       CREATE TABLE IF NOT EXISTS dsh_tab_adoptions (
         session_id TEXT NOT NULL,
         message_id TEXT NOT NULL,
@@ -376,6 +433,16 @@ export class MemorySqliteStore {
         PRIMARY KEY(session_id, message_id)
       ) WITHOUT ROWID;
     `)
+
+    if (!this.hasReviewCursor()) {
+      this.writeTransaction(() => {
+        // Another process may have finished the migration while this handle waited for the lock.
+        if (!this.hasReviewCursor()) this.db.exec(`
+          ALTER TABLE dialogues ADD COLUMN reviewed_turns INTEGER NOT NULL DEFAULT 0;
+          UPDATE dialogues SET reviewed_turns = turn_count WHERE reviewed_at IS NOT NULL;
+        `)
+      })
+    }
 
     // One-time migration: drop legacy uncompressed FTS5 copy (which bloated DB ~8x) and reclaim space.
     const legacyFts = this.db.prepare(
@@ -473,6 +540,28 @@ export class MemorySqliteStore {
       .run(Date.now(), ...ids)
   }
 
+  /** Only pointers cross the maintainer boundary. The supervisor reads the actual exchange. */
+  pendingPicksCount(): number {
+    if (!this.hasTable('supervisor_picks')) return 0
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM supervisor_picks WHERE reviewed_at IS NULL').get() as { n: number } | undefined
+    return Number(row?.n ?? 0)
+  }
+
+  pendingPicks(limit = 24, exclude: readonly string[] = []): Array<{ id: number; sourceKey: string; offset: number }> {
+    if (!this.hasTable('supervisor_picks')) return []
+    const where = exclude.length ? ` AND source_key NOT IN (${exclude.map(() => '?').join(',')})` : ''
+    return this.db.prepare(`SELECT id, source_key AS sourceKey, turn_offset AS offset
+      FROM supervisor_picks WHERE reviewed_at IS NULL${where} ORDER BY id LIMIT ?`)
+      .all(...exclude, Math.max(1, Math.min(100, Math.trunc(limit))))
+      .map(row => ({ id: Number(row.id), sourceKey: String(row.sourceKey), offset: Number(row.offset) }))
+  }
+
+  acknowledgePicks(ids: readonly number[]): void {
+    if (!ids.length) return
+    this.db.prepare(`UPDATE supervisor_picks SET reviewed_at = ? WHERE id IN (${ids.map(() => '?').join(',')})`)
+      .run(Date.now(), ...ids)
+  }
+
   addExcludedSession(sessionId: string, reason = 'maintainer'): void {
     this.db.prepare(`
       INSERT OR IGNORE INTO excluded_sessions(session_id, reason, created_at) VALUES (?, ?, ?)
@@ -497,6 +586,9 @@ export class MemorySqliteStore {
   }
 
   upsertDialogue({ doc, watermark }: UpsertDialogueInput): { changed: boolean; compressedBytes: number; rawChars: number } {
+    if (this.getWatermark(doc.sourceKey) === watermark) {
+      return { changed: false, compressedBytes: 0, rawChars: 0 }
+    }
     const cleanedTurns = doc.turns
       .map(t => ({
         role: t.role,
@@ -505,30 +597,18 @@ export class MemorySqliteStore {
         ...(t.timestamp !== undefined ? { timestamp: t.timestamp } : {}),
       }))
       .filter(t => t.text.length > 0)
-
-    const existing = this.db.prepare(
-      'SELECT watermark, turn_count, raw_chars, turns_zstd FROM dialogues WHERE source_key = ?',
-    ).get(doc.sourceKey) as
-      | { watermark: string; turn_count: number; raw_chars: number; turns_zstd: Uint8Array }
-      | undefined
-    if (existing !== undefined && existing.watermark === watermark) {
-      return { changed: false, compressedBytes: 0, rawChars: 0 }
-    }
-
-    const bodyText = cleanedTurns.map(t => t.text).join('\n')
-    const rawChars = bodyText.length
     const blob = compressJson(cleanedTurns)
-    if (
-      existing !== undefined
-      && existing.turn_count === cleanedTurns.length
-      && existing.raw_chars === rawChars
-      && Buffer.compare(Buffer.from(existing.turns_zstd), blob) === 0
-    ) {
-      // Watermark advanced (e.g. synthetic wake turn or metadata event) without changing dialogue turns;
-      // update watermark in-place so reviewed_at and updated_at are preserved.
-      this.updateWatermark(doc.sourceKey, watermark)
-      return { changed: false, compressedBytes: 0, rawChars: 0 }
-    }
+    // Serialize reading the old prefix, pruning picks and updating the row with markReviewed.
+    return this.writeTransaction(() => this.writeDialogue(doc, watermark, cleanedTurns, blob))
+  }
+
+  private writeDialogue(doc: PureDialogueDocument, watermark: string, cleanedTurns: readonly DialogueTurn[], blob: Buffer) {
+    const existing = this.db.prepare(
+      'SELECT turn_count, raw_chars, reviewed_turns, reviewed_at, turns_zstd FROM dialogues WHERE source_key = ?',
+    ).get(doc.sourceKey) as
+      | { turn_count: number; raw_chars: number; reviewed_turns: number; reviewed_at: number | null; turns_zstd: Uint8Array }
+      | undefined
+    const rawChars = cleanedTurns.map(t => t.text).join('\n').length
     const compressedBytes = blob.byteLength
     const now = Date.now()
     const title = (doc.title ?? deriveTitle(cleanedTurns)).slice(0, 200)
@@ -536,12 +616,41 @@ export class MemorySqliteStore {
     const rawPath = doc.rawPath ?? ''
     const startedAt = doc.startedAt ?? doc.updatedAt
 
+    let reviewedTurns = 0
+    if (existing) {
+      const sameSize = existing.turn_count === cleanedTurns.length && existing.raw_chars === rawChars
+      const picks = this.db.prepare('SELECT id, turn_offset FROM supervisor_picks WHERE source_key = ?').all(doc.sourceKey)
+      if (sameSize || existing.reviewed_turns || picks.length) {
+        const before = decompressJson<DialogueTurn[]>(existing.turns_zstd)
+        // Ignore timestamp drift, not changes to speaker, wording or Tab attribution.
+        let prefix = 0
+        while (prefix < before.length && prefix < cleanedTurns.length) {
+          const a = before[prefix]!, b = cleanedTurns[prefix]!
+          if (a.role !== b.role || a.text !== b.text || a.adoption !== b.adoption) break
+          prefix++
+        }
+        if (sameSize && prefix === cleanedTurns.length) {
+          this.updateWatermark(doc.sourceKey, watermark)
+          return { changed: false, compressedBytes: 0, rawChars: 0 }
+        }
+        reviewedTurns = Math.min(existing.reviewed_turns, prefix)
+        // An edit or truncation must not silently retarget a previously selected turn.
+        for (const pick of picks) {
+          const i = Number(pick.turn_offset)
+          const turn = cleanedTurns[i]
+          if (turn?.role !== 'user' || turn.adoption || turn.text !== before[i]?.text) {
+            this.db.prepare('DELETE FROM supervisor_picks WHERE id = ?').run(pick.id!)
+          }
+        }
+      }
+    }
+
     this.db.prepare(`
       INSERT INTO dialogues (
         source_key, harness, session_id, title, cwd, raw_path,
         started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-        watermark, ingested_at, reviewed_at, turns_zstd
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+        watermark, ingested_at, reviewed_at, reviewed_turns, turns_zstd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source_key) DO UPDATE SET
         harness = excluded.harness,
         session_id = excluded.session_id,
@@ -555,7 +664,8 @@ export class MemorySqliteStore {
         compressed_bytes = excluded.compressed_bytes,
         watermark = excluded.watermark,
         ingested_at = excluded.ingested_at,
-        reviewed_at = NULL,
+        reviewed_at = excluded.reviewed_at,
+        reviewed_turns = excluded.reviewed_turns,
         turns_zstd = excluded.turns_zstd
     `).run(
       doc.sourceKey,
@@ -571,6 +681,8 @@ export class MemorySqliteStore {
       compressedBytes,
       watermark,
       now,
+      reviewedTurns === cleanedTurns.length ? existing?.reviewed_at ?? now : null,
+      reviewedTurns,
       blob,
     )
     return { changed: true, compressedBytes, rawChars }
@@ -579,9 +691,7 @@ export class MemorySqliteStore {
   getDialogue(sourceKey: string): StoredDialogue | undefined {
     if (!this.hasTable('dialogues')) return undefined
     const row = this.db.prepare(`
-      SELECT source_key, harness, session_id, title, cwd, raw_path,
-             started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-             watermark, ingested_at, reviewed_at, turns_zstd
+      SELECT ${this.dialogueColumns}, turns_zstd
       FROM dialogues WHERE source_key = ?
     `).get(sourceKey) as Record<string, unknown> | undefined
     if (row === undefined) return undefined
@@ -604,12 +714,7 @@ export class MemorySqliteStore {
     const exact = this.getDialogue(needle)
     if (exact !== undefined) return { status: 'found', dialogue: exact }
 
-    const selectCols = `
-      SELECT source_key, harness, session_id, title, cwd, raw_path,
-             started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-             watermark, ingested_at, reviewed_at, turns_zstd
-      FROM dialogues
-    `
+    const selectCols = `SELECT ${this.dialogueColumns}, turns_zstd FROM dialogues`
     const hydrate = (rows: Array<Record<string, unknown>>): DialogueResolution => {
       if (rows.length === 1) {
         const row = rows[0]!
@@ -661,7 +766,7 @@ export class MemorySqliteStore {
       params.push(options.harness)
     }
     if (options?.onlyUnreviewed) {
-      clauses.push('reviewed_at IS NULL')
+      clauses.push(this.unreadFilter)
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
     const orderBy = options?.sort === 'longest'
@@ -671,9 +776,7 @@ export class MemorySqliteStore {
     const offset = Math.max(0, options?.offset ?? 0)
     params.push(limit, offset)
     const rows = this.db.prepare(`
-      SELECT source_key, harness, session_id, title, cwd, raw_path,
-             started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-             watermark, ingested_at, reviewed_at
+      SELECT ${this.dialogueColumns}
       FROM dialogues
       ${where}
       ${orderBy}
@@ -751,9 +854,7 @@ export class MemorySqliteStore {
       const where = options?.harness ? 'WHERE harness = ?' : ''
       if (options?.harness) params.push(options.harness)
       const stmt = this.db.prepare(`
-        SELECT source_key, harness, session_id, title, cwd, raw_path,
-               started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-               watermark, ingested_at, reviewed_at
+        SELECT ${this.dialogueColumns}
         FROM dialogues
         ${where}
         ORDER BY updated_at DESC
@@ -778,9 +879,7 @@ export class MemorySqliteStore {
     if (options?.harness) params.push(options.harness)
 
     const stmt = this.db.prepare(`
-      SELECT source_key, harness, session_id, title, cwd, raw_path,
-             started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-             watermark, ingested_at, reviewed_at, turns_zstd
+      SELECT ${this.dialogueColumns}, turns_zstd
       FROM dialogues
       ${where}
       ORDER BY updated_at DESC
@@ -911,22 +1010,51 @@ export class MemorySqliteStore {
     return ranked.slice(0, limit).map(item => item.hit)
   }
 
-  markReviewed(sourceKeys: readonly string[], timestamp = Date.now()): number {
+  markReviewed(
+    sourceKeys: readonly string[], timestamp = Date.now(), pickUsers: readonly number[] = [],
+    throughTurns?: number, reviewLimits?: ReadonlyMap<string, number>,
+  ): number {
+    if (pickUsers.length && sourceKeys.length !== 1) throw new Error('挑选原话时请指定一个完整 sourceKey。')
+    if (throughTurns !== undefined && sourceKeys.length !== 1) throw new Error('throughTurns 需要一个完整 sourceKey。')
     if (sourceKeys.length === 0) return 0
-    const stmt = this.db.prepare('UPDATE dialogues SET reviewed_at = ? WHERE source_key = ?')
-    let count = 0
-    this.db.exec('BEGIN')
-    try {
+    return this.writeTransaction(() => {
+      const current = this.db.prepare('SELECT turn_count, reviewed_turns FROM dialogues WHERE source_key = ?')
+      const update = this.db.prepare('UPDATE dialogues SET reviewed_turns = ?, reviewed_at = ? WHERE source_key = ?')
+      let count = 0
       for (const key of sourceKeys) {
-        const res = stmt.run(timestamp, key)
-        count += Number(res.changes ?? 0)
+        const limit = reviewLimits?.get(key)
+        if (reviewLimits && limit === undefined) throw new Error(`不在本轮维护范围：${key}`)
+        const row = current.get(key)
+        if (!row) {
+          if (throughTurns !== undefined || reviewLimits || pickUsers.length) throw new Error(`找不到对话：${key}`)
+          continue
+        }
+        const total = Number(row.turn_count)
+        const through = throughTurns !== undefined ? throughTurns : limit ?? total
+        if (!Number.isSafeInteger(through) || through < 0 || through > total || (limit !== undefined && through > limit)) {
+          throw new Error(`throughTurns 超出有效范围 0..${Math.min(total, limit ?? total)}：${key}`)
+        }
+        if (through < Number(row.reviewed_turns)) continue // A newer acknowledgement already won.
+        count += Number(update.run(through, through === total ? timestamp : null, key).changes)
       }
-      this.db.exec('COMMIT')
-    } catch (err) {
-      this.db.exec('ROLLBACK')
-      throw err
-    }
-    return count
+      if (pickUsers.length) {
+        const key = sourceKeys[0]!
+        const doc = this.getDialogue(key)
+        if (!doc) throw new Error(`找不到对话：${key}`)
+        const through = throughTurns ?? reviewLimits?.get(key) ?? doc.turnCount
+        // Use the visible 【用户 · N】 labels, not raw turn offsets or assistant numbers.
+        const users = doc.turns.flatMap((turn, i) => turn.role === 'user' ? [i] : [])
+        const insert = this.db.prepare('INSERT OR IGNORE INTO supervisor_picks(source_key, turn_offset) VALUES (?, ?)')
+        for (const n of pickUsers) {
+          const offset = users[n - 1]
+          if (!Number.isSafeInteger(n) || offset === undefined) throw new Error(`无效的用户发言编号：${n}`)
+          if (offset >= through) throw new Error(`用户 · ${n} 超出 throughTurns 已阅范围。`)
+          if (doc.turns[offset]!.adoption) throw new Error(`用户 · ${n} 来自 Tab，改动请从 observations 研究。`)
+          insert.run(key, offset)
+        }
+      }
+      return count
+    })
   }
 
   deleteDialogue(sourceKey: string): boolean {
@@ -938,9 +1066,14 @@ export class MemorySqliteStore {
   resetAllReviewed(): { dialoguesReset: number; observationsReset: number } {
     this.db.exec('BEGIN')
     try {
-      const d = this.db.prepare('UPDATE dialogues SET reviewed_at = NULL WHERE reviewed_at IS NOT NULL').run()
+      const d = this.db.prepare(`UPDATE dialogues SET reviewed_at = NULL, reviewed_turns = 0
+        WHERE reviewed_at IS NOT NULL OR reviewed_turns > 0`).run()
       const o = this.db.prepare('UPDATE observer_cases SET reviewed_at = NULL WHERE reviewed_at IS NOT NULL').run()
-      for (const key of ['memory_initialized', 'last_auto_maintain_at', 'research_recent_topics', 'research_last_study', 'maintainer_session_id']) {
+      this.db.exec('DELETE FROM supervisor_picks')
+      for (const key of [
+        'memory_initialized', 'last_auto_maintain_at', 'last_auto_study_at', 'research_recent_topics', 'research_last_study',
+        'supervisor_seen_at', 'maintainer_session_id', 'maintainer_session_id:memory', 'maintainer_session_id:supervisor',
+      ]) {
         this.db.prepare('DELETE FROM kv WHERE key = ?').run(key)
       }
       this.db.exec('COMMIT')
@@ -964,7 +1097,7 @@ export class MemorySqliteStore {
     const row = this.db.prepare(`
       SELECT
         COUNT(*) AS dialogue_count,
-        SUM(CASE WHEN reviewed_at IS NULL THEN 1 ELSE 0 END) AS unreviewed_count,
+        SUM(CASE WHEN ${this.unreadFilter} THEN 1 ELSE 0 END) AS unreviewed_count,
         COALESCE(SUM(compressed_bytes), 0) AS total_compressed,
         COALESCE(SUM(raw_chars), 0) AS total_raw
       FROM dialogues
@@ -1135,6 +1268,7 @@ function rowToMeta(r: Record<string, unknown>): StoredDialogueMeta {
     watermark: String(r.watermark ?? ''),
     ingestedAt: Number(r.ingested_at ?? 0),
     reviewedAt: r.reviewed_at === null || r.reviewed_at === undefined ? null : Number(r.reviewed_at),
+    reviewedTurns: Number(r.reviewed_turns),
   }
 }
 

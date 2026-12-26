@@ -25,37 +25,39 @@ export async function syncSpaceDialogues(options: {
 }): Promise<SpaceSyncSummary> {
   const { settings, space, spaceDir, store, sessionQuery, signal } = options
   const errors: string[] = []
+  // Only the extractors run in parallel. Their results are ingested synchronously on the host.
+  const sources = store.listSources().filter(s => s.enabled)
+  const externalResults: ScriptRunResult[] = []
+  let next = 0
+  async function extract() {
+    while (!signal?.aborted && next < sources.length) {
+      const index = next++
+      const source = sources[index]!
+      try {
+        externalResults[index] = await runRegisteredSourceScript(source, spaceDir, store, signal ? { signal } : {})
+      } catch (error) {
+        externalResults[index] = { source: source.name, skipped: 0, ingested: 0, error: String(error) }
+      }
+    }
+  }
+  const workers = Array.from({ length: Math.min(sources.length, 6) }, extract)
+  const nativeOptions = {
+    spaceCwdMatcher: (cwd: string | undefined) => resolveSpaceForCwd(settings, cwd).id === space.id,
+    ...(signal ? { signal } : {}),
+  }
   let dshIngested = 0
   let dshSkipped = 0
-
-  if (sessionQuery !== undefined) {
-    const res = await syncDshSessions(sessionQuery, store, {
-      spaceCwdMatcher: cwd => resolveSpaceForCwd(settings, cwd).id === space.id,
-      ...(signal !== undefined ? { signal } : {}),
-    })
+  try {
+    const res = sessionQuery ? await syncDshSessions(sessionQuery, store, nativeOptions)
+      : syncDshSessionsFromDisk(store, nativeOptions)
     dshIngested = res.ingested
     dshSkipped = res.skipped
     errors.push(...res.errors)
-  } else {
-    const res = syncDshSessionsFromDisk(store, {
-      spaceCwdMatcher: cwd => resolveSpaceForCwd(settings, cwd).id === space.id,
-      ...(signal !== undefined ? { signal } : {}),
-    })
-    dshIngested = res.ingested
-    dshSkipped = res.skipped
-    errors.push(...res.errors)
+  } catch (error) {
+    errors.push(`dsh: ${String(error)}`)
   }
-
-  const externalResults: ScriptRunResult[] = []
-  for (const source of store.listSources()) {
-    if (!source.enabled) continue
-    if (signal?.aborted) break
-    const res = await runRegisteredSourceScript(source, spaceDir, store, {
-      ...(signal !== undefined ? { signal } : {}),
-    })
-    externalResults.push(res)
-    if (res.error) errors.push(`${source.name}: ${res.error}`)
-  }
+  await Promise.all(workers)
+  for (const res of externalResults) if (res.error) errors.push(`${res.source}: ${res.error}`)
 
   const externalIngested = externalResults.reduce((sum, r) => sum + r.ingested, 0)
   return {
