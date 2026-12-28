@@ -214,14 +214,13 @@ export const exportDialogueOutputSchema = z.object({
 })
 
 export const SUPERVISOR_TEXT_LIMIT = 4000
-export const SUPERVISOR_AUTO_LIMIT = 6
 
 export const supervisorInputSchema = z.object({
   sessionId: z.string().min(1).max(512),
-  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'tab']),
+  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'tab', 'draft', 'send', 'clear', 'resume']),
+  drafting: z.boolean().optional(),
   suggestionAt: z.number().int().positive().optional(),
   auto: z.boolean().optional(),
-  limit: z.number().int().min(1).max(SUPERVISOR_AUTO_LIMIT).optional(),
   web: z.boolean().optional(),
   text: z.string().max(SUPERVISOR_TEXT_LIMIT).optional(),
 })
@@ -230,8 +229,14 @@ export const supervisorViewSchema = z.object({
   enabled: z.boolean(),
   busy: z.boolean(),
   auto: z.boolean(),
+  standby: z.boolean(),
+  quotaPause: z.enum(['main', 'observer']).nullable(),
+  retryAt: z.number(),
+  waitingForUser: z.string(),
+  drafting: z.boolean(),
+  timeline: z.array(z.object({ kind: z.string(), text: z.string(), at: z.number() })),
   sent: z.number().int().nonnegative(),
-  limit: z.number().int().positive(),
+  replying: z.boolean(),
   canAsk: z.boolean(),
   web: z.boolean(),
   research: z.string(),

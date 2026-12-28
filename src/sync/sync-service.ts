@@ -20,13 +20,16 @@ export async function syncSpaceDialogues(options: {
   space: MemorySpaceConfig
   spaceDir: string
   store: MemorySqliteStore
+  /** Omit for a full refresh; an explicit name selects exactly one source. */
+  harness?: string
   sessionQuery?: SessionQueryLike
   signal?: AbortSignal
 }): Promise<SpaceSyncSummary> {
-  const { settings, space, spaceDir, store, sessionQuery, signal } = options
+  const { settings, space, spaceDir, store, harness, sessionQuery, signal } = options
   const errors: string[] = []
-  // Only the extractors run in parallel. Their results are ingested synchronously on the host.
-  const sources = store.listSources().filter(s => s.enabled)
+  // Extractors run in parallel; SQLite batches are committed synchronously on the host.
+  const sources = harness === 'dsh' || signal?.aborted ? []
+    : store.listSources().filter(s => s.enabled && (harness === undefined || s.name === harness))
   const externalResults: ScriptRunResult[] = []
   let next = 0
   async function extract() {
@@ -41,23 +44,28 @@ export async function syncSpaceDialogues(options: {
     }
   }
   const workers = Array.from({ length: Math.min(sources.length, 6) }, extract)
-  const nativeOptions = {
-    spaceCwdMatcher: (cwd: string | undefined) => resolveSpaceForCwd(settings, cwd).id === space.id,
-    ...(signal ? { signal } : {}),
-  }
   let dshIngested = 0
   let dshSkipped = 0
-  try {
-    const res = sessionQuery ? await syncDshSessions(sessionQuery, store, nativeOptions)
-      : syncDshSessionsFromDisk(store, nativeOptions)
-    dshIngested = res.ingested
-    dshSkipped = res.skipped
-    errors.push(...res.errors)
-  } catch (error) {
-    errors.push(`dsh: ${String(error)}`)
+  if (!signal?.aborted && (harness === undefined || harness === 'dsh')) {
+    const nativeOptions = {
+      spaceCwdMatcher: (cwd: string | undefined) => resolveSpaceForCwd(settings, cwd).id === space.id,
+      ...(signal ? { signal } : {}),
+    }
+    try {
+      const res = sessionQuery ? await syncDshSessions(sessionQuery, store, nativeOptions)
+        : syncDshSessionsFromDisk(store, nativeOptions)
+      dshIngested = res.ingested
+      dshSkipped = res.skipped
+      errors.push(...res.errors)
+    } catch (error) {
+      errors.push(`dsh: ${String(error)}`)
+    }
   }
   await Promise.all(workers)
   for (const res of externalResults) if (res.error) errors.push(`${res.source}: ${res.error}`)
+  if (!signal?.aborted) {
+    try { store.ensureProvenanceIndex() } catch {}
+  }
 
   const externalIngested = externalResults.reduce((sum, r) => sum + r.ingested, 0)
   return {

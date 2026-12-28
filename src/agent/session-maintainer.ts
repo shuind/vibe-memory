@@ -25,7 +25,7 @@ import type { MaintainerRole, SpacePaths } from '../storage/space-fs.ts'
 import { captureSpaceSnapshotFiles, ensureSpaceLayout, maintainerLayout } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
-import { buildMaintainerTools } from './maintainer-tools.ts'
+import { buildMaintainerTools, scopeSupervisorStudy } from './maintainer-tools.ts'
 import { buildMaintainerGuides } from './prompt.ts'
 
 export const maintainerSessionKey = (role: MaintainerRole): string => `maintainer_session_id:${role}`
@@ -154,14 +154,17 @@ export class DshSessionMaintainer implements MaintainerDriver {
       throw new Error('本空间已有维护任务在运行，请稍后再试。')
     }
     this.running = true
+    let endStudy: (() => void) | undefined
     try {
       this.ensureGuide()
       const agent = await this.ensureLiveAgent(request.signal)
       const sessionId = String(agent.id)
       // Never interrupt the user chatting with this maintainer in the sidebar.
-      if (request.skipIfQueued === true) {
-        const pendingNextTurn = Array.isArray(agent.inbox?.nextTurn) ? agent.inbox.nextTurn.length : 0
-        if (agent.status === 'running' || pendingNextTurn > 0) return { sessionId, reply: '', skipped: true }
+      if (request.skipIfQueued || this.role === 'supervisor') {
+        if (agent.status === 'running' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length) {
+          if (request.skipIfQueued) return { sessionId, reply: '', skipped: true }
+          throw new Error('监督维护会话正在交流，请空闲后再研究。')
+        }
       }
       if (request.snapshotReason) {
         this.store.saveSnapshot(request.snapshotReason, captureSpaceSnapshotFiles(this.paths))
@@ -172,6 +175,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
         content: [{ type: 'text', text: request.prompt }],
         source: { kind: 'user' },
       })
+      if (this.role === 'supervisor') endStudy = scopeSupervisorStudy(agent, this.paths)
       if (typeof agent.followup === 'function') {
         agent.followup(message)
       } else if (typeof agent.send === 'function') {
@@ -187,6 +191,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
       const reply = await extractLatestAssistantReply(agent, startSeq)
       return { sessionId, reply }
     } finally {
+      endStudy?.()
       this.reviewLimits = undefined
       this.running = false
       lock.close()

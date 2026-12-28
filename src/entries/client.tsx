@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { applyMemoryClient } from '../client/index.tsx'
 
-export const inject = ['slots', 'locale', 'remote']
+export const inject = ['slots', 'locale', 'remote', 'sidebarRight', 'sidebarRightTabs']
 
 export function apply(ctx: Context): void {
   applyMemoryClient(ctx)

@@ -1,10 +1,13 @@
 /** Minimal dedicated tools mounted ONLY inside the Maintenance Agent's own DSH Session. */
+import fs from 'node:fs'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { runBlindExam } from './blind-exam.ts'
 import type { BriefTarget, MaintainerRole, SpacePaths } from '../storage/space-fs.ts'
 import {
+  atomicWriteText,
   briefFileLabel,
   captureSpaceSnapshotFiles,
   MemoryBudgetError,
@@ -14,6 +17,61 @@ import {
 import { formatDialogueRead, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import { runRegisteredSourceScript } from '../sync/script-runner.ts'
+
+const studyReaders = new Set(['read', 'inspect', 'glob', 'grep', 'read_image', 'activate_tools'])
+const studyActions = new Set(['list', 'search', 'read', 'observations', 'picks'])
+
+/** A study uses the live maintainer, but has no general writer, command interpreter or exam access. */
+export function scopeSupervisorStudy(agent: Agent, paths: SpacePaths): () => void {
+  const tools = agent.ctx.get('tools')
+  if (!tools) throw new Error('监督研究需要 DSH 工具服务。')
+  const questions = defineTool({
+    name: 'memory_questions',
+    description: '不传参数读取 ./QUESTIONS.md；传 content 保存完整 Markdown，保留其他待核问题。',
+    parameters: { content: { type: 'string', description: '完整 QUESTIONS.md，按 ## 标题分节。' } },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    async execute({ content }) {
+      const file = paths.questionsFile
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+      if (stat && (!stat.isFile() || stat.size > 128 * 1024)) throw new Error('QUESTIONS.md 不是普通文件或过大。')
+      if (content === undefined) return stat ? fs.readFileSync(file, 'utf8') : ''
+      if (Buffer.byteLength(content) > 128 * 1024) throw new Error('QUESTIONS.md 不得超过 128 KiB。')
+      atomicWriteText(file, content)
+      return '已保存 ./QUESTIONS.md。'
+    },
+  })
+  const effects = [tools.register(questions)]
+  const close = () => { for (const dispose of effects.splice(0).reverse()) dispose() }
+  try {
+    if (!tools.get(questions.name, agent) || !tools.get('memory_dialogues', agent)) {
+      // A hybrid root normally hides these two tools inside run_code. Mount a reversible,
+      // agent-local native view instead. Disposing setRoot() would leave a dead root in rc.1.
+      const dialogues = tools.getRegistration('memory_dialogues', agent)
+      if (!dialogues) throw new Error('监督研究需要 memory_dialogues。')
+      const direct = tools.getAll(agent).filter(t => studyReaders.has(t.name))
+      const entries = [...direct, dialogues, questions]
+      effects.push(tools.setHosts({
+        include: () => () => {},
+        register: () => { throw new Error('监督研究期间不新增工具。') },
+        get: (name, viewer) => viewer === agent ? entries.find(t => t.name === name) : undefined,
+        getAll: viewer => viewer === agent ? entries : [],
+      }))
+    }
+    effects.push(tools.guard(exec => {
+      if (exec.name === questions.name || studyReaders.has(exec.name)) return
+      if (exec.name === 'memory_dialogues' && studyActions.has((exec.arguments as { action: string }).action)) return
+      return '非当面监督研究只允许查证和通过 memory_questions 写 ./QUESTIONS.md。'
+    }))
+    // Release before a queued face-to-face turn starts, even if whenIdle() is still pending.
+    effects.push(agent.ctx.on('session/event', (session, event) => {
+      if (session.id === agent.id && event.type === 'turn/end') close()
+    }))
+    return close
+  } catch (err) {
+    close()
+    throw err
+  }
+}
 
 export interface MaintainerToolsDeps {
   readonly host?: Context

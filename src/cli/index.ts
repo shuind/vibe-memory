@@ -8,6 +8,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { manageSkills } from './install.ts'
+import { serveMcp } from './mcp.ts'
+import { timeBoundary } from '../storage/recall-query.ts'
+import type { DialogueFilters } from '../contracts/types.ts'
 import { buildMaintainerGuides } from '../agent/prompt.ts'
 import {
   loadStandaloneSettings,
@@ -33,6 +37,7 @@ import {
   type BriefTarget,
 } from '../storage/space-fs.ts'
 import {
+  dialogueLabel,
   executeLocalDeepRecall,
   formatLocalDeepRecall,
 } from '../storage/deep-recall.ts'
@@ -43,6 +48,7 @@ import {
 } from '../storage/library-index.ts'
 import {
   formatDialogueRead,
+  formatLocalStamp,
   formatPureDialogueText,
   formatRecentDialoguesWindow,
   MemorySqliteStore,
@@ -57,6 +63,7 @@ interface ParsedArgs {
 }
 
 const BOOLEAN_FLAGS = new Set([
+  'latest', 'dry-run', 'force', 'version', 'supervisor',
   'no-sync',
   'json',
   'all-recent',
@@ -65,6 +72,37 @@ const BOOLEAN_FLAGS = new Set([
   'path-only',
   'help',
 ])
+
+const FILTER_FLAGS = 'model provider exclude-session since until'
+const READ_FLAGS = 'offset tail max-chars maxChars'
+const COMMAND_FLAGS: Record<string, string> = {
+  'install': 'harness dry-run force', doctor: 'harness dry-run force', uninstall: 'harness dry-run force',
+  mcp: 'no-sync exclude-session', init: 'refresh-guide', spaces: '', rebuild: '',
+  recall: `recent all-recent no-sync ${FILTER_FLAGS}`,
+  deeprecall: `latest no-sync source-key sourceKey harness sort limit ${READ_FLAGS} ${FILTER_FLAGS}`,
+  'write-brief': 'file reason target supervisor',
+  'dialogues sync': 'harness', 'dialogues list': `harness sort unreviewed limit offset ${FILTER_FLAGS}`,
+  'dialogues search': `harness limit ${FILTER_FLAGS}`, 'dialogues read': READ_FLAGS,
+  'dialogues picks': 'limit', 'dialogues observations': 'unreviewed limit',
+  'dialogues mark-reviewed': 'pick-users through-turns throughTurns', 'dialogues export': 'path-only',
+  'sources list': '', 'sources register': 'command description', 'sources run': '',
+  'sources toggle': '', 'sources remove': '', 'snapshots list': 'limit', 'snapshots rollback': '',
+}
+
+function validateFlags({ positionals, flags }: ParsedArgs) {
+  const name = ['dialogues', 'sources', 'snapshots'].includes(positionals[0]!)
+    ? positionals.slice(0, 2).join(' ') : positionals[0]!
+  const allowed = new Set(`help json space cwd ${COMMAND_FLAGS[name] ?? ''}`.split(' '))
+  for (const [key, value] of flags) {
+    if (!allowed.has(key)) throw new Error(`Unknown option for ${name}: --${key}`)
+    if (BOOLEAN_FLAGS.has(key)) {
+      if (value !== true && !['true', 'false', '0', '1'].includes(String(value))) throw new Error(`Invalid boolean --${key}`)
+    } else if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing value: --${key}`)
+    if (key === 'sort' && value !== 'recent' && value !== 'longest') throw new Error('Expected --sort recent|longest')
+    if (['offset', 'limit', 'recent', 'tail', 'max-chars', 'maxChars'].includes(key)
+      && (!Number.isSafeInteger(Number(value)) || Number(value) < 0)) throw new Error(`Invalid number: --${key}`)
+  }
+}
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = []
@@ -86,7 +124,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
         } else {
           const next = argv[i + 1]
           if (next !== undefined && !next.startsWith('--')) {
-            flags.set(key, next)
+            flags.set(key, key === 'exclude-session' && flags.has(key) ? `${flags.get(key)},${next}` : next)
             i++
           } else {
             flags.set(key, true)
@@ -117,6 +155,30 @@ function flagBool(flags: Map<string, string | boolean>, key: string): boolean {
   return v === true || v === 'true' || v === '1'
 }
 
+/** Never infer self from the newest row. IDs are qualified by the harness to
+ * avoid masking an unrelated conversation (or the requested parent in a fork). */
+function dialogueFilters(flags: ParsedArgs['flags']): DialogueFilters {
+  const model = flagStr(flags, 'model'), provider = flagStr(flags, 'provider')
+  const from = flagStr(flags, 'since'), to = flagStr(flags, 'until')
+  const since = from ? timeBoundary(from) : undefined, until = to ? timeBoundary(to) : undefined
+  if (since !== undefined && until !== undefined && since >= until) throw new Error('since must precede until.')
+  const exclude = new Set<string>()
+  const env = process.env
+  for (const raw of [flagStr(flags, 'exclude-session'), env.VIBE_MEMORY_EXCLUDE_SESSION]) {
+    for (const key of raw?.split(',') ?? []) if (key.trim()) exclude.add(key.trim())
+  }
+  for (const [harness, id] of Object.entries({ dsh: env.DSH_SESSION_ID, codex: env.CODEX_THREAD_ID,
+    'claude-code': env.CLAUDE_CODE_SESSION_ID, antigravity: env.ANTIGRAVITY_CONVERSATION_ID,
+    pi: env.PI_SESSION_ID, gemini: env.GEMINI_SESSION_ID })) {
+    if (!id?.trim()) continue
+    exclude.add(`${harness}:${id.trim()}`)
+    if (harness === 'dsh') exclude.add(`dsh-supervisor:${id.trim()}`)
+  }
+  return { ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+    ...(since !== undefined ? { since } : {}), ...(until !== undefined ? { until } : {}),
+    ...(exclude.size ? { excludeSourceKeys: [...exclude] } : {}) }
+}
+
 async function readStdinText(): Promise<string> {
   if (process.stdin.isTTY) return ''
   const chunks: Buffer[] = []
@@ -131,9 +193,8 @@ function resolveSpaceTarget(flags: Map<string, string | boolean>) {
   const settings = loadStandaloneSettings()
   const explicitSpace = flagStr(flags, 'space')
   const cwd = flagStr(flags, 'cwd') ?? process.cwd()
-  const space = explicitSpace
-    ? (settings.spaces.find(s => s.id === explicitSpace) ?? resolveSpaceForCwd(settings, cwd))
-    : resolveSpaceForCwd(settings, cwd)
+  const space = explicitSpace ? settings.spaces.find(s => s.id === explicitSpace) : resolveSpaceForCwd(settings, cwd)
+  if (!space) throw new Error(`Unknown space: ${explicitSpace}`)
   const paths = resolveSpacePaths(settings, space)
   return { settings, space, paths }
 }
@@ -148,9 +209,11 @@ async function maybeQuickSync(
   spaceDir: string,
   store: MemorySqliteStore,
   skip: boolean,
+  harness?: string,
 ): Promise<void> {
   if (skip) return
-  const lastQuick = Number(store.getKv(KV_LAST_QUICK_SYNC_AT) ?? 0) || 0
+  const key = harness ? `${KV_LAST_QUICK_SYNC_AT}:${harness}` : KV_LAST_QUICK_SYNC_AT
+  const lastQuick = Math.max(Number(store.getKv(KV_LAST_QUICK_SYNC_AT)) || 0, harness ? Number(store.getKv(key)) || 0 : 0)
   if (Date.now() - lastQuick < CLI_QUICK_SYNC_COOLDOWN_MS) return
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), CLI_QUICK_SYNC_TIMEOUT_MS)
@@ -160,9 +223,10 @@ async function maybeQuickSync(
       space,
       spaceDir,
       store,
+      ...(harness ? { harness } : {}),
       signal: ac.signal,
     })
-    if (!ac.signal.aborted && !result.errors.length) store.setKv(KV_LAST_QUICK_SYNC_AT, String(Date.now()))
+    if (!ac.signal.aborted && !result.errors.length) store.setKv(key, String(Date.now()))
   } catch {
     // Non-fatal: recall/deeprecall must still return local memory cleanly.
   } finally {
@@ -175,6 +239,11 @@ function printHelp(): void {
     'vibe-memory — Cross-harness Vibe Memory CLI (Node 24 sqlite + zstd)',
     '',
     'User commands:',
+    '  vibe-memory install|uninstall|doctor [--harness <name>] [--dry-run] [--json]',
+    '  vibe-memory mcp [--space <id>] [--cwd <dir>] [--no-sync]  (local stdio: recall & deeprecall only)',
+    '  vibe-memory deeprecall --model gpt --latest --tail 8   (last matching dialogue, across workspaces)',
+    '  Filters for recall, deeprecall and dialogues list/search: --model <substring> --provider <substring>',
+    '    --since <date> --until <exclusive date> --exclude-session <sourceKey|sessionId>[,...]',
     '  vibe-memory recall [--cwd <dir>] [--space <id>] [--recent 3] [--all-recent] [--no-sync] [--json]',
     '  vibe-memory deeprecall [query...] [--source-key <key|prefix>] [--harness <name>] [--sort recent|longest] [--cwd <dir>] [--space <id>] [--limit <n>] [--offset <n>] [--tail <n>] [--max-chars <n>] [--no-sync] [--json]',
     '',
@@ -183,7 +252,7 @@ function printHelp(): void {
     '  vibe-memory rebuild [--space <id>] [--json]',
     '  vibe-memory spaces [--json]',
     '  vibe-memory write-brief [--space <id>] [--target memory|supervisor] [--file <path>] [--reason "..."]   (reads --file or stdin)',
-    '  vibe-memory dialogues sync [--space <id>] [--json]',
+    '  vibe-memory dialogues sync [--space <id>] [--harness <name>] [--json]',
     '  vibe-memory dialogues list [--space <id>] [--harness <name>] [--unreviewed] [--sort recent|longest] [--limit 30] [--offset 0] [--json]',
     '  vibe-memory dialogues search <query...> [--space <id>] [--harness <name>] [--limit 20] [--json]',
     '  vibe-memory dialogues observations [--space <id>] [--unreviewed] [--limit 10]',
@@ -203,14 +272,40 @@ function printHelp(): void {
   ].join('\n'))
 }
 
+const pkgRoot = path.dirname(fileURLToPath(import.meta.resolve('@shuind/vibe-memory/package.json')))
+const skillPath = path.join(pkgRoot, 'skills', 'vibe-memory', 'SKILL.md')
+
 export async function runCli(argv: readonly string[]): Promise<number> {
   const { positionals, flags } = parseArgs(argv)
   const cmd = positionals[0]
   const asJson = flagBool(flags, 'json')
 
+  if (cmd === 'mcp' || cmd === '-v' || flagBool(flags, 'version')) {
+    const version = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8')).version as string
+    if (cmd !== 'mcp') { process.stdout.write(`${version}\n`); return 0 }
+    if (!flagBool(flags, 'help')) {
+      validateFlags({ flags, positionals })
+      await serveMcp(version, (name, args, query) => {
+        const options = new Map(flags)
+        for (const [key, value] of args) {
+          if (key === 'exclude-session' && flags.has(key)) options.set(key, `${flags.get(key)},${value}`)
+          else if (key !== 'cwd' || !flags.has(key)) options.set(key, value)
+        }
+        return runQuery(name, options, query, false, 'tool')
+      })
+      return 0
+    }
+  }
+
   if (!cmd || cmd === 'help' || cmd === '-h' || flagBool(flags, 'help')) {
     printHelp()
     return 0
+  }
+  validateFlags({ flags, positionals })
+  if (cmd === 'install' || cmd === 'uninstall' || cmd === 'doctor') {
+    const harness = flagStr(flags, 'harness')
+    return manageSkills(cmd, { skillPath, ...(harness ? { harness } : {}), json: asJson,
+      dryRun: flagBool(flags, 'dry-run'), force: flagBool(flags, 'force') })
   }
 
   if (cmd === 'spaces') {
@@ -271,8 +366,6 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       }
       initialized.push({ id: space.id, rootDir: paths.rootDir, guides: results })
     }
-    const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-    const skillPath = path.join(pkgRoot, 'skills', 'vibe-memory', 'SKILL.md')
     if (asJson) {
       process.stdout.write(`${JSON.stringify({ configPath: resolveSharedConfigPath(), createdConfig, initialized, skillPath }, null, 2)}\n`)
     } else {
@@ -285,13 +378,24 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         }
       }
       if (fs.existsSync(skillPath)) {
-        process.stdout.write(`User Skill: ${skillPath}\n`)
+        process.stdout.write(`User Skill: ${skillPath}\nRun vibe-memory install --dry-run to preview harness integration.\n`)
       }
     }
     return 0
   }
 
+  if (cmd === 'recall' || cmd === 'deeprecall') {
+    const text = await runQuery(cmd, flags, positionals.slice(1).join(' ').trim(), asJson)
+    process.stdout.write(`${text}\n`)
+    return 0
+  }
+  return maintenance(cmd, { flags, positionals }, asJson)
+}
+
+/** Shared text/JSON query path. MCP cannot reach CLI maintenance commands. */
+async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags'], query: string, asJson: boolean, surface: 'cli' | 'tool' = 'cli'): Promise<string> {
   const { settings, space, paths } = resolveSpaceTarget(flags)
+  const filters = dialogueFilters(flags)
 
   if (cmd === 'recall') {
     const memory = readMemoryText(paths)
@@ -310,6 +414,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       try {
         await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
         recentDialogues = store.listRecentWindow({
+          ...filters,
           limit: recentLimit,
           ...(!allRecent ? { cwdFilter: cwd } : {}),
         })
@@ -332,28 +437,23 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       archiveDir: paths.archiveDir,
       recentDialogues,
     }
-    if (asJson) {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
-    } else {
-      const libraryBlock = formatLibraryRecallBlocks(libraryEntries, memory)
-      const recentBlock = formatRecentDialoguesWindow(recentDialogues, { scoped: !allRecent })
-      const tailBlocks = [libraryBlock, recentBlock].filter(Boolean)
-      process.stdout.write([
-        `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
-        `MEMORY.md: ${paths.memoryFile}`,
-        formatLibraryLocation(paths.libraryDir, libraryEntries.length, libraryFileCount),
-        `archive/: ${paths.archiveDir}`,
-        '',
-        memory.trim().length > 0 ? memory.trim() : '(MEMORY.md is currently empty.)',
-        ...(tailBlocks.length > 0 ? ['', tailBlocks.join('\n\n')] : []),
-        '',
-      ].join('\n'))
-    }
-    return 0
+    if (asJson) return JSON.stringify(payload, null, 2)
+    const blocks = [formatLibraryRecallBlocks(libraryEntries, memory),
+      formatRecentDialoguesWindow(recentDialogues, { scoped: !allRecent })].filter(Boolean)
+    return [
+      `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
+      `MEMORY.md: ${paths.memoryFile}`,
+      formatLibraryLocation(paths.libraryDir, libraryEntries.length, libraryFileCount),
+      `archive/: ${paths.archiveDir}`,
+      '',
+      memory.trim().length > 0 ? memory.trim() : '(MEMORY.md is currently empty.)',
+      ...(blocks.length ? ['', blocks.join('\n\n')] : []),
+      ...(!allRecent && recentLimit > 0 ? [surface === 'cli' ? 'Other workspaces: recall --all-recent or deeprecall --latest --tail 8.'
+        : 'Other workspaces: recall({allRecent:true}) or deeprecall({latest:true,tail:8}).'] : []),
+    ].join('\n')
   }
 
-  if (cmd === 'deeprecall') {
-    const query = positionals.slice(1).join(' ').trim()
+  {
     const sourceKey = flagStr(flags, 'source-key') ?? flagStr(flags, 'sourceKey')
     const harness = flagStr(flags, 'harness')
     const sortFlag = flagStr(flags, 'sort')
@@ -373,9 +473,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       : undefined
     try {
       if (store !== undefined) {
-        await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
+        // An indexed explicit key needs no scan of unrelated histories. A missing
+        // key (or a discovery request) still gets a bounded refresh.
+        const indexed = sourceKey && store.resolveDialogue(sourceKey).status === 'found'
+        if (!indexed) await maybeQuickSync(settings, space, paths.rootDir, store, noSync, harness)
       }
       const result = executeLocalDeepRecall({
+        ...filters, latest: flagBool(flags, 'latest'),
         spaceId: space.id,
         spaceLabel: space.label,
         paths,
@@ -397,16 +501,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           ...(memory !== undefined ? { memory } : {}),
           nextStepHint: `Open matched sections under ${paths.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${space.id}\` to read verbatim turns.`,
         }
-        process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
-      } else {
-        process.stdout.write(`${formatLocalDeepRecall(result, { cwd, surface: 'cli' })}\n`)
+        return JSON.stringify(payload, null, 2)
       }
+      return formatLocalDeepRecall(result, { cwd, surface })
     } finally {
       store?.close()
     }
-    return 0
   }
+}
 
+async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJson: boolean): Promise<number> {
+  const { settings, space, paths } = resolveSpaceTarget(flags)
   if (cmd === 'write-brief') {
     ensureSpaceLayout(paths)
     const targetFlag = flagStr(flags, 'target')
@@ -470,7 +575,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         return 0
       }
       if (sub === 'sync') {
+        const harness = flagStr(flags, 'harness')
         const summary = await syncSpaceDialogues({
+          ...(harness ? { harness } : {}),
           settings,
           space,
           spaceDir: paths.rootDir,
@@ -488,6 +595,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const limit = flagNum(flags, 'limit') ?? 30
         const offset = flagNum(flags, 'offset') ?? 0
         const items = store.listDialogues({
+          ...dialogueFilters(flags),
           ...(harness !== undefined ? { harness } : {}),
           ...(onlyUnreviewed ? { onlyUnreviewed: true } : {}),
           sort,
@@ -498,9 +606,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           process.stdout.write(`${JSON.stringify({ count: items.length, sort, items }, null, 2)}\n`)
         } else {
           for (const d of items) {
-            const date = new Date(d.updatedAt).toISOString().slice(0, 16).replace('T', ' ')
+            const date = formatLocalStamp(d.updatedAt)
             const mark = d.reviewedAt === null ? '[new]' : '[ok] '
-            process.stdout.write(`${mark} ${d.sourceKey} | [${d.harness}] ${d.title} (${d.turnCount} turns, reviewedTurns=${d.reviewedTurns}, new offset=${d.reviewedTurns}, ${date}${d.cwd ? `, cwd=${d.cwd}` : ''})\n`)
+            process.stdout.write(`${mark} ${d.sourceKey} | [${dialogueLabel(d)}] ${d.title} (${d.turnCount} turns, reviewedTurns=${d.reviewedTurns}, new offset=${d.reviewedTurns}, ${date}${d.cwd ? `, cwd=${d.cwd}` : ''})\n`)
           }
         }
         return 0
@@ -511,6 +619,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const harness = flagStr(flags, 'harness')
         const limit = flagNum(flags, 'limit') ?? 20
         const hits = store.searchDialogues(query, {
+          ...dialogueFilters(flags),
           ...(harness !== undefined ? { harness } : {}),
           limit,
         })
@@ -518,8 +627,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           process.stdout.write(`${JSON.stringify({ count: hits.length, hits }, null, 2)}\n`)
         } else {
           for (const h of hits) {
-            const date = new Date(h.updatedAt).toISOString().slice(0, 16).replace('T', ' ')
-            process.stdout.write(`${h.sourceKey} | [${h.harness}] ${h.title} (${h.turnCount} turns, ${date})\n`)
+            const date = formatLocalStamp(h.updatedAt)
+            process.stdout.write(`${h.sourceKey} | [${dialogueLabel(h)}] ${h.title} (${h.turnCount} turns, ${date})\n`)
             if (h.snippet && h.snippet !== h.title) process.stdout.write(`  ${h.snippet}\n`)
           }
         }
@@ -696,7 +805,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           process.stdout.write(`${JSON.stringify({ snapshots: items }, null, 2)}\n`)
         } else {
           for (const s of items) {
-            const date = new Date(s.createdAt).toISOString().slice(0, 16).replace('T', ' ')
+            const date = formatLocalStamp(s.createdAt)
             process.stdout.write(`#${s.id} | ${date} | ${s.reason} (${s.files.length} files, ${s.compressedBytes} B)\n`)
           }
         }

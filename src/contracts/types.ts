@@ -2,11 +2,64 @@
 
 export type TabAdoption = 'tab' | 'tab-edited'
 
+export interface DialogueModel {
+  readonly model: string
+  readonly provider?: string
+}
+
+export interface DialogueQuote {
+  /** Matched local dialogue sourceKey when pasted text came from an indexed assistant turn. */
+  readonly sourceKey?: string
+  /** 0-based turn index in the source dialogue. */
+  readonly turn?: number
+  /** Deterministic external wrapper label when not matched locally (e.g. 'chatgpt', 'agent-log'). */
+  readonly external?: string
+  /** Character count of the quoted block. */
+  readonly chars: number
+  /** Fraction of the user turn occupied by quoted content (0..1). */
+  readonly ratio: number
+  /** 0-based inclusive [startLine, endLine] range inside turn.text suitable for display folding. */
+  readonly lineRange?: readonly [number, number]
+}
+
+export interface DialogueReference {
+  readonly sourceKey: string
+  readonly title?: string
+  readonly turn?: number
+}
+
+export interface DialogueLink {
+  readonly sourceKey: string
+  readonly direction: 'incoming' | 'outgoing'
+  readonly kind: 'quote' | 'reference' | 'continuation'
+  readonly hops: 1 | 2
+  readonly viaSourceKey?: string
+  readonly fromTurn?: number
+  readonly toTurn?: number
+  readonly chars?: number
+  readonly harness: string
+  readonly title: string
+  readonly updatedAt: number
+  readonly lastModel?: DialogueModel
+}
+
+/** Bounds apply to the dialogue's updatedAt in milliseconds: [since, until). */
+export interface DialogueFilters {
+  model?: string
+  provider?: string
+  excludeSourceKeys?: readonly string[]
+  since?: number
+  until?: number
+}
+
 export interface DialogueTurn {
   readonly role: 'user' | 'assistant' | 'supervisor'
   readonly text: string
+  readonly model?: DialogueModel
   /** The user sent this message, but the supervisor supplied its initial wording. */
   readonly adoption?: TabAdoption
+  /** Detected pasted model output inside a user turn (in-DB match or known external wrapper). */
+  readonly quoted?: DialogueQuote
   readonly timestamp?: number
 }
 
@@ -19,6 +72,10 @@ export interface PureDialogueDocument {
   readonly rawPath?: string
   readonly startedAt?: number
   readonly updatedAt: number
+  readonly lastModel?: DialogueModel
+  readonly models?: readonly DialogueModel[]
+  /** Explicit cross-conversation references emitted by an extractor (e.g. Antigravity @[conversation]). */
+  readonly references?: readonly DialogueReference[]
   readonly turns: readonly DialogueTurn[]
 }
 
@@ -31,6 +88,8 @@ export interface StoredDialogueMeta {
   readonly rawPath: string
   readonly startedAt: number
   readonly updatedAt: number
+  readonly lastModel?: DialogueModel
+  readonly models?: readonly DialogueModel[]
   readonly turnCount: number
   readonly rawChars: number
   readonly compressedBytes: number

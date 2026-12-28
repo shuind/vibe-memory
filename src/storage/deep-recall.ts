@@ -6,7 +6,8 @@
  * - Search mode (`query`): search curated `library/` + `archive/` sections first, then ranked cross-harness pure dialogues.
  * - List mode (neither): show `library/` L0/L1 overview + browsable cross-harness pure dialogues (`recent` or `longest`, optional `harness`).
  */
-import type { StoredDialogueMeta } from '../contracts/types.ts'
+import type { DialogueFilters, DialogueLink, DialogueModel, StoredDialogueMeta } from '../contracts/types.ts'
+import { recentModelQuery } from './recall-query.ts'
 import {
   formatLibraryLocation,
   formatLibraryRecallBlocks,
@@ -18,6 +19,8 @@ import {
 import type { SpacePaths } from './space-fs.ts'
 import {
   formatDialogueSlice,
+  formatDialogueModel,
+  formatLocalStamp,
   isSameWorkspaceCwd,
   type DialogueSearchHit,
   type MemorySqliteStore,
@@ -29,6 +32,8 @@ export interface DeepRecallDialogueRead {
   readonly sourceKey?: string
   readonly harness?: string
   readonly sessionId?: string
+  readonly lastModel?: DialogueModel
+  readonly models?: readonly DialogueModel[]
   readonly title?: string
   readonly cwd?: string
   readonly rawPath?: string
@@ -38,10 +43,12 @@ export interface DeepRecallDialogueRead {
   readonly endTurn?: number
   readonly truncated?: boolean
   readonly text?: string
+  readonly related?: readonly DialogueLink[]
   readonly matches?: readonly StoredDialogueMeta[]
 }
 
-export interface LocalDeepRecallInput {
+export interface LocalDeepRecallInput extends DialogueFilters {
+  readonly latest?: boolean
   readonly spaceId: string
   readonly spaceLabel: string
   readonly paths: SpacePaths
@@ -58,6 +65,9 @@ export interface LocalDeepRecallInput {
 }
 
 export interface LocalDeepRecallResult {
+  readonly latest?: boolean
+  readonly model?: string
+  readonly provider?: string
   readonly space: string
   readonly label: string
   readonly mode: 'read' | 'search' | 'list'
@@ -77,9 +87,8 @@ export interface LocalDeepRecallResult {
   readonly dialogueRead?: DeepRecallDialogueRead
 }
 
-function formatIsoStamp(ms: number): string {
-  if (!ms) return ''
-  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ')
+export function dialogueLabel(meta: Pick<StoredDialogueMeta, 'harness' | 'lastModel'>): string {
+  return meta.lastModel ? `${meta.harness} · ${meta.lastModel.model}` : meta.harness
 }
 
 function compactCwdLabel(raw: string): string {
@@ -91,9 +100,26 @@ function compactCwdLabel(raw: string): string {
 }
 
 export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRecallResult {
-  const sourceKey = input.sourceKey?.trim() || undefined
-  const query = input.query?.trim() || undefined
+  const explicitKey = input.sourceKey?.trim() || undefined
+  const shorthand = !explicitKey && !input.model ? recentModelQuery(input.query) : undefined
+  const query = shorthand ? undefined : input.query?.trim() || undefined
   const harness = input.harness?.trim() || undefined
+  const model = shorthand ?? input.model?.trim()
+  const provider = input.provider?.trim()
+  const latest = !!input.latest || !!shorthand
+  if (latest && (explicitKey || input.sort === 'longest')) throw new Error('latest cannot be combined with sourceKey or longest.')
+  if (input.since !== undefined && input.until !== undefined && input.since >= input.until) throw new Error('since must precede until.')
+  const filters = {
+    ...(harness ? { harness } : {}),
+    ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+    ...(input.since !== undefined ? { since: input.since } : {}),
+    ...(input.until !== undefined ? { until: input.until } : {}),
+    ...(input.excludeSourceKeys?.length ? { excludeSourceKeys: input.excludeSourceKeys } : {}),
+  }
+  // An explicit key is always an audit read, even if the caller is excluded from discovery.
+  const sourceKey = latest ? input.store?.searchDialogues(query ?? '', {
+    ...filters, latest: true, limit: 1, deepRecallCwd: '',
+  })[0]?.sourceKey : explicitKey
   const sort: 'recent' | 'longest' = input.sort === 'longest' ? 'longest' : 'recent'
   const limit = Math.max(1, Math.min(Math.floor(input.limit ?? 12), 100))
   const offset = Math.max(0, Math.floor(input.offset ?? 0))
@@ -104,6 +130,7 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
     query: query ?? null,
     sourceKey: sourceKey ?? null,
     harness: harness ?? null,
+    ...(latest ? { latest } : {}), ...(model ? { model } : {}), ...(provider ? { provider } : {}),
     sort,
     rootDir: input.paths.rootDir,
     memoryFile: input.paths.memoryFile,
@@ -112,8 +139,9 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
   }
 
   // Mode 1: Direct verbatim dialogue read (exact sourceKey, sessionId, or unique prefix).
-  if (sourceKey !== undefined) {
-    const resolved = input.store !== undefined
+  if (sourceKey !== undefined || latest) {
+    const requestedKey = sourceKey ?? [harness, provider, model, query].filter(Boolean).join(' · ')
+    const resolved = input.store !== undefined && sourceKey !== undefined
       ? input.store.resolveDialogue(sourceKey)
       : { status: 'not_found' as const }
 
@@ -122,14 +150,18 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
       const dlg = resolved.dialogue
       const slice = formatDialogueSlice(dlg.turns, {
         ...(input.offset !== undefined ? { offset: input.offset } : {}),
-        ...(input.tail !== undefined ? { tail: input.tail } : {}),
+        ...(input.tail !== undefined ? { tail: input.tail } : latest && input.offset === undefined ? { tail: 8 } : {}),
         maxChars: input.maxChars ?? 24_000,
+        collapseQuotes: input.offset === undefined,
       })
+      const related = input.store !== undefined ? input.store.relatedDialogues(dlg.sourceKey, 6) : []
       dialogueRead = {
         status: 'found',
-        requestedKey: sourceKey,
+        requestedKey,
         sourceKey: dlg.sourceKey,
         harness: dlg.harness,
+        ...(dlg.lastModel ? { lastModel: dlg.lastModel } : {}),
+        ...(dlg.models ? { models: dlg.models } : {}),
         sessionId: dlg.sessionId,
         title: dlg.title,
         cwd: dlg.cwd,
@@ -140,17 +172,18 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
         endTurn: slice.endTurn,
         truncated: slice.truncated,
         text: slice.text,
+        ...(related.length ? { related } : {}),
       }
     } else if (resolved.status === 'ambiguous') {
       dialogueRead = {
         status: 'ambiguous',
-        requestedKey: sourceKey,
+        requestedKey,
         matches: resolved.matches,
       }
     } else {
       dialogueRead = {
         status: 'not_found',
-        requestedKey: sourceKey,
+        requestedKey,
       }
     }
 
@@ -166,16 +199,34 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
     }
   }
 
+  const skipLibrary = Boolean(model || provider)
+
   // Mode 2: Ranked search over library/ + archive/ sections and cross-harness pure dialogues.
   if (query !== undefined) {
-    const { libraryFiles, libraryEntries, libraryFileCount, libraryHits } = readLibraryIndex(input.paths, {
-      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-      query,
-      limit: Math.min(limit, 10),
-    })
+    const library = skipLibrary
+      ? { libraryFiles: [] as string[], libraryEntries: [] as LibraryEntrySummary[], libraryFileCount: 0, libraryHits: [] as LibrarySearchHit[] }
+      : readLibraryIndex(input.paths, {
+          ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+          query,
+          limit: Math.min(limit, 10),
+        })
+    let libraryHits = library.libraryHits
+    if (!skipLibrary && input.store !== undefined && libraryHits.length > 0) {
+      const unreadCache = new Map<string, number>()
+      libraryHits = libraryHits.map(hit => {
+        if (!hit.mtimeMs || !hit.workspaces?.length) return hit
+        const cacheKey = `${hit.scope}/${hit.path}`
+        let count = unreadCache.get(cacheKey)
+        if (count === undefined) {
+          count = input.store!.countUnreadDialoguesAfter(hit.mtimeMs, hit.workspaces)
+          unreadCache.set(cacheKey, count)
+        }
+        return count > 0 ? { ...hit, staleUnreadCount: count } : hit
+      })
+    }
     const dialogueHits = input.store !== undefined
       ? input.store.searchDialogues(query, {
-          ...(harness !== undefined ? { harness } : {}),
+          ...filters,
           limit,
           deepRecallCwd: input.cwd ?? '',
         })
@@ -184,21 +235,23 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
     return {
       ...base,
       mode: 'search',
-      libraryFiles,
-      libraryFileCount,
-      libraryEntries,
+      libraryFiles: library.libraryFiles,
+      libraryFileCount: library.libraryFileCount,
+      libraryEntries: library.libraryEntries,
       libraryHits,
       dialogueHits,
     }
   }
 
   // Mode 3: Browse library L0/L1 overview + cross-harness pure dialogues.
-  const { libraryFiles, libraryEntries, libraryFileCount } = readLibraryIndex(input.paths, {
-    ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-  })
+  const library = skipLibrary
+    ? { libraryFiles: [] as string[], libraryEntries: [] as LibraryEntrySummary[], libraryFileCount: 0 }
+    : readLibraryIndex(input.paths, {
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      })
   const dialogueHits: DialogueSearchHit[] = input.store !== undefined
     ? input.store.listDialogues({
-        ...(harness !== undefined ? { harness } : {}),
+        ...filters,
         sort,
         limit,
         offset,
@@ -208,23 +261,43 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
   return {
     ...base,
     mode: 'list',
-    libraryFiles,
-    libraryFileCount,
-    libraryEntries,
+    libraryFiles: library.libraryFiles,
+    libraryFileCount: library.libraryFileCount,
+    libraryEntries: library.libraryEntries,
     libraryHits: [],
     dialogueHits,
   }
 }
 
 function formatDialogueHitLine(h: DialogueSearchHit, cwd: string | undefined, includeSnippet: boolean): string {
-  const date = formatIsoStamp(h.updatedAt)
+  const date = formatLocalStamp(h.updatedAt)
   const wsTag = cwd && isSameWorkspaceCwd(h.cwd, cwd) ? ' [same workspace]' : ''
   const dirLabel = compactCwdLabel(h.cwd)
   const dirPart = dirLabel ? `, ${dirLabel}` : ''
-  const head = `- ${h.sourceKey} | [${h.harness}]${wsTag} ${h.title} (${h.turnCount} turns, ${date}${dirPart})`
+  const head = `- ${h.sourceKey} | [${dialogueLabel(h)}]${wsTag} ${h.title} (${h.turnCount} turns, ${date}${dirPart})`
   if (!includeSnippet || !h.snippet || h.snippet === h.title) return head
   const turnTag = h.matchedTurn !== undefined ? `[turn #${h.matchedTurn + 1}, offset=${h.matchedTurn}] ` : ''
   return `${head}\n    ${turnTag}${h.snippet}`
+}
+
+function formatRelatedLinkLine(link: DialogueLink): string {
+  const stamp = formatLocalStamp(link.updatedAt)
+  const label = dialogueLabel(link)
+  let role: string
+  if (link.kind === 'continuation') {
+    const via = link.viaSourceKey
+      ? `经 ${link.viaSourceKey.replace(/^([^:]+:(?:session-)?[a-f0-9]{8})[a-f0-9-]+$/i, '$1')}`
+      : ''
+    role = via ? `后续（${via}）` : '后续'
+  } else if (link.direction === 'incoming') {
+    role = link.kind === 'reference' ? '后续引用' : '后续转贴'
+  } else {
+    const turnNote = link.fromTurn !== undefined ? `第 #${link.fromTurn + 1} 轮` : ''
+    role = link.kind === 'reference'
+      ? (turnNote ? `引用自（${turnNote}）` : '引用自')
+      : (turnNote ? `转贴自（${turnNote}）` : '转贴自')
+  }
+  return `  - ${role}: ${link.sourceKey} | [${label}] ${link.title} (${stamp})`
 }
 
 export function formatLocalDeepRecall(
@@ -238,6 +311,7 @@ export function formatLocalDeepRecall(
     const read = result.dialogueRead
     if (!read || read.status === 'not_found') {
       const requested = read?.requestedKey ?? result.sourceKey ?? ''
+      if (result.latest) return `No matching recent dialogue${requested ? ` for ${requested}` : ''}. Check filters or refresh the index; older sources may lack model metadata.`
       const retryHint = surface === 'tool'
         ? `Try deeprecall({ query: "${requested}" }) to search or deeprecall({}) to list dialogues.`
         : `Try \`vibe-memory deeprecall "${requested}" --space ${result.space}\` or \`vibe-memory deeprecall --space ${result.space}\`.`
@@ -256,7 +330,7 @@ export function formatLocalDeepRecall(
       return [
         `[Deep Recall · Ambiguous sourceKey "${read.requestedKey}" · ${result.label} (${result.space})]`,
         `Matched ${matches.length} dialogues:`,
-        ...matches.map(m => `- ${m.sourceKey} | [${m.harness}] ${m.title} (${m.turnCount} turns, ${formatIsoStamp(m.updatedAt)})`),
+        ...matches.map(m => `- ${m.sourceKey} | [${dialogueLabel(m)}] ${m.title} (${m.turnCount} turns, ${formatLocalStamp(m.updatedAt)})`),
         '',
         retryHint,
       ].join('\n')
@@ -272,29 +346,42 @@ export function formatLocalDeepRecall(
       `[Deep Recall · Dialogue · ${result.label} (${result.space})]`,
       `sourceKey: ${read.sourceKey}`,
       `harness: ${read.harness}`,
+      read.lastModel ? `lastModel: ${formatDialogueModel(read.lastModel)}` : '',
+      read.models && read.models.length > 1 ? `models: ${read.models.map(formatDialogueModel).join(', ')}` : '',
       `title: ${read.title}`,
       read.cwd ? `cwd: ${read.cwd}` : '',
       read.rawPath ? `rawPath: ${read.rawPath}` : '',
-      read.updatedAt ? `updatedAt: ${formatIsoStamp(read.updatedAt)}` : '',
+      read.updatedAt ? `updatedAt: ${formatLocalStamp(read.updatedAt)}` : '',
       `turns: ${rangeLabel}`,
+      ...(read.related?.length ? ['related:', ...read.related.map(formatRelatedLinkLine)] : []),
     ].filter(Boolean)
     return `${header.join('\n')}\n\n${read.text ?? ''}`
   }
 
+  const hideLibrary = Boolean(result.model || result.provider)
   const nextHint = surface === 'tool'
-    ? `Next: open matched files under ${result.rootDir} directly, or call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`
-    : `Next: open matched sections under ${result.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`
+    ? (hideLibrary
+        ? `Next: call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`
+        : `Next: open matched files under ${result.rootDir} directly, or call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`)
+    : (hideLibrary
+        ? `Next: run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`
+        : `Next: open matched sections under ${result.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`)
 
+  const filters = (['harness', 'model', 'provider'] as const).filter(k => result[k]).map(k => `${k}=${result[k]}`)
   if (result.mode === 'search') {
     const libraryHitsBlock = formatLibrarySearchHits(result.libraryHits)
-    const filterSuffix = result.harness ? ` | harness=${result.harness}` : ''
+    const filterSuffix = filters.length ? ` | ${filters.join(', ')}` : ''
     const lines = [
       `[Deep Recall · Search · ${result.label} (${result.space})]`,
       `Query: ${result.query}${filterSuffix}`,
-      formatLibraryLocation(result.libraryDir, result.libraryFileCount, result.libraryFileCount),
-      `archive/: ${result.archiveDir}`,
-      '',
-      libraryHitsBlock || '[Memory & Archive Matches (0)]',
+      ...(hideLibrary
+        ? []
+        : [
+            formatLibraryLocation(result.libraryDir, result.libraryFileCount, result.libraryFileCount),
+            `archive/: ${result.archiveDir}`,
+            '',
+            libraryHitsBlock || '[Memory & Archive Matches (0)]',
+          ]),
       '',
       `[Pure Dialogue Matches (${result.dialogueHits.length})]`,
       ...result.dialogueHits.map(h => formatDialogueHitLine(h, cwd, true)),
@@ -305,14 +392,17 @@ export function formatLocalDeepRecall(
   }
 
   // List mode
-  const libraryOverviewBlock = formatLibraryRecallBlocks(result.libraryEntries)
-  const filterParts = [`sort=${result.sort}`]
-  if (result.harness) filterParts.push(`harness=${result.harness}`)
+  const libraryOverviewBlock = hideLibrary ? '' : formatLibraryRecallBlocks(result.libraryEntries)
+  const filterParts = [`sort=${result.sort}`, ...filters]
   const lines = [
     `[Deep Recall · Browse · ${result.label} (${result.space})]`,
     `Filter: ${filterParts.join(', ')}`,
-    formatLibraryLocation(result.libraryDir, result.libraryEntries.length, result.libraryFileCount),
-    `archive/: ${result.archiveDir}`,
+    ...(hideLibrary
+      ? []
+      : [
+          formatLibraryLocation(result.libraryDir, result.libraryEntries.length, result.libraryFileCount),
+          `archive/: ${result.archiveDir}`,
+        ]),
   ]
   if (libraryOverviewBlock) {
     lines.push('', libraryOverviewBlock)

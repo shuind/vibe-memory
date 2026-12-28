@@ -4,7 +4,9 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { buildForkSeed, buildSessionHeader, checkSessionLog, SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
+import { restrictObserverTools, sdkHint } from './observer-tools.ts'
 
 /** Optional host service: the adapter owns transport affinity, never the DSH log or the fork's tool scope. */
 interface CodexForkHost {
@@ -22,12 +24,14 @@ export class ObserverAgent {
   private readonly parent: Agent
   private readonly seed: readonly SessionEvent[] | 'exam'
   private readonly active: () => boolean
+  private readonly web: boolean
 
-  constructor(ctx: Context, parent: Agent, active: () => boolean, seed: readonly SessionEvent[] | 'exam') {
+  constructor(ctx: Context, parent: Agent, active: () => boolean, seed: readonly SessionEvent[] | 'exam', web = false) {
     this.ctx = ctx
     this.parent = parent
     this.seed = seed
     this.active = active
+    this.web = web
   }
 
   run(prompt: string, signal: AbortSignal, progress?: (tool: string) => void): Promise<string> {
@@ -68,7 +72,7 @@ export class ObserverAgent {
       const log = checkSessionLog(id, header, seed, SessionLogOffset(events.length), 'snapshot')
       const data = new ArraySessionData(log, service)
       const handle = await agents.createFromData(data, {
-        mode: 'create', agentOptions: { ...route }, signal,
+        agentOptions: { ...route }, signal,
         setup: child => {
           if (blind) {
             // No preset, workspace, tool root, parent transcript, or access to current memory.
@@ -78,8 +82,9 @@ export class ObserverAgent {
               register: () => { throw new Error('盲测会话禁用工具。') } })
             tools.guard(() => '盲测会话禁用工具。')
           } else {
-            // Join the live preset generation, including the parent's native/PTC tool root.
+            // Keep the parent's native/PTC root and exact tool declarations for prefix reuse.
             presets?.composeFrom(child, parent.ctx)
+            restrictObserverTools(child, this.web)
           }
           child.on('agent/pre-step', async ({ agent }, next) => {
             const decision = await next()
@@ -87,7 +92,9 @@ export class ObserverAgent {
             return decision
           })
           child.on('session/event', (session, event) => {
-            if (session.id === id && event.type === 'tool/call') this.progress?.(event.data.name)
+            if (session.id === id && (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start')) {
+              this.progress?.(event.data.name)
+            }
           })
         },
       })
@@ -105,6 +112,10 @@ export class ObserverAgent {
         }
       }
       this.handle = handle
+      // A durable inbox splice in the inherited prefix is evidence, not work
+      // for the observer. Only discard pending items in the child's projection.
+      const { inbox } = handle.agent
+      for (const msg of [...inbox.nextStep, ...inbox.nextTurn]) inbox.remove(msg.id)
     }
     const { agent } = this.handle
     if (this.seed === 'exam' && this.steps > 0) throw new Error('每份考卷必须启用全新的子会话。')
@@ -119,7 +130,8 @@ export class ObserverAgent {
     signal.addEventListener('abort', cancel, { once: true })
     try {
       signal.throwIfAborted()
-      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] }))
+      const text = this.seed === 'exam' ? prompt : sdkHint(agent) + prompt
+      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
       await agent.whenIdle()
       signal.throwIfAborted()
       const events = await agent.session.readEvents(start)
@@ -128,7 +140,12 @@ export class ObserverAgent {
       const last = events.findLast(e => e.type === 'assistant/message')
       if (this.seed === 'exam' && this.steps > 1) throw new Error('盲测子会话不能调用工具。')
       if (this.steps > 8) throw new Error('本次已达 8 步，未取得完整判断。')
-      if (end?.data.reason.kind === 'error') throw new Error(`监督者请求失败：${end.data.reason.error.message}`)
+      if (end?.data.reason.kind === 'error') {
+        const { error } = end.data.reason
+        throw Object.assign(new Error(`监督者请求失败：${error.message}`), {
+          code: error.code, status: error.status, providerRetryAfterMs: error.providerRetryAfterMs,
+        })
+      }
       if (end?.data.reason.kind !== 'completed' || !last || last.data.turn !== end.data.turn)
         throw new Error(`监督者未完成这一轮：${end?.data.reason.kind ?? '缺少结束事件'}`)
       return extractTextBlocks(last.data.message.content)

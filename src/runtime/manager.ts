@@ -14,6 +14,7 @@ import { ObserverAgent } from '../agent/observer-model.ts'
 import { runBlindExam, showExam, type ExamReport } from '../agent/blind-exam.ts'
 import type { SupervisorInput, SupervisorView } from '../contracts/remote-schema.ts'
 import { emptyView, Supervisor } from './supervisor.ts'
+import { createSupervisorHost } from './supervisor-host.ts'
 import {
   DshSessionMaintainer,
   ensureSpaceWorkspaceRegistered,
@@ -58,6 +59,7 @@ import {
   type RecentDialogueWindowItem,
 } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
+import type { DialogueFilters } from '../contracts/types.ts'
 import { projectDshEventsToDialogue, syncSingleDshSession, type SessionQueryLike } from '../sync/dsh-dialogue.ts'
 import { syncSpaceDialogues, type SpaceSyncSummary } from '../sync/sync-service.ts'
 
@@ -80,18 +82,11 @@ export interface RecallResult {
     headings: string[]
   }>
   readonly archiveDir: string
-  readonly recentDialogues: Array<{
-    sourceKey: string
-    harness: string
-    title: string
-    cwd: string
-    updatedAt: number
-    turnCount: number
-    lastUserText: string
-  }>
+  readonly recentDialogues: RecentDialogueWindowItem[]
 }
 
-export interface DeepRecallOptions {
+export interface DeepRecallOptions extends DialogueFilters {
+  readonly latest?: boolean
   readonly cwd?: string
   readonly spaceId?: string
   readonly query?: string
@@ -335,24 +330,38 @@ export class MemoryRuntime {
     return this.observers.get(sessionId)
   }
 
-  stopObserver(sessionId: string): void {
-    this.observers.get(sessionId)?.stop()
+  stopObserver(sessionId: string, explicit = false): void {
+    void this.observers.get(sessionId)?.stop(explicit)
     this.observers.delete(sessionId)
+  }
+
+  restoreObserver(agent: Agent): void {
+    if (agent.session?.header.origin === 'subagent' || this.observers.has(agent.id)) return
+    // Reattach before the next turn, even when the right panel is collapsed.
+    void this.supervise({ sessionId: agent.id, action: 'read' }).catch(() => {})
   }
 
   async supervise(input: SupervisorInput): Promise<SupervisorView> {
     const { sessionId, action } = input
-    if (action === 'stop') this.stopObserver(sessionId)
+    if (action === 'stop') { this.stopObserver(sessionId, true); return emptyView() }
     const existing = this.observers.get(sessionId)
-    if (action === 'read' || action === 'stop') return existing?.snapshot() ?? emptyView()
-    if (existing?.snapshot().enabled) return action === 'start' ? existing.snapshot() : existing.act(input)
-    if (action !== 'start') throw new Error('请先开启当前会话的监督者。')
-    if (this.disposed || !this.getSettings().enabled) throw new Error('Vibe Memory 未启用。')
+    if (existing) return action === 'start' ? existing.snapshot() : existing.act(input)
+    if (this.disposed || !this.getSettings().enabled) {
+      if (action === 'read') return emptyView()
+      throw new Error('Vibe Memory 未启用。')
+    }
     const ctx = this.getHostCtx()
     const agent = ctx?.get('agents')?.get(sessionId as SessionId)
-    if (!ctx || !agent) throw new Error('请在已激活的会话中开启监督者。')
+    if (!ctx || !agent) {
+      if (action === 'read') return emptyView()
+      throw new Error('请在已激活的会话中开启监督者。')
+    }
     const { header } = agent.session
     const { handle, space, settings } = this.getHandle(undefined, header.cwd)
+    if (action !== 'start' && !handle.store.supervisorEnabled(sessionId)) {
+      if (action === 'read' || action === 'draft') return emptyView()
+      throw new Error('请先开启当前会话的监督者。')
+    }
     const isMaintainer = settings.spaces.some(s => {
       const known = this.handles.get(s.id)
       if (s.maintainerSessionId === sessionId) return true
@@ -376,8 +385,9 @@ export class MemoryRuntime {
         && ctx.get('agents')?.get(sessionId as SessionId) === agent
     }
     const watcher = new Supervisor({
-      parent: agent, paths: handle.paths, store: handle.store, active, web: input.web === true,
-      fork: events => new ObserverAgent(ctx, agent, active, events),
+      parent: agent, paths: handle.paths, store: handle.store, active, web: input.web,
+      host: createSupervisorHost(ctx, agent),
+      fork: (events, web) => new ObserverAgent(ctx, agent, active, events, web),
     })
     this.observers.set(sessionId, watcher)
     return watcher.act(input)
@@ -511,6 +521,13 @@ export class MemoryRuntime {
     const { handle, space } = this.getHandle(options.spaceId, options.cwd)
 
     const result = executeLocalDeepRecall({
+      ...(options.latest !== undefined ? { latest: options.latest } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.provider ? { provider: options.provider } : {}),
+      ...(options.since !== undefined ? { since: options.since } : {}),
+      ...(options.until !== undefined ? { until: options.until } : {}),
+      excludeSourceKeys: [...(options.excludeSourceKeys ?? []), ...(options.callerSessionId
+        ? [`dsh:${options.callerSessionId}`, `dsh-supervisor:${options.callerSessionId}`] : [])],
       spaceId: space.id,
       spaceLabel: space.label,
       paths: handle.paths,

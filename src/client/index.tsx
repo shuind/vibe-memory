@@ -2,7 +2,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
-import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import {
   memoryRemoteContribution,
@@ -18,7 +20,7 @@ import {
   type SupervisorView,
   type updateSettingsInputSchema,
 } from '../contracts/remote-schema.ts'
-import { SupervisorEntry, supervisorEn, supervisorZh } from './supervisor.tsx'
+import { SupervisorEntry, SupervisorPanel, supervisorEn, supervisorZh } from './supervisor.tsx'
 import { supervisorChannels } from './supervisor-channel.ts'
 import { SupervisorOverlay } from './supervisor-overlay.tsx'
 
@@ -1419,15 +1421,32 @@ export function applyMemoryClient(ctx: Context): void {
   const disposers: Array<() => void> = []
   const headerSlot = 'conversation.session.header.utilities'
   const overlaySlot = 'conversation.input.overlay'
+  const panelSlot = 'sidebar.right.pane.tab'
+  const id = '@shuind/vibe-memory/supervisor'
+  const kind = 'vibe-memory-supervisor'
   const injectSupervisor = supervisorChannels(supervise)
+  // Register a page, not a replacement for the frame's occupied `rightbar` seat.
+  ctx.effect(() => ctx.sidebarRightTabs.register({ id, kind, title: () => t('supervisor') }), 'dsh-memory: supervisor tab')
   disposers.push(
+    slots.inject(panelSlot, () => slots.register({
+      name: panelSlot, key: id, locale: NS, inject: injectSupervisor,
+    }, SupervisorPanel)),
     slots.inject(headerSlot, () =>
       slots.register({
         name: headerSlot,
         id: 'dsh-memory-supervisor',
         order: 35,
         locale: NS,
-        inject: injectSupervisor,
+        inject: (sessionId: SessionId) => ({
+          ...injectSupervisor(sessionId),
+          toggleSupervisor() {
+            const sidebar = ctx.sidebarRight
+            // openTab deduplicates only within one pane. Reuse a tab even after a split or drag.
+            const tab = sidebar.tabsIn(sessionId).find(item => item.kind === kind)
+            if (!tab) sidebar.openTabIn(sessionId, kind)
+            else sidebar.dockIn(sessionId, tab.id, !sidebar.isShowingIn(sessionId, tab.id))
+          },
+        }),
       }, SupervisorEntry),
     ),
     slots.inject(overlaySlot, () =>

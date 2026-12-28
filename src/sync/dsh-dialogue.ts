@@ -4,10 +4,10 @@ import path from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionLogSnapshot, SessionRecord } from '@deepseek-ai/dsh-session-query'
-import type { DialogueTurn, PureDialogueDocument, TabAdoption } from '../contracts/types.ts'
+import type { DialogueModel, DialogueTurn, PureDialogueDocument, TabAdoption } from '../contracts/types.ts'
 import { WAKE_HEADS } from '../agent/prompt.ts'
 import { resolveDshHomeDir } from '../storage/shared-config.ts'
-import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { normalizeDialogueModel, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 
 export const SUPERVISOR_SOURCE = 'vibe-memory-supervisor' as const
 export const SUPERVISOR_LABEL = '[监督者代发]'
@@ -37,6 +37,17 @@ export interface DshDiskSessionStat {
   readonly size: number
   readonly mtimeMs: number
   readonly watermark: string
+}
+
+// Version the projection, not the DSH log format. Live and standalone readers must agree.
+const DSH_WATERMARK = 'dsh3'
+
+export function dshDiskWatermark(stat: fs.Stats): string {
+  return `${DSH_WATERMARK}-disk:${stat.size}:${Math.trunc(stat.mtimeMs)}`
+}
+
+function dshSequenceWatermark(events: readonly SessionEvent[]): string {
+  return `${DSH_WATERMARK}:${events.at(-1)?.seq ?? -1}:${events.length}`
 }
 
 /** Collect all persisted DSH v4 session files under `<dshHome>/sessions`. */
@@ -84,7 +95,7 @@ export function indexDshSessionDiskStats(dshHome?: string): Map<string, DshDiskS
       filePath,
       size: stat.size,
       mtimeMs,
-      watermark: `dsh2-disk:${stat.size}:${mtimeMs}`,
+      watermark: dshDiskWatermark(stat),
     })
   }
   return index
@@ -136,6 +147,10 @@ function isSyntheticPluginTitle(title: string): boolean {
     || trimmed.startsWith('[来自当前会话的 deeprecall 请求]')
 }
 
+function sameModel(a: DialogueModel, b: DialogueModel | undefined): boolean {
+  return a.model === b?.model && a.provider === b.provider
+}
+
 /** Project a DSH session event log into clean User <-> Assistant pure dialogue turns (stripping synthetic plugin wake turns). */
 export function projectDshEventsToDialogue(
   header: SessionHeader,
@@ -144,6 +159,9 @@ export function projectDshEventsToDialogue(
   adoptions?: ReadonlyMap<string, TabAdoption>,
 ): PureDialogueDocument {
   const turns: DialogueTurn[] = []
+  const models: DialogueModel[] = []
+  let requestModel: DialogueModel | undefined
+  let lastModel: DialogueModel | undefined
   let startedAt = 0
   let updatedAt = 0
   let skipSyntheticReply = false
@@ -159,7 +177,11 @@ export function projectDshEventsToDialogue(
       ? (ev as { time: number }).time
       : undefined
 
-    if (ev.type === 'user/message') {
+    // rc.1 reuses a request route across unchanged steps/turns. model/selection is only pending.
+    if (ev.type === 'request/header' || ev.type === 'request/context') {
+      const route = ev.type === 'request/header' ? ev.data?.header?.config : ev.data
+      requestModel = typeof route === 'object' ? normalizeDialogueModel(route) : undefined
+    } else if (ev.type === 'user/message') {
       // Real DSH v4 stores `UserMessage` directly on `ev.data`; also tolerate legacy `{ message }` wrappers.
       const data = ev.data as {
         message?: { id?: string; content?: unknown; role?: unknown; source?: { kind?: unknown } }
@@ -188,22 +210,30 @@ export function projectDshEventsToDialogue(
       })
     } else if (ev.type === 'assistant/message') {
       if (skipSyntheticReply) continue
-      const data = ev.data as { message?: { content?: unknown } } | undefined
-      const text = extractTextBlocks(data?.message?.content)
+      const message = ev.data?.message
+      const text = extractTextBlocks(message?.content)
       if (text.length > 0) {
         recordTime(evTime)
-        // Merge consecutive assistant text steps within the same logical reply cleanly.
+        const source = message?.source
+        const model = (source?.kind === 'model' ? normalizeDialogueModel(source) : undefined) ?? requestModel
+        if (model) {
+          lastModel = model
+          if (!models.some(m => sameModel(m, model))) models.push(model)
+        }
+        // Keep review offsets stable. A merged reply with mixed or unknown authors has no single model.
         const prev = turns[turns.length - 1]
         if (prev !== undefined && prev.role === 'assistant') {
           turns[turns.length - 1] = {
             role: 'assistant',
             text: `${prev.text}\n\n${text}`,
+            ...(model && sameModel(model, prev.model) ? { model } : {}),
             ...(evTime !== undefined ? { timestamp: evTime } : prev.timestamp !== undefined ? { timestamp: prev.timestamp } : {}),
           }
         } else {
           turns.push({
             role: 'assistant',
             text,
+            ...(model ? { model } : {}),
             ...(evTime !== undefined ? { timestamp: evTime } : {}),
           })
         }
@@ -224,6 +254,7 @@ export function projectDshEventsToDialogue(
     ...(typeof header.cwd === 'string' && header.cwd.length > 0 ? { cwd: header.cwd } : {}),
     startedAt: startedAt || fallbackTime,
     updatedAt: updatedAt || startedAt || fallbackTime,
+    ...(lastModel ? { lastModel, models } : {}),
     turns,
   }
 }
@@ -276,10 +307,7 @@ export async function syncDshSessions(
     scanned++
     try {
       const snapshot = await sessionQuery.readSession(header.id)
-      const lastSeq = snapshot.events.length > 0
-        ? Number(snapshot.events[snapshot.events.length - 1]!.seq)
-        : -1
-      const seqWatermark = `dsh2:${lastSeq}:${snapshot.events.length}`
+      const seqWatermark = dshSequenceWatermark(snapshot.events)
       const targetWatermark = diskStat !== undefined ? diskStat.watermark : seqWatermark
       if (existingWm === seqWatermark) {
         // Content unchanged; upgrade stored watermark to disk stat so subsequent cold syncs skip readSession().
@@ -337,10 +365,7 @@ export async function syncSingleDshSession(
   if (options?.spaceCwdMatcher !== undefined && !options.spaceCwdMatcher(header.cwd)) {
     return { ingested: false, skipped: true }
   }
-  const lastSeq = snapshot.events.length > 0
-    ? Number(snapshot.events[snapshot.events.length - 1]!.seq)
-    : -1
-  const watermark = `dsh2:${lastSeq}:${snapshot.events.length}`
+  const watermark = dshSequenceWatermark(snapshot.events)
   const sourceKey = `dsh:${idStr}`
   if (store.getWatermark(sourceKey) === watermark) {
     return { ingested: false, skipped: true }

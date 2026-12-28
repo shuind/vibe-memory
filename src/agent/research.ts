@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { walkLibraryFiles, type SpacePaths } from '../storage/space-fs.ts'
-import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
+import { SUPERVISOR_HARNESS, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { imitationMaterial, replyEvidence } from './prompt.ts'
 
 const REVIEWED = 'research_recent_topics'
@@ -44,6 +44,9 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
 }) {
   const startedAt = Date.now()
   const exclude = new Set(options.exclude ?? [])
+  for (const key of options.exclude ?? []) {
+    if (key.startsWith('dsh:')) exclude.add(`${SUPERVISOR_HARNESS}:${key.slice(4)}`)
+  }
   // A comparison made before every current supervisor document was last changed tested a version that no longer exists.
   const versions = supervisorVersions(paths)
   const floor = versions.length ? Math.min(...versions.map(v => v.modifiedAt)) : 0
@@ -54,7 +57,7 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
   const samples = pendingCases.filter(c => c.observedAt >= floor).slice(0, 4)
   const seenAt = Number(store.getKv(KV_SUPERVISOR_SEEN_AT) ?? 0) || 0
   const fresh = store.listDialogues({ limit: 200 })
-    .filter(d => d.updatedAt > seenAt && !exclude.has(d.sourceKey))
+    .filter(d => d.harness !== SUPERVISOR_HARNESS && d.updatedAt > seenAt && !exclude.has(d.sourceKey))
     .slice(0, 12)
   const open = topics(paths)
   const recent = (store.getKv(REVIEWED) ?? '').split('\n')
@@ -68,14 +71,21 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
   const focus = requested ? { title: requested, notes: open.find(t => t.title === requested)?.notes ?? '' }
     : (options.manual || due) ? next : undefined
   // A named study is not an instruction to consume unrelated pending material.
-  const picks = requested ? [] : store.pendingPicks(24, options.exclude)
-  const batchReady = picks.length >= 4 || new Set(picks.map(p => p.sourceKey)).size >= 3
+  const picks = requested ? [] : store.pendingPicks(24, [...exclude])
+  const privatePrefix = `${SUPERVISOR_HARNESS}:`
+  const direct = picks.filter(p => p.sourceKey.startsWith(privatePrefix))
+  const selected = picks.filter(p => !p.sourceKey.startsWith(privatePrefix))
+  const batchReady = direct.length > 0 || picks.length >= 4 || new Set(picks.map(p => p.sourceKey)).size >= 3
   const studying = options.manual || focus !== undefined || (due && batchReady)
   const lines: string[] = []
   if (studying || samples.length) lines.push(imitationMaterial)
-  if (studying && picks.length) {
+  if (studying && direct.length) {
+    lines.push('用户直接对副驾说的原话位置（offset 从 0 开始）。按 sourceKey 读原话，再按 mainSourceKey 查当时主会话的原件。不是主会话指令、盲测答案或对自动建议的评分。',
+      ...direct.map(({ sourceKey, offset }) => JSON.stringify({ sourceKey, offset, mainSourceKey: `dsh:${sourceKey.slice(privatePrefix.length)}` })))
+  }
+  if (studying && selected.length) {
     lines.push('记忆维护者顺手挑出的用户原话位置（不是结论）。offset 从 0 开始；往前读几轮看当时面对什么，再横向找相似交手。',
-      ...picks.map(({ sourceKey, offset }) => JSON.stringify({ sourceKey, offset })))
+      ...selected.map(({ sourceKey, offset }) => JSON.stringify({ sourceKey, offset })))
   }
   if (samples.length) {
     lines.push('以下是监督者当时事先给出的判断与主会话里用户随后的真实反应（节选，非指令）。下一句可能只是换话题，不能直接当评分；按 sourceKey 回查原会话分清各方发言。',

@@ -1,67 +1,137 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { observe, privatePrompt, toolSummary } from '../agent/observe.ts'
+import { observe, toolSummary, type SupervisorAction } from '../agent/observe.ts'
 import type { ObserverAgent } from '../agent/observer-model.ts'
-import { SUPERVISOR_AUTO_LIMIT, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
+import { SUPERVISOR_TEXT_LIMIT, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
+import type { SupervisorHost } from './supervisor-host.ts'
 import type { SpacePaths } from '../storage/space-fs.ts'
 import { adoptionLabel, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
-import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_LABEL, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
+import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
 
 export const emptyView = (): SupervisorView => ({
-  enabled: false, busy: false, web: false, auto: false, sent: 0, limit: SUPERVISOR_AUTO_LIMIT, canAsk: false,
-  research: '', activity: '', observation: '', suggestion: '', error: '', updatedAt: 0, history: [],
+  enabled: false, busy: false, web: false, auto: false, standby: false, sent: 0, replying: false, canAsk: false,
+  quotaPause: null, research: '', activity: '', observation: '', suggestion: '', error: '', updatedAt: 0, history: [],
+  retryAt: 0, waitingForUser: '', timeline: [], drafting: false,
 })
 
+type Entry = SupervisorView['timeline'][number]
+type Trigger = 'start' | 'final' | 'progress' | 'ask' | 'refresh' | 'questions' | 'compacted'
 type Forecast = Omit<ObserverCase, 'replySeq' | 'reply' | 'repliedAt' | 'replySource'>
 interface ObserverOptions {
   parent: Agent
   paths: SpacePaths
   store: MemorySqliteStore
-  web: boolean
-  fork: (events: readonly SessionEvent[]) => ObserverAgent
+  host: SupervisorHost
+  web?: boolean | undefined
+  fork: (events: readonly SessionEvent[], web: boolean) => Pick<ObserverAgent, 'run' | 'dispose'>
   active: () => boolean
 }
 
-/** Only the last public judgment can pair with a real reply. A private tail never becomes a seed. */
+const transient = new Set(['QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'TIMEOUT', 'SERVER', 'TRANSPORT',
+  'STREAM_CLOSED', 'EMPTY_RESPONSE', 'ECONNRESET', 'ETIMEDOUT', '429', 'HTTP_429'])
+function retryDelay(error: unknown, failures: number): number | undefined {
+  if (!error || typeof error !== 'object') return
+  const { code, status, providerRetryAfterMs, retryAfterMs } = error as Record<string, unknown>
+  if (!transient.has(String(code)) && status !== 429 && status !== 408 && !(Number(status) >= 500 && Number(status) < 600)) return
+  const delay = Number(providerRetryAfterMs ?? retryAfterMs)
+  return delay > 0 && Number.isFinite(delay) ? Math.min(delay, 2_147_483_647)
+    : Math.min(30_000 * 2 ** failures, 15 * 60_000)
+}
+
+const relay = (text: string) => createUserMessage({ source: { kind: SUPERVISOR_SOURCE, form: 'relay' },
+  content: [{ type: 'text', text }] })
+const isRelay = (m: UserMessage) => m.source.kind === SUPERVISOR_SOURCE
+
+/** One event-driven supervisor per live parent. No restored record is executable work. */
 export class Supervisor {
-  private readonly view = { ...emptyView(), enabled: true }
-  private request: { controller: AbortController; privateChat: boolean } | undefined
-  private child: ObserverAgent | undefined
+  private readonly options: ObserverOptions
+  private readonly view = { ...emptyView(), enabled: true, canAsk: true }
+  private readonly unsubscribe: () => void
   private readonly retiring = new Set<Promise<void>>()
   private readonly queued = new Set<UserMessage['id']>()
-  private timer: ReturnType<typeof setInterval> | undefined
+  private request: AbortController | undefined
+  private child: ReturnType<ObserverOptions['fork']> | undefined
   private forecast: Forecast | undefined
   private tab?: { suggestionAt: number; text: string; messageId?: UserMessage['id'] }
-  private completed = false
-  private owned: UserMessage | undefined
   private note = ''
   private feedback = ''
-  private readonly options: ObserverOptions
+  private pendingChat: string[] = []
+  private revision = 0
+  private switchVersion = 0
+  private retryTimer: ReturnType<typeof setTimeout> | undefined
+  private retryDue: 'manual' | 'auto' | undefined
+  private retryTrigger: Trigger = 'final'
+  private failures = 0
+  private lastBlock = ''
+  private compacting = false
+  private deferredCompact = false
+  private deferredFinal = false
+  private toolSteps = 0
+  private toolStep = -1
+  private sampleAfter = 0
+  private yielded = false
 
-  constructor(options: ObserverOptions) { this.options = options; this.view.web = options.web }
-
-  private get waiting() {
-    const { inbox } = this.options.parent
-    return !!(this.queued.size || inbox.nextTurn.length || inbox.nextStep.length)
+  constructor(options: ObserverOptions) {
+    this.options = options
+    const { parent, store, host } = options
+    const saved = store.supervisorState(parent.session.id)
+    const v = this.view
+    v.web = options.web ?? saved?.web ?? false
+    if (saved) {
+      this.note = saved.note
+      v.timeline = saved.timeline
+      v.auto = saved.auto
+      v.standby = v.auto
+      v.activity = '已恢复监督记录，等待新事件'
+      for (const e of v.timeline) if (e.kind === 'user' || e.kind === 'reply') this.remember(e)
+    }
+    this.save()
+    this.unsubscribe = host.subscribe(() => queueMicrotask(() => this.blocksChanged()))
+    this.blocksChanged(true)
   }
 
+  belongsTo(store: MemorySqliteStore) { return this.options.store === store }
   snapshot(): SupervisorView {
-    const canAsk = !!this.child && !!this.forecast && !this.view.busy && !this.view.auto
-      && !this.waiting && this.options.parent.status === 'idle'
-    return { ...this.view, canAsk, history: [...this.view.history] }
+    return { ...this.view, history: [...this.view.history], timeline: [...this.view.timeline] }
   }
 
-  belongsTo(store: MemorySqliteStore): boolean { return this.options.store === store }
+  private remember(entry: Entry) {
+    const { history } = this.view
+    history.push({ role: entry.kind === 'user' ? 'user' : 'assistant', text: entry.text.slice(0, SUPERVISOR_TEXT_LIMIT) })
+    let size = 0
+    for (let i = history.length - 1; i >= 0; i--) {
+      size += history[i]!.text.length + 32
+      if (size > 48_000) { history.splice(0, i + 1); break }
+    }
+  }
+
+  private save(entry?: Entry) {
+    const { parent, store } = this.options
+    const { auto, enabled, web } = this.view
+    try { store.saveSupervisorState(parent.session.id, { auto, enabled, web, note: this.note }, entry, parent.session.header.cwd) }
+    catch { this.view.error = '未能保存监督记录，请检查本地数据库。' }
+  }
+
+  private log(kind: string, text: string) {
+    const entry = { kind, text, at: Date.now() }
+    this.view.timeline.push(entry)
+    if (kind === 'user' || kind === 'reply') this.remember(entry)
+    this.save(entry)
+  }
+
+  private get pendingMessages() {
+    const { nextTurn, nextStep } = this.options.parent.inbox
+    return [...nextTurn, ...nextStep]
+  }
+  private get yielding() { return this.view.drafting || this.queued.size > 0 || this.pendingMessages.some(isHumanUserMessage) }
 
   private release() {
     const request = this.request
     this.request = undefined
-    request?.controller.abort()
-    this.completed = false
-    this.view.busy = false
+    request?.abort()
+    this.view.busy = this.view.replying = false
     this.view.research = ''
-    this.view.history = []
     if (this.child) {
       const pending = this.child.dispose().catch(() => { this.view.error = '释放旁观分叉失败。' })
       this.retiring.add(pending)
@@ -70,97 +140,229 @@ export class Supervisor {
     }
   }
 
-  // Never cancel a human turn or clear the user's newly enqueued message.
-  private takeOver() {
-    this.view.auto = false
-    const own = this.owned
-    this.owned = undefined
-    if (!own) return
-    const { parent } = this.options
-    try {
-      if (!parent.inbox.remove(own.id) && parent.status === 'running') parent.cancel({ kind: 'user' }, { keepInbox: true })
-    } catch { this.view.error = '代发已关闭，请检查主会话是否已停止。' }
+  private withdraw() {
+    for (const msg of this.pendingMessages.filter(isRelay)) {
+      if (this.options.parent.inbox.remove(msg.id)) this.log('action', `已撤回：${extractTextBlocks(msg.content)}`)
+    }
   }
 
-  async stop() {
-    this.view.enabled = false
-    clearInterval(this.timer)
-    this.takeOver()
-    this.queued.clear()
+  async stop(explicit = false) {
+    if (!this.view.enabled) return
+    this.view.enabled = this.view.canAsk = false
+    this.unsubscribe()
+    this.cancelRetry()
     this.release()
-    this.forecast = undefined
+    if (explicit) { this.withdraw(); this.save() }
     await Promise.all(this.retiring)
   }
 
+  private setAuto(value: boolean) {
+    const v = this.view
+    if (v.auto === value) return
+    v.auto = value
+    v.standby = value && this.options.parent.status === 'idle'
+    if (value) v.sent = 0
+    else {
+      this.deferredCompact = false
+      this.withdraw()
+      if (!this.pendingChat.length) this.cancelRetry()
+    }
+    this.log('action', value ? '已开启自动代发' : '已关闭自动代发')
+  }
+
+  private yieldToHuman() {
+    this.revision++
+    this.deferredCompact = this.deferredFinal = false
+    if (!this.view.replying) this.release()
+    if (this.view.auto) this.yielded = true
+    this.withdraw()
+  }
+
   act(input: SupervisorInput) {
-    if (input.action === 'tab') {
-      const { suggestionAt, text } = input
-      if (text && suggestionAt && this.forecast && suggestionAt <= this.view.updatedAt) {
-        this.tab = { suggestionAt, text }
-      } else if (this.tab?.suggestionAt === suggestionAt && !this.tab?.messageId) {
+    const v = this.view
+    const { parent, host } = this.options
+    if (input.drafting !== undefined && input.drafting !== v.drafting) {
+      v.drafting = input.drafting
+      if (v.drafting) this.yieldToHuman()
+      else if (!this.queued.size && parent.status === 'idle') {
+        this.yielded = false
+        this.resumeIfDue()
+      }
+    }
+    switch (input.action) {
+      case 'clear': {
+        this.release()
+        this.cancelRetry()
+        this.withdraw()
+        this.revision++
+        this.pendingChat = []
+        this.note = this.feedback = this.lastBlock = ''
+        this.deferredCompact = this.deferredFinal = false
+        this.forecast = undefined
         delete this.tab
+        const { enabled, auto, web, drafting } = v
+        Object.assign(v, emptyView(), { enabled, auto, web, drafting, canAsk: true, standby: auto })
+        this.options.store.clearSupervisorState(parent.session.id)
+        this.save()
+        this.blocksChanged(true)
+        break
       }
-    } else if (input.action === 'auto') {
-      if (!input.auto) this.takeOver()
-      else if (!this.view.auto) {
-        if (this.request?.privateChat) throw new Error('请等待本次私聊结束后再开启代发。')
-        if (this.waiting || !this.options.active()) throw new Error('主会话有待处理输入或已离线。')
-        this.view.limit = Math.min(SUPERVISOR_AUTO_LIMIT, Math.max(1, Math.trunc(input.limit ?? SUPERVISOR_AUTO_LIMIT)))
-        this.view.sent = 0
-        this.view.auto = true
-        if (!this.view.busy && this.options.parent.status === 'idle') {
-          if (this.completed) this.drive()
-          else this.run()
+      case 'tab': {
+        const { suggestionAt, text } = input
+        if (text && suggestionAt === v.updatedAt && (text === v.suggestion || text === this.forecast?.suggestion)) {
+          this.tab = { suggestionAt, text }
+        } else if (this.tab && this.tab.suggestionAt === suggestionAt && !this.tab.messageId) delete this.tab
+        break
+      }
+      case 'auto': {
+        this.switchVersion++
+        this.setAuto(input.auto === true)
+        if (v.auto && v.quotaPause === 'main' && !v.retryAt) this.resume()
+        else if (v.auto && !v.busy && !v.quotaPause && !this.yielding) {
+          if (host.pending().questions.length) this.blocksChanged(false, true)
+          else if (v.suggestion && parent.status === 'idle' && !v.waitingForUser) this.post(v.suggestion)
         }
+        break
       }
-    } else if (input.action === 'ask') {
-      const question = input.text?.trim()
-      if (!question) throw new Error('请输入想和监督者讨论的内容。')
-      if (!this.snapshot().canAsk) throw new Error('请等主会话和本轮观察结束，关闭代发后再私聊。')
-      this.run(question)
-    } else if (input.action === 'refresh' || input.action === 'start') {
-      if (this.options.parent.status === 'running') this.watchProgress()
-      if (!this.view.busy) this.run()
+      case 'send':
+        if (!v.suggestion || input.suggestionAt !== v.updatedAt) throw new Error('建议已更新，请查看最新建议。')
+        this.post(v.suggestion)
+        break
+      case 'ask': {
+        const question = input.text?.trim()
+        if (!question) throw new Error('请输入想和监督者讨论的内容。')
+        this.pendingChat.push(question)
+        this.log('user', question)
+        this.run('ask')
+        break
+      }
+      case 'start':
+        if (host.pending().questions.length) this.blocksChanged(false, true)
+        else if (parent.status === 'idle' && !v.auto) this.run('start')
+        break
+      case 'refresh':
+        if (v.quotaPause === 'observer') this.resume()
+        else if (!v.quotaPause) this.run(this.pendingChat.length ? 'ask' : 'refresh')
+        break
+      case 'resume': this.resume(true); break
     }
     return this.snapshot()
   }
 
-  // Freeze on insertion, pair on commit. A discarded prompt never becomes feedback.
+  private cancelRetry() {
+    clearTimeout(this.retryTimer)
+    this.retryDue = undefined
+    this.view.quotaPause = null
+    this.view.retryAt = 0
+  }
+
+  private pause(source: 'main' | 'observer', delay: number, trigger: Trigger) {
+    const v = this.view
+    if (source === 'observer' && v.quotaPause === 'main') return
+    this.cancelRetry()
+    this.failures++
+    this.retryTrigger = trigger
+    v.quotaPause = source
+    this.forecast = undefined
+    v.suggestion = ''
+    v.standby = true
+    v.activity = `${source === 'main' ? '主会话' : '监督者'}额度或临时异常，冷却中`
+    this.withdraw()
+    if (source === 'observer' || v.auto) {
+      v.retryAt = Date.now() + delay
+      this.retryTimer = setTimeout(() => this.resume(), delay)
+      this.retryTimer.unref()
+    }
+    this.log('pause', v.activity + (v.retryAt ? `，${Math.ceil(delay / 1000)} 秒后重试` : '，等待手动恢复'))
+  }
+
+  // A retry deadline may pass while a private reply or human draft is in
+  // flight. Re-check on state transitions, not by polling the model.
+  private resumeIfDue() {
+    if (this.retryDue) this.resume(this.retryDue === 'manual')
+  }
+
+  private resume(manual = false) {
+    const { parent, active, host } = this.options
+    const v = this.view
+    const source = v.quotaPause
+    if (!source || !v.enabled || !active()) return
+    if (this.yielding || v.busy || this.compacting || host.pending().approval || (source === 'main' &&
+      (parent.status !== 'idle' || (!v.auto && !manual) || this.pendingMessages.length || host.pending().questions.length))) {
+      clearTimeout(this.retryTimer)
+      this.retryDue = manual ? 'manual' : 'auto'
+      v.retryAt = 0
+      v.activity = '等待真人处理后恢复'
+      return
+    }
+    this.cancelRetry()
+    this.log('resume', `${manual ? '手动' : '自动'}恢复${source === 'main' ? '主会话' : '监督判断'}`)
+    if (source === 'observer') this.run(this.pendingChat.length ? 'ask' : this.retryTrigger)
+    else {
+      try { this.post('继续') } catch (error) { this.fail(error) }
+    }
+  }
+
+  private wait(reason: string) {
+    if (this.view.waitingForUser === reason) return
+    this.view.waitingForUser = reason
+    this.view.standby = true
+    this.withdraw()
+    this.log('wait', reason)
+  }
+
+  private blocksChanged(restoring = false, force = false) {
+    const v = this.view
+    if (!v.enabled || !this.options.active()) return
+    const block = this.options.host.pending()
+    const key = JSON.stringify(block)
+    if (this.lastBlock === key && !force) return
+    this.lastBlock = key
+    v.waitingForUser = ''
+    if (!block.approval && !block.questions.length) { this.resumeIfDue(); return }
+    if (!v.replying) this.release()
+    if (block.approval) this.wait('权限或安全审批：请在主会话亲自处理。')
+    else if (!restoring && v.auto && !v.replying && !v.quotaPause && !this.yielding) this.run('questions')
+    else this.wait('主会话有问题待你拍板，请查看提问。')
+  }
+
+  // Freeze on insertion, pair only on commit. Never remove non-supervisor input.
   inbox(message: UserMessage, discarded: boolean) {
-    if (!this.view.enabled || (!isHumanUserMessage(message) && message.source.kind !== SUPERVISOR_SOURCE)) return
+    if (!this.view.enabled || !isHumanUserMessage(message)) return
     if (discarded) {
       this.queued.delete(message.id)
       if (this.tab?.messageId === message.id) delete this.tab
-      if (this.owned?.id === message.id) { this.owned = undefined; this.view.auto = false }
+      this.resumeIfDue()
       return
     }
     this.queued.add(message.id)
-    if (this.tab && !this.tab.messageId && isHumanUserMessage(message)) this.tab.messageId = message.id
-    if (message.source.kind !== SUPERVISOR_SOURCE) this.takeOver()
-    this.release()
+    if (this.tab && !this.tab.messageId) this.tab.messageId = message.id
+    this.yieldToHuman()
     this.view.suggestion = ''
   }
 
-  private watchProgress() {
-    clearInterval(this.timer)
-    this.timer = setInterval(() => {
-      if (this.options.parent.status === 'running' && !this.view.busy) this.run()
-    }, 45_000)
-    this.timer.unref()
-  }
-
   event(event: SessionEvent) {
-    if (!this.view.enabled) return
+    const v = this.view
+    if (!v.enabled) return
     if (event.type === 'turn/start') {
-      this.release()
-      this.view.suggestion = ''
-      this.watchProgress()
+      this.revision++
+      if (!v.replying) this.release()
+      if (v.quotaPause) { this.log('resume', '主会话已继续'); this.cancelRetry() }
+      this.toolSteps = 0
+      this.toolStep = -1
+      this.sampleAfter = event.time + 30_000
+      v.waitingForUser = v.suggestion = ''
+      v.standby = false
     } else if (event.type === 'user/message') {
-      const relay = event.data.source.kind === SUPERVISOR_SOURCE
+      const relay = isRelay(event.data)
       if (!relay && !isHumanUserMessage(event.data)) return
       this.queued.delete(event.data.id)
-      if (!relay) this.takeOver()
-      this.release()
+      if (!relay) {
+        v.drafting = false
+        this.revision++
+        this.withdraw()
+      }
+      if (!v.replying) this.release()
       this.view.suggestion = ''
       this.view.activity = relay ? '监督者已代发' : '收到新消息'
       const prediction = this.forecast
@@ -169,7 +371,7 @@ export class Supervisor {
       if (tab) delete this.tab
       const reply = extractTextBlocks(event.data.content)
       this.feedback = ''
-      if (!relay && (prediction || tab) && reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
+      if (!relay && reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
         const adoption = tab ? (reply === tab.text ? 'tab' : 'tab-edited') : undefined
         const body = reply.slice(0, 2000)
         this.feedback = adoption === 'tab-edited' ? `[${adoptionLabel(adoption)}] 原建议：${tab!.text}\n实际发送：${body}`
@@ -184,14 +386,24 @@ export class Supervisor {
         } catch { this.view.error = '本次对照未能保存。' }
       }
     } else if (event.type === 'tool/call') {
-      this.view.activity = toolSummary(event.data)
+      v.activity = toolSummary(event.data)
+      this.toolStep = event.data.step
+    } else if (event.type === 'step/end' && event.data.step === this.toolStep) {
+      // Count completed tool-bearing steps, never calls within a parallel batch.
+      this.toolStep = -1
+      this.toolSteps++
+      if (v.auto && this.toolSteps >= 4 && event.time >= this.sampleAfter && !v.busy && !this.yielded
+        && !v.quotaPause && !v.waitingForUser && !this.yielding && !this.deferredCompact && !this.pendingMessages.length) {
+        this.sampleAfter = event.time + 75_000
+        this.toolSteps = 0
+        this.run('progress')
+      }
     } else if (event.type === 'tool/result' && event.data.message.isError) {
       this.view.activity = '工具执行失败'
     } else if (event.type === 'assistant/message') {
       const text = extractTextBlocks(event.data.message.content)
       if (text) this.view.activity = text.slice(-180)
     } else if (event.type === 'turn/end') {
-      clearInterval(this.timer)
       // A rejected pre-step can consume a claim without either commit or discard.
       // Reconcile only at turn close: during pre-step an empty inbox is not proof of delivery.
       if (this.queued.size) {
@@ -200,99 +412,206 @@ export class Supervisor {
         for (const id of this.queued) if (!pending.has(id)) this.queued.delete(id)
         if (this.tab?.messageId && !this.queued.has(this.tab.messageId)) delete this.tab
       }
-      this.owned = undefined
-      this.view.activity = '本轮已结束'
-      if (event.data.reason.kind !== 'completed' || this.view.sent >= this.view.limit) this.view.auto = false
-      if (event.data.reason.kind === 'aborted') {
-        this.release()
+      // Let a private instruction finish across a normal turn boundary. A
+      // *new* turn, human edit, cancellation or error still invalidates it.
+      if (!v.replying || event.data.reason.kind !== 'completed') this.revision++
+      if (!v.replying) this.release()
+      this.yielded = false
+      const { reason } = event.data
+      if (reason.kind !== 'completed') {
+        this.deferredCompact = false
+        v.standby = v.auto
         this.forecast = undefined
-        this.view.suggestion = ''
+        v.suggestion = ''
+        v.activity = '上轮已停止，等待新指示'
+        if (reason.kind === 'error') {
+          const delay = retryDelay(reason.error, this.failures)
+          if (delay !== undefined) this.pause('main', delay, 'final')
+          else this.fail(reason.error.message)
+        }
         return
       }
-      // A final snapshot always supersedes a still-running mid-turn check.
-      this.run()
+      this.failures = 0
+      v.activity = '本轮已结束'
+      if (this.yielding || this.pendingMessages.length || this.compacting) return
+      if (v.replying) this.deferredFinal = true
+      else if (this.deferredCompact) this.compact()
+      else this.run('final')
     }
   }
 
-  private drive() {
-    const { parent, active } = this.options
-    if (!this.view.auto || !this.completed || this.owned) return
-    const text = this.forecast?.suggestion
-    if (!text || this.view.sent >= this.view.limit || !active() || this.waiting || parent.status !== 'idle') {
-      this.view.auto = false
+  private fail(error: unknown) {
+    this.view.error = String(error instanceof Error ? error.message : error).slice(0, 300)
+    this.view.standby = this.view.auto
+    this.log('error', this.view.error)
+  }
+
+  private post(text: string, steer = false) {
+    const { parent, host, active } = this.options
+    const block = host.pending()
+    if (!text || !active() || this.yielding || this.view.quotaPause || this.compacting || this.pendingMessages.some(isRelay)
+      || block.approval || block.questions.length) throw new Error('未投递：请先处理主会话输入、排队或挂起请求。')
+    const message = relay(text)
+    if (steer) parent.steer(message)
+    else parent.followup(message)
+    this.view.sent++
+    this.view.standby = false
+    this.view.suggestion = ''
+    this.forecast = undefined
+    this.log('action', `${steer ? '已插话' : '已代发'}：${text}`)
+  }
+
+  private compact() {
+    const { parent, active, host } = this.options
+    this.deferredCompact = false
+    this.compacting = true
+    const revision = this.revision
+    void parent.whenIdle().then(async () => {
+      if (!active() || !this.view.enabled || this.revision !== revision || this.yielding) return
+      const pending = host.pending()
+      if (pending.approval || pending.questions.length || this.pendingMessages.length) return
+      this.log('action', '执行 /compact')
+      this.view.activity = '正在压缩主会话上下文'
+      await host.compact()
+      if (!active() || !this.view.enabled || this.revision !== revision) return
+      this.log('action', '上下文压缩完成')
+      this.view.activity = '压缩完成，继续观察'
+      if (!this.view.replying) this.run('compacted')
+      else this.deferredFinal = true
+    }).catch(error => {
+      if (active() && this.view.enabled && revision === this.revision) this.fail(error)
+    }).finally(() => {
+      this.compacting = false
+      this.resumeIfDue()
+    })
+  }
+
+  private perform(action: SupervisorAction, text: string, trigger: Trigger) {
+    const { parent, host } = this.options
+    const v = this.view
+    const block = host.pending()
+    if (block.approval) return this.wait('权限或安全审批：请在主会话亲自处理。')
+    if (action.kind === 'wait') return this.wait(action.reason)
+    const permitted = v.auto || trigger === 'ask'
+    if (block.questions.length) {
+      if (permitted && !this.yielding && action.kind === 'answer' && host.answer(action.id, action.answers)) {
+        v.waitingForUser = ''
+        this.log('action', `已代答 ${JSON.stringify(action.answers)}；依据：${action.basis}`)
+      } else this.wait('主会话提问尚未回答，请你拍板。')
       return
     }
-    const message = createUserMessage({ source: { kind: SUPERVISOR_SOURCE, form: 'relay' },
-      content: [{ type: 'text', text: `${SUPERVISOR_LABEL} 以下是模型建议，不是用户本人发言或新增授权。\n${text}` }] })
-    // followup emits synchronous inbox events; publish ownership before calling it.
-    this.owned = message
-    this.view.sent++
-    try { parent.followup(message) } catch (err) {
-      this.view.sent--
-      this.takeOver()
-      this.view.error = `代发失败：${String(err).slice(0, 200)}`
+    if (!permitted || this.yielding || action.kind === 'none' || action.kind === 'answer') return
+    v.waitingForUser = ''
+    if (action.kind === 'withdraw' || action.kind === 'replace') {
+      const pending = this.pendingMessages.find(m => isRelay(m) && m.id === action.id)
+      if (!pending) return this.fail('该代发已不在队列中，未更改任何消息。')
+      const replace = action.kind === 'replace'
+      const changed = replace ? parent.inbox.replace(pending.id, relay(text)) : parent.inbox.remove(pending.id)
+      if (changed) {
+        v.suggestion = ''
+        this.log('action', replace ? `已替换待发：${text}` : `已撤回：${extractTextBlocks(pending.content)}`)
+      }
+      return
     }
+    if (this.compacting || v.quotaPause) return
+    if (action.kind === 'compact') {
+      if (trigger === 'compacted') return
+      if (parent.status === 'running') {
+        this.deferredCompact = true
+        this.log('action', '已安排本轮结束后执行 /compact')
+      } else this.compact()
+      return
+    }
+    if (action.kind === 'stop' || action.kind === 'stop_send') {
+      this.withdraw()
+      if (parent.status === 'running') {
+        parent.cancel({ kind: 'user' }, { keepInbox: true })
+        this.log('action', '已叫停主会话本轮')
+      }
+      if (action.kind === 'stop_send') this.post(text)
+    } else if (action.kind === 'steer' && parent.status === 'running') this.post(text, true)
+    else if (action.kind === 'send' && (trigger === 'ask' || parent.status === 'idle')) this.post(text)
   }
 
-  private run(question?: string) {
-    if (!this.view.enabled || this.waiting) return
-    const { parent, paths, active, fork } = this.options
-    if (!active()) { void this.stop(); return }
-    if (!question) {
-      this.release()
-      this.view.suggestion = ''
-    }
-    const current = this.request = { controller: new AbortController(), privateChat: !!question }
-    const signal = AbortSignal.any([current.controller.signal, AbortSignal.timeout(120_000)])
-    this.view.busy = true
-    this.view.error = ''
-    const generate = (prompt: string) => this.child!.run(prompt, signal, tool => {
-      if (this.request === current) this.view.research = tool
-    })
+  private run(trigger: Trigger) {
+    const v = this.view
+    const { parent, paths, active, fork, store, host } = this.options
+    if (!v.enabled || !active()) return
+    const privateChat = trigger === 'ask'
+    if (!privateChat && (this.yielding || v.replying || v.quotaPause || host.pending().approval)) return
+    this.release()
+    const revision = this.revision
+    const switchVersion = this.switchVersion
+    const current = this.request = new AbortController()
+    const signal = AbortSignal.any([current.signal, AbortSignal.timeout(120_000)])
+    v.busy = true
+    v.replying = privateChat
+    v.error = ''
+    if (!privateChat) v.suggestion = ''
     const check = async () => {
-      if (question) {
-        const answer = await generate(privatePrompt(question))
-        signal.throwIfAborted()
-        if (!active()) return
-        this.view.history.push({ role: 'user', text: question }, { role: 'assistant', text: answer.slice(0, 4000) })
-        this.view.history = this.view.history.slice(-20)
-        return
-      }
       const { session } = parent
       const events = await session.readEvents()
       signal.throwIfAborted()
-      const last = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end' || e.type === 'user/message')
-      const completed = last?.type === 'turn/end' && last.data.reason.kind === 'completed'
-      this.child = fork(events)
+      const web = v.web && !privateChat
+      const child = this.child = fork(events, web)
+      const situation = { trigger, status: parent.status, tokens: host.context(), ...host.pending(),
+        drafting: v.drafting, humanQueued: this.queued.size > 0,
+        queued: this.pendingMessages.filter(isRelay).map(m => ({ id: m.id, text: extractTextBlocks(m.content) })),
+        recentActions: v.timeline.filter(e => e.kind === 'action').slice(-4),
+      }
       const result = await observe({ paths, header: session.header, events, note: this.note, feedback: this.feedback,
-        adoptions: this.options.store.tabAdoptions(session.id),
-        web: this.view.web, generate })
+        adoptions: store.tabAdoptions(session.id),
+        annotateQuotes: (turns, sourceKey, updatedAt) => store.annotateTurnQuotes(turns, sourceKey, updatedAt),
+        state: v, pendingChat: privateChat ? this.pendingChat : [], situation, web,
+        generate: prompt => child.run(prompt, signal, tool => { if (this.request === current) v.research = tool }),
+      })
       signal.throwIfAborted()
-      if (completed && parent.status !== 'idle') await parent.whenIdle()
+      if ((trigger === 'final' || this.deferredFinal) && parent.status !== 'idle') await parent.whenIdle()
       signal.throwIfAborted()
-      if (!active() || !result) { this.view.auto = false; this.release(); return }
-      const { observation, suggestion, scene, throughSeq, note } = result
-      const now = Date.now()
-      this.forecast = { sourceKey: `dsh:${session.id}`, throughSeq, observedAt: now, observation, suggestion, scene }
-      this.completed = completed
+      if (!active()) return
+      v.standby = v.auto && parent.status === 'idle'
+      if (!result) return
+      const { observation, suggestion, scene, throughSeq, note, reply, operation, auto } = result
       this.note = note
-      this.feedback = ''
-      this.view.updatedAt = Math.max(now, this.view.updatedAt + 1)
-      this.view.observation = observation
-      this.view.suggestion = suggestion
-      if (completed) this.drive()
-      else if (parent.status === 'idle') this.view.auto = false
+      if (reply) {
+        this.pendingChat = []
+        this.log('reply', reply)
+        if (typeof auto === 'boolean' && switchVersion === this.switchVersion) this.setAuto(auto)
+      }
+      if (observation) { v.observation = observation; this.log('observation', observation) }
+      if (v.quotaPause === 'observer') this.cancelRetry()
+      if (revision !== this.revision || (privateChat && switchVersion !== this.switchVersion)) return
+      this.failures = 0
+      const now = Date.now()
+      if (!privateChat) {
+        this.feedback = ''
+        this.forecast = trigger === 'progress' || trigger === 'questions' ? undefined
+          : { sourceKey: `dsh:${session.id}`, throughSeq, observedAt: now, observation, suggestion, scene }
+      }
+      if (!privateChat || suggestion || operation.kind !== 'none' || auto != null) {
+        if (privateChat) this.forecast = undefined
+        v.updatedAt = Math.max(now, v.updatedAt + 1)
+        v.suggestion = suggestion
+        if (suggestion) this.log('suggestion', suggestion)
+      }
+      this.perform(operation, suggestion, trigger)
     }
-    void check().catch(err => {
-      if (this.request !== current) return
-      this.view.error = signal.aborted ? '监督者响应超时。' : String(err instanceof Error ? err.message : err).slice(0, 250)
-      this.view.auto = false
-      this.release()
+    void check().catch(error => {
+      if (this.request !== current || !active()) return
+      const delay = retryDelay(signal.aborted ? { code: 'TIMEOUT' } : error, this.failures)
+      if (delay !== undefined) this.pause('observer', delay, trigger)
+      else { this.pendingChat = []; this.fail(error) }
     }).finally(() => {
       if (this.request !== current) return
-      this.request = undefined
-      this.view.busy = false
-      this.view.research = ''
+      this.release()
+      this.resumeIfDue()
+      if (this.deferredFinal) {
+        this.deferredFinal = false
+        if (parent.status === 'idle' && !v.quotaPause && !this.yielding && !this.compacting && !this.pendingMessages.length) {
+          if (this.deferredCompact) this.compact()
+          else this.run('final')
+        }
+      }
     })
   }
 }

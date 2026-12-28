@@ -102,6 +102,7 @@ export function apply(ctx: Context): void {
         for (const existing of liveAgents) {
           if (existing !== null && typeof existing === 'object') {
             try { runtime.adoptIfMaintainerAgent(existing as never) } catch {}
+            runtime.restoreObserver(existing as never)
           }
         }
       }
@@ -109,6 +110,7 @@ export function apply(ctx: Context): void {
         ? subCtx.on('agent/created', ({ agent }) => {
             if (agent !== null && typeof agent === 'object') {
               try { runtime.adoptIfMaintainerAgent(agent) } catch {}
+              runtime.restoreObserver(agent)
             }
           })
         : undefined
@@ -119,7 +121,7 @@ export function apply(ctx: Context): void {
             }
           })
         : undefined
-      // Observe only explicit opt-ins and committed events. No middleware in the request path.
+      // Only current and persisted per-session opt-ins have a live watcher.
       const offObservers = [
         subCtx.on('session/event', (session, event) => {
           runtime.observer(String(session.id))?.event(event)

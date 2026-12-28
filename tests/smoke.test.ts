@@ -12,7 +12,7 @@ import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-d
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolsService from '@deepseek-ai/dsh-tools'
+import ToolsService, { defineTool } from '@deepseek-ai/dsh-tools'
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { normalizeMemorySettings, readHostUserSettings } from '../src/contracts/settings.ts'
 import { buildMemoryWakePrompt, buildSupervisorWakePrompt } from '../src/agent/prompt.ts'
@@ -26,7 +26,8 @@ import { MemoryRuntime } from '../src/runtime/manager.ts'
 import { DshMemoryRemote } from '../src/runtime/remote.ts'
 import { projectDshEventsToDialogue, syncSingleDshSession } from '../src/sync/dsh-dialogue.ts'
 import { MemorySqliteStore, formatDialogueSlice } from '../src/storage/sqlite-store.ts'
-import { draftStage, tabDraft } from '../src/client/supervisor-channel.ts'
+import { draftStage, supervisorChannels, tabDraft } from '../src/client/supervisor-channel.ts'
+import { emptyView } from '../src/runtime/supervisor.ts'
 import { overviewSchema, supervisorInputSchema } from '../src/contracts/remote-schema.ts'
 
 function memory(t: TestContext, ctx?: Context) {
@@ -59,7 +60,8 @@ test('memory, local recall and rollback', async t => {
   assert.ok(rebuilt.snapshotId > 0)
 })
 
-async function offlineHost(ctx: Context, replies: (string | { name: string; args: object })[], provider = 'offline') {
+const quota = { code: 'QUOTA', status: 429, message: 'Offline quota exhausted' } as const
+async function offlineHost(ctx: Context, replies: (string | typeof quota | { name: string; args: object })[], provider = 'offline', beforeText?: (text: string) => Promise<void>) {
   const plugins = [ctx.plugin(SessionDataService, []), ctx.plugin(SessionStore), ctx.plugin(SessionProjectionRegistry),
     ctx.plugin(AgentRegistry), ctx.plugin(SystemPrompt), ctx.plugin(ToolsService), ctx.plugin(LlmRuntime), ctx.plugin(AgentLoop)]
   for (const plugin of plugins) await plugin
@@ -70,10 +72,15 @@ async function offlineHost(ctx: Context, replies: (string | { name: string; args
       const next = replies.shift()
       if (!next) throw new Error('Unexpected model call')
       if (typeof next !== 'string') {
+        if ('code' in next) {
+          yield { type: 'finish', reason: { kind: 'error', failure: next } }
+          return
+        }
         yield { type: 'tool-call-delta', index: 0, id: `call-${replies.length}` as never, name: next.name, argumentsDelta: JSON.stringify(next.args) }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }
+      if (beforeText) await beforeText(next)
       yield { type: 'text-delta', index: 0, text: next }
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
@@ -84,13 +91,46 @@ async function offlineHost(ctx: Context, replies: (string | { name: string; args
   }
 }
 
+test('the observer inherits tool declarations, but only read calls can execute and the parent queue is untouched', async t => {
+  const ctx = new Context()
+  const stop = await offlineHost(ctx, ['初稿', { name: 'write', args: {} }, { name: 'read', args: {} }, '已核对'])
+  const effects: string[] = []
+  const tools = ctx.get('tools')!
+  const unregister = ['read', 'write'].map(name => tools.register(defineTool({ name, description: name, parameters: {},
+    output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
+    async execute() { effects.push(name); return name },
+  })))
+  const data = new ArraySessionData({ header: buildSessionHeader(SessionId('read-only')), events: [],
+    inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
+  const main = await ctx.get('agents')!.createFromData(data, { agentOptions: { provider: 'offline', model: 'test' } })
+  t.after(async () => { await main.dispose(); unregister.forEach(fn => fn()); await stop() })
+  const prompt = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  main.agent.followup(prompt('写稿'))
+  await main.agent.whenIdle()
+  const pending = prompt('下一步')
+  main.agent.inbox.append('next-turn', pending)
+  const seed = await main.agent.session.readEvents()
+  const observer = new ObserverAgent(ctx, main.agent, () => true, seed)
+  const results: boolean[] = []
+  const off = ctx.on('session/event', (session, event) => {
+    if (session !== main.agent.session && event.type === 'tool/result') results.push(event.data.message.isError)
+  })
+  try {
+    assert.equal(await observer.run('核对', AbortSignal.timeout(5000)), '已核对')
+    assert.deepEqual(effects, ['read'])
+    assert.deepEqual(results, [true, false])
+    assert.deepEqual(main.agent.inbox.nextTurn, [pending])
+    assert.deepEqual(await main.agent.session.readEvents(), seed)
+  } finally { off(); await observer.dispose() }
+})
+
 test('only seeded Codex observers opt into parent cache affinity, with no dependency on the connector', async t => {
   const ctx = new Context()
   const provider = 'openai-codex'
   const stop = await offlineHost(ctx, ['initial', 'legacy', 'blind', 'observe', 'private'], provider)
   const data = new ArraySessionData({ header: buildSessionHeader(SessionId('main')), events: [],
     inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
-  const main = await ctx.get('agents')!.createFromData(data, { mode: 'create', agentOptions: { provider, model: 'test' } })
+  const main = await ctx.get('agents')!.createFromData(data, { agentOptions: { provider, model: 'test' } })
   t.after(async () => { await main.dispose(); await stop() })
   main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'seed' }] }))
   await main.agent.whenIdle()
@@ -127,48 +167,427 @@ test('only seeded Codex observers opt into parent cache affinity, with no depend
   }
 })
 
-async function offlineFork(t: TestContext, replies: string[]) {
+async function offlineFork(t: TestContext, replies: (string | typeof quota)[], blank = false, beforeText?: (text: string) => Promise<void>) {
   const ctx = new Context()
   // Node's after hooks run in registration order; release SQLite before removing the temp space.
   let store: MemorySqliteStore | undefined
   t.after(() => store?.close())
   const runtime = memory(t, ctx)
-  const stop = await offlineHost(ctx, replies)
+  const stop = await offlineHost(ctx, replies, 'offline', beforeText)
   const sessionId = SessionId('main')
   const data = new ArraySessionData({ header: buildSessionHeader(sessionId), events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
-  const main = await ctx.get('agents')!.createFromData(data, { mode: 'create', agentOptions: { provider: 'offline', model: 'test' } })
-  const off = ctx.on('session/event', (session, event) => runtime.observer(session.id)?.event(event))
+  const main = await ctx.get('agents')!.createFromData(data, { agentOptions: { provider: 'offline', model: 'test' } })
+  const prompts: { id: string; text: string }[] = []
+  const off = ctx.on('session/event', (session, event) => {
+    if (session.id !== sessionId && event.type === 'user/message') {
+      const block = event.data.content[0]
+      if (block?.type === 'text') prompts.push({ id: session.id, text: block.text })
+    }
+    runtime.observer(session.id)?.event(event)
+  })
   const inserted = ctx.on('agent/inbox/inserted', ({ agent, message }) => runtime.observer(agent.id)?.inbox(message, false))
   const discarded = ctx.on('agent/inbox/discarded', ({ agent, message }) => runtime.observer(agent.id)?.inbox(message, true))
   t.after(async () => {
     off(); inserted(); discarded(); await main.dispose(); await stop()
   })
-  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请写稿' }] }))
-  await main.agent.whenIdle()
+  if (!blank) {
+    main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请写稿' }] }))
+    await main.agent.whenIdle()
+  }
   await runtime.supervise({ sessionId, action: 'start' })
   const view = () => runtime.observer(sessionId)!.snapshot()
-  await t.waitFor(() => assert.equal(view().canAsk, true))
+  await t.waitFor(() => assert.ok(!view().busy && view().canAsk))
   store = new MemorySqliteStore(join(runtime.getSpaceStatus().dir, '.meta', 'state.sqlite'))
-  return { main, runtime, sessionId, view, store }
+  return { main, runtime, sessionId, view, store, prompts }
 }
 
 test('a real DSH fork can relay a suggestion without impersonating the user or leaking private chat', async t => {
   const { main, runtime, sessionId, view, store } = await offlineFork(t, [
-    '初稿', JSON.stringify({ observation: '缺例子', suggestion: '补个例子', note: '' }), '私聊答复',
+    '初稿', JSON.stringify({ observation: '缺例子', suggestion: '补个例子', note: '' }), JSON.stringify({ reply: '私聊答复', action: { kind: 'none' } }),
     '二稿', JSON.stringify({ observation: '已补例子', suggestion: null, note: '' }),
   ])
   await runtime.supervise({ sessionId, action: 'ask', text: '私聊问题' })
   await t.waitFor(() => assert.equal(view().history.at(-1)?.text, '私聊答复'))
   await runtime.supervise({ sessionId, action: 'auto', auto: true })
   await t.waitFor(() => assert.equal(view().observation, '已补例子'))
-  assert.equal(view().auto, false)
+  assert.equal(view().auto, true)
+  assert.equal(view().standby, true)
+  assert.equal(view().sent, 1)
   const { session } = main.agent
   const log = await session.readEvents()
   assert.doesNotMatch(JSON.stringify(log), /私聊/)
+  const relay = log.findLast(e => e.type === 'user/message')
+  assert.equal(relay?.type, 'user/message')
+  assert.equal(relay.data.source.kind, 'vibe-memory-supervisor')
+  assert.deepEqual(relay.data.content, [{ type: 'text', text: '补个例子' }])
   const { turns } = projectDshEventsToDialogue(session.header, log)
   assert.deepEqual(turns.map(t => t.role), ['user', 'assistant', 'supervisor', 'assistant'])
-  assert.match(turns[2]!.text, /补个例子/)
+  assert.equal(turns[2]!.text, '[监督者代发] 补个例子')
   assert.deepEqual(store.observerCases(), [])
+})
+
+test('restoring a live DSH session reloads coaching and switches without replaying a previous command', async t => {
+  const { main, runtime, sessionId, view, prompts, store } = await offlineFork(t, [
+    '初稿', JSON.stringify({ observation: '等用户', suggestion: null }),
+    JSON.stringify({ reply: '以后只盯原稿', note: '查看原件', auto: true, action: { kind: 'none' } }),
+    '真人发起的新一轮', JSON.stringify({ observation: '已核对', suggestion: null }),
+  ])
+  await runtime.supervise({ sessionId, action: 'ask', text: '自动盯着，别只听汇报' })
+  await t.waitFor(() => assert.equal(view().auto, true))
+  const timeline = view().timeline
+  const prefix = await main.agent.session.readEvents()
+  runtime.stopObserver(sessionId)
+  assert.equal(store.supervisorEnabled(sessionId), true)
+  runtime.restoreObserver(main.agent)
+  assert.deepEqual(view().timeline, timeline)
+  assert.ok(view().standby && view().auto && !view().busy && !view().suggestion)
+  assert.equal(prompts.length, 2)
+  assert.deepEqual(await main.agent.session.readEvents(), prefix)
+  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '这回看一下' }] }))
+  await t.waitFor(() => assert.equal(view().observation, '已核对'))
+  const payload = JSON.parse(prompts.at(-1)!.text.split('\n').at(-1)!)
+  assert.equal(payload.note, '查看原件')
+  assert.equal(payload.feedback, '这回看一下')
+  assert.deepEqual(payload.pendingChat, [])
+  await runtime.supervise({ sessionId, action: 'stop' })
+  assert.equal(store.supervisorEnabled(sessionId), false)
+})
+
+test('private one-shot stop and correct uses the real DSH cancellation latch without enabling auto', async t => {
+  const started = Promise.withResolvers<void>()
+  const hold = Promise.withResolvers<void>()
+  const { main, runtime, sessionId, view } = await offlineFork(t, [
+    '背景', JSON.stringify({ observation: '观望' }), '原任务中',
+    JSON.stringify({ reply: '我会纠正范围', action: { kind: 'stop_send' }, suggestion: '只写黄金三章' }),
+    '新稿', JSON.stringify({ observation: '已纠正' }),
+  ], false, async text => { if (text === '原任务中') { started.resolve(); await hold.promise } })
+  try {
+    main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '动笔' }] }))
+    await started.promise
+    await runtime.supervise({ sessionId, action: 'ask', text: '停掉它，让它只写黄金三章' })
+    await t.waitFor(() => assert.equal(view().sent, 1))
+  } finally { hold.resolve() }
+  await t.waitFor(() => assert.equal(view().observation, '已纠正'))
+  const log = await main.agent.session.readEvents()
+  assert.ok(log.some(e => e.type === 'turn/end' && e.data.reason.kind === 'aborted'))
+  assert.deepEqual(log.filter(e => e.type === 'user/message' && e.data.source.kind === 'vibe-memory-supervisor')
+    .map(e => e.data.content), [[{ type: 'text', text: '只写黄金三章' }]])
+  assert.equal(view().auto, false)
+})
+
+test('standby accepts private questions without relaying them or losing the next automatic turn', async t => {
+  const silent = JSON.stringify({ observation: '暂无新任务', suggestion: null, note: '' })
+  const advice = JSON.stringify({ observation: '缺例子', suggestion: '补个例子', note: '' })
+  const { main, runtime, sessionId, view, prompts } = await offlineFork(t, ['回顾', silent,
+    JSON.stringify({ reply: '私下答复', suggestion: null }), '初稿', advice, '二稿', silent])
+  const armed = await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  assert.ok(armed.auto && armed.standby && armed.canAsk)
+  const { session } = main.agent
+  const before = await session.readEvents()
+  const asking = await runtime.supervise({ sessionId, action: 'ask', text: '你能驱动 RSI 吗' })
+  assert.equal(asking.canAsk, true)
+  assert.equal(asking.replying, true)
+  assert.deepEqual(asking.history, [{ role: 'user', text: '你能驱动 RSI 吗' }])
+  await t.waitFor(() => assert.equal(view().history.at(-1)?.text, '私下答复'))
+  assert.equal(view().replying, false)
+  assert.match(prompts.at(-1)!.text, /当前开关：已开启/)
+  assert.ok(view().auto && view().standby && view().canAsk)
+  assert.equal(view().sent, 0)
+  assert.equal(view().updatedAt, armed.updatedAt)
+  assert.deepEqual(await session.readEvents(), before)
+  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '开始写' }] }))
+  await t.waitFor(() => assert.ok(view().sent === 1 && view().standby && view().canAsk))
+  assert.equal(view().history.length, 2)
+  assert.notEqual(prompts.at(-1)!.id, prompts[0]!.id)
+  for (const prompt of prompts.slice(-2)) {
+    assert.deepEqual(JSON.parse(prompt.text.split('\n').at(-1)!).supervisorChat, view().history)
+  }
+  assert.doesNotMatch(JSON.stringify(await session.readEvents()), /驱动 RSI|私下答复/)
+  await runtime.supervise({ sessionId, action: 'stop' })
+  assert.deepEqual((await runtime.supervise({ sessionId, action: 'read' })).history, [])
+})
+
+test('an explicit request in supervisor chat can start a chain past six turns; only suggestions reach the parent', async t => {
+  const silent = JSON.stringify({ observation: '等用户', suggestion: null, note: '' })
+  const privateReply = JSON.stringify({ reply: '私下的答复', action: { kind: 'send' }, suggestion: '发起构思' })
+  const advice = JSON.stringify({ observation: '看过稿子', suggestion: '对照后继续', note: '' })
+  const replies = ['回顾', silent, privateReply, ...Array.from({ length: 8 }, (_, i) => [`稿${i}`, i < 7 ? advice : silent]).flat()]
+  const { main, runtime, sessionId, view, prompts } = await offlineFork(t, replies)
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  await runtime.supervise({ sessionId, action: 'ask', text: '现在驱动，私下指点只给你看' })
+  await t.waitFor(() => assert.ok(view().standby && view().sent === 8 && view().canAsk), { timeout: 10000 })
+  assert.equal(view().auto, true)
+  assert.equal(view().history.length, 2)
+  assert.equal(replies.length, 0)
+  const log = await main.agent.session.readEvents()
+  const { turns } = projectDshEventsToDialogue(main.agent.session.header, log)
+  const relayed = turns.filter(t => t.role === 'supervisor')
+  assert.equal(relayed.length, 8)
+  assert.match(relayed[0]!.text, /发起构思/)
+  assert.doesNotMatch(JSON.stringify(log), /私下的答复|私下指点/)
+  assert.match(prompts.at(-1)!.text, /已代发 8 次/)
+  assert.match(prompts.at(-1)!.text, /私下指点/)
+})
+
+test('manual mode shows a privately requested suggestion without sending it, and keeps the chat usable', async t => {
+  const { main, runtime, sessionId, view, prompts } = await offlineFork(t, [
+    '回顾', JSON.stringify({ observation: '等用户', suggestion: null, note: '' }),
+    JSON.stringify({ reply: '建议已经拟好', suggestion: '下一稿' }),
+  ])
+  const before = await main.agent.session.readEvents()
+  await runtime.supervise({ sessionId, action: 'ask', text: '帮我拟一句' })
+  await t.waitFor(() => assert.equal(view().suggestion, '下一稿'))
+  assert.match(prompts.at(-1)!.text, /当前开关：已关闭/)
+  assert.equal(view().canAsk, true)
+  assert.equal(view().sent, 0)
+  assert.deepEqual(await main.agent.session.readEvents(), before)
+})
+
+test('mid-turn coaching is visible to the next fork, without interrupting or messaging the working parent', async t => {
+  const hold = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  const silent = JSON.stringify({ observation: '等待', suggestion: null, note: '' })
+  const { main, runtime, sessionId, view, prompts } = await offlineFork(t, [
+    '回顾', silent, '主创交稿', JSON.stringify({ reply: '记下了', observation: '仍在构思', suggestion: null, note: '' }), silent,
+  ], false, async text => {
+    if (text === '主创交稿') { started.resolve(); await hold.promise }
+  })
+  try {
+    await runtime.supervise({ sessionId, action: 'auto', auto: true })
+    main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '开始写' }] }))
+    await started.promise
+    await runtime.supervise({ sessionId, action: 'ask', text: '私下指点：看真实原件' })
+    await t.waitFor(() => assert.equal(view().history.at(-1)?.text, '记下了'))
+    assert.equal(main.agent.status, 'running')
+    assert.equal(view().sent, 0)
+  } finally { hold.resolve() }
+  await t.waitFor(() => assert.ok(view().auto && view().standby && view().observation === '等待'))
+  assert.match(prompts.at(-1)!.text, /私下指点/)
+  assert.match(prompts.at(-1)!.text, /记下了/)
+  assert.doesNotMatch(JSON.stringify(await main.agent.session.readEvents()), /私下指点|记下了/)
+})
+
+test('the client echoes chat before RPC acknowledgement and swaps the echo for one confirmed message', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: new EventTarget() })
+  const ack = Promise.withResolvers<void>()
+  const channel = supervisorChannels(async input => {
+    const view = { ...emptyView(), enabled: true }
+    if (input.action === 'ask') {
+      await ack.promise
+      view.history.push({ role: 'user', text: input.text! })
+      view.replying = true
+    }
+    return view
+  })('demo')
+  const hook = channel.hooks.supervisor
+  const unsubscribe = hook.subscribe(() => {})
+  t.after(() => {
+    unsubscribe()
+    if (original) Object.defineProperty(globalThis, 'document', original)
+    else Reflect.deleteProperty(globalThis, 'document')
+  })
+  const pending = channel.run('ask', { text: '马上显示' })
+  assert.equal(hook.getSnapshot().sending, '马上显示')
+  ack.resolve()
+  await pending
+  assert.equal(hook.getSnapshot().sending, undefined)
+  assert.deepEqual(hook.getSnapshot().view?.history, [{ role: 'user', text: '马上显示' }])
+})
+
+test('auto stays armed across silent judgments and a human turn, and counts only actual relays', async t => {
+  const silent = JSON.stringify({ observation: '无需代发', suggestion: null, note: '' })
+  const advice = JSON.stringify({ observation: '还缺一处', suggestion: '补个例子', note: '' })
+  const replies = ['回顾', silent, '初稿', silent, '修订', advice, '已补', silent]
+  const { main, runtime, sessionId, view } = await offlineFork(t, replies)
+  const armed = await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  assert.equal(armed.auto, true)
+  assert.equal(armed.standby, true)
+  assert.equal(armed.sent, 0)
+  assert.equal(replies.length, 6)
+  const send = (text: string) => main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+  send('开始写')
+  await t.waitFor(() => assert.ok(view().standby && view().updatedAt > armed.updatedAt))
+  assert.equal(view().sent, 0)
+  send('再看看')
+  await t.waitFor(() => assert.ok(view().sent === 1 && view().canAsk))
+  assert.equal(view().auto, true)
+  assert.equal(view().standby, true)
+  const { session } = main.agent
+  const { turns } = projectDshEventsToDialogue(session.header, await session.readEvents())
+  assert.deepEqual(turns.map(t => t.role), ['user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'supervisor', 'assistant'])
+  assert.equal(replies.length, 0)
+})
+
+async function stoppedRelay(t: TestContext, next: string[]) {
+  const started = Promise.withResolvers<void>()
+  const hold = Promise.withResolvers<void>()
+  const ctx = await offlineFork(t, ['背景', JSON.stringify({ observation: '初稿', suggestion: '原任务', note: '' }), '进行中', ...next], false, async text => {
+    if (text === '进行中') { started.resolve(); await hold.promise }
+  })
+  const { runtime, sessionId, main, view } = ctx
+  try {
+    await runtime.supervise({ sessionId, action: 'auto', auto: true })
+    await started.promise
+    main.agent.cancel({ kind: 'user' })
+  } finally { hold.resolve() }
+  await main.agent.whenIdle()
+  const end = (await main.agent.session.readEvents()).findLast(e => e.type === 'turn/end')
+  assert.equal(end?.data.reason.kind, 'aborted')
+  assert.ok(view().auto && view().standby)
+  assert.equal(view().sent, 1)
+  assert.equal(view().suggestion, '')
+  assert.equal(view().busy, false)
+  return ctx
+}
+
+test('a chat auto-drive command replaces the old suggestion and starts continuous relay in one action', async t => {
+  const { main, runtime, sessionId, view } = await offlineFork(t, [
+    '背景', JSON.stringify({ observation: '等候', suggestion: '过时的任务', note: '' }),
+    JSON.stringify({ reply: '按新范围驱动', auto: true, action: { kind: 'send' }, suggestion: '只写黄金三章' }),
+    '新稿', JSON.stringify({ observation: '再推', suggestion: '继续重构', note: '' }),
+    '修订稿', JSON.stringify({ observation: '交稿', suggestion: null, note: '' }),
+  ])
+  assert.equal(view().auto, false)
+  const asked = await runtime.supervise({ sessionId, action: 'ask', text: '接下来你自动推，只写黄金三章' })
+  assert.ok(!asked.auto && asked.replying && asked.canAsk)
+  await t.waitFor(() => assert.ok(view().sent === 2 && view().standby && view().observation === '交稿'))
+  const log = await main.agent.session.readEvents()
+  const sent = log.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'vibe-memory-supervisor' ? [e.data.content[0]] : [])
+  assert.deepEqual(sent, ['只写黄金三章', '继续重构'].map(text => ({ type: 'text', text })))
+})
+
+test('stop, coach, resend: the revised instruction and subsequent judgments auto-send without toggling again', async t => {
+  const { main, runtime, sessionId, view } = await stoppedRelay(t, [
+    JSON.stringify({ observation: '已停', reply: '记下了', suggestion: null, note: '' }),
+    JSON.stringify({ reply: '按新要求重发', action: { kind: 'send' }, suggestion: '先只写黄金三章' }),
+    '新稿', JSON.stringify({ observation: '再推一轮', suggestion: '继续打磨这三章', note: '' }),
+    '修订稿', JSON.stringify({ observation: '新稿已交', suggestion: null, note: '' }),
+  ])
+  await runtime.supervise({ sessionId, action: 'ask', text: '只写黄金三章' })
+  await t.waitFor(() => assert.equal(view().history.at(-1)?.text, '记下了'))
+  assert.ok(view().auto && view().standby && view().sent === 1)
+  await runtime.supervise({ sessionId, action: 'ask', text: '重发' })
+  await t.waitFor(() => assert.ok(view().auto && view().standby && view().observation === '新稿已交'))
+  assert.equal(view().sent, 3)
+  const log = await main.agent.session.readEvents()
+  const sent = log.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'vibe-memory-supervisor' ? [e.data.content[0]] : [])
+  assert.deepEqual(sent, ['原任务', '先只写黄金三章', '继续打磨这三章'].map(text => ({ type: 'text', text })))
+})
+
+test('explicitly disabling after stop keeps private suggestions unsent until re-enabled', async t => {
+  const { runtime, sessionId, view, prompts } = await stoppedRelay(t, [
+    JSON.stringify({ observation: '新指点', reply: '好的', suggestion: '改写开头', note: '' }),
+    '新稿', JSON.stringify({ observation: '已改', suggestion: null, note: '' }),
+  ])
+  await runtime.supervise({ sessionId, action: 'auto', auto: false })
+  assert.equal(prompts.length, 1)
+  await runtime.supervise({ sessionId, action: 'ask', text: '现在让主创改写开头' })
+  await t.waitFor(() => assert.equal(view().suggestion, '改写开头'))
+  assert.equal(view().auto, false)
+  const armed = await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  assert.equal(armed.sent, 1)
+  await t.waitFor(() => assert.ok(view().sent === 1 && view().standby && view().observation === '已改'))
+})
+
+test('a quota error on the first relay pauses without polling, then a human continuation restores the chain', async t => {
+  const advice = JSON.stringify({ observation: '待续', suggestion: '驱动下一轮', note: '' })
+  const replies = ['背景', advice, quota, '首稿', advice, '二稿', JSON.stringify({ observation: '等用户', suggestion: null, note: '' })]
+  const { main, runtime, sessionId, view, prompts } = await offlineFork(t, replies)
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  await main.agent.whenIdle()
+  assert.equal(view().quotaPause, 'main')
+  assert.ok(view().auto && view().standby && !view().busy)
+  assert.equal(view().suggestion, '')
+  assert.equal(view().sent, 1)
+  assert.equal(prompts.length, 1)
+  await runtime.supervise({ sessionId, action: 'refresh' })
+  assert.equal(replies.length, 4)
+  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
+  await t.waitFor(() => assert.ok(view().sent === 2 && view().standby && !view().busy))
+  assert.equal(view().quotaPause, null)
+  assert.equal(view().auto, true)
+  const { session } = main.agent
+  const { turns } = projectDshEventsToDialogue(session.header, await session.readEvents())
+  assert.deepEqual(turns.filter(t => t.role !== 'assistant').map(t => t.role), ['user', 'supervisor', 'user', 'supervisor'])
+  assert.equal(replies.length, 0)
+})
+
+test('manual disarm during quota pause remains off after the user retries', async t => {
+  const advice = JSON.stringify({ observation: '待续', suggestion: '再试', note: '' })
+  const { main, runtime, sessionId, view } = await offlineFork(t, ['背景', advice, quota, '首稿', advice])
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  await main.agent.whenIdle()
+  assert.equal(view().quotaPause, 'main')
+  await runtime.supervise({ sessionId, action: 'auto', auto: false })
+  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
+  await t.waitFor(() => assert.equal(view().suggestion, '再试'))
+  assert.equal(view().quotaPause, null)
+  assert.equal(view().auto, false)
+  assert.equal(view().sent, 1)
+})
+
+test('observer quota pause retries only the observation on refresh, not the completed draft', async t => {
+  const advice = JSON.stringify({ observation: '待续', suggestion: '再试', note: '' })
+  const done = JSON.stringify({ observation: '完成', suggestion: null, note: '' })
+  const replies = ['背景', advice, '首稿', quota, advice, '二稿', done]
+  const { main, runtime, sessionId, view } = await offlineFork(t, replies)
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  await t.waitFor(() => assert.equal(view().quotaPause, 'observer'))
+  assert.ok(view().auto && view().standby)
+  assert.equal(view().sent, 1)
+  assert.equal(replies.length, 3)
+  await runtime.supervise({ sessionId, action: 'refresh' })
+  await t.waitFor(() => assert.ok(view().sent === 2 && view().standby && view().observation === '完成'))
+  assert.equal(view().quotaPause, null)
+  assert.equal(view().auto, true)
+  const { session } = main.agent
+  const { turns } = projectDshEventsToDialogue(session.header, await session.readEvents())
+  assert.deepEqual(turns.filter(t => t.role === 'assistant').map(t => t.text), ['背景', '首稿', '二稿'])
+})
+
+test('unchecking while on standby prevents the next suggestion from being sent', async t => {
+  const { main, runtime, sessionId, view } = await offlineFork(t, [
+    '回顾', JSON.stringify({ observation: '先等', suggestion: null, note: '' }),
+    '初稿', JSON.stringify({ observation: '可改', suggestion: '继续', note: '' }),
+  ])
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  assert.equal(view().standby, true)
+  await runtime.supervise({ sessionId, action: 'auto', auto: false })
+  assert.equal(view().standby, false)
+  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '开始写' }] }))
+  await t.waitFor(() => assert.equal(view().suggestion, '继续'))
+  assert.equal(view().auto, false)
+  assert.equal(view().sent, 0)
+})
+
+test('a blank session can wait for its first prompt and an observer error awaits input without disarming auto', async t => {
+  const { main, runtime, sessionId, view } = await offlineFork(t, ['初稿', 'not a judgment'], true)
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  await t.waitFor(() => assert.ok(view().standby && view().auto))
+  assert.equal(view().canAsk, true)
+  main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '开写' }] }))
+  await t.waitFor(() => assert.ok(view().error))
+  assert.equal(view().auto, true)
+  assert.equal(view().standby, true)
+  assert.equal(view().sent, 0)
+})
+
+test('a blank session can start from supervisor chat without copying private context into the parent', async t => {
+  const { main, runtime, sessionId, view, prompts } = await offlineFork(t, [
+    JSON.stringify({ reply: '私下答复', observation: '等待第一稿', action: { kind: 'send' }, suggestion: '开始构思', note: '' }),
+    '初稿', JSON.stringify({ observation: '已交第一稿', suggestion: null, note: '' }),
+  ], true)
+  await runtime.supervise({ sessionId, action: 'auto', auto: true })
+  await t.waitFor(() => assert.ok(view().standby))
+  const sent = await runtime.supervise({ sessionId, action: 'ask', text: '按私下约定现在驱动' })
+  assert.equal(sent.history[0]?.text, '按私下约定现在驱动')
+  await t.waitFor(() => assert.ok(view().sent === 1 && view().standby && view().observation === '已交第一稿'))
+  assert.equal(view().history[1]?.text, '私下答复')
+  assert.match(prompts.at(-1)!.text, /私下约定/)
+  const log = JSON.stringify(await main.agent.session.readEvents())
+  assert.match(log, /开始构思/)
+  assert.doesNotMatch(log, /私下约定|私下答复/)
 })
 
 test('Tab receipts follow the draft through undo, rejected send and retry; edited text stays local', () => {
@@ -424,7 +843,7 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
   const face = async (id: string, cwd: string) => {
     const header = buildSessionHeader(SessionId(id), { cwd })
     const data = new ArraySessionData({ header, events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
-    const handle = await agents.createFromData(data, { mode: 'create', agentOptions: { provider: 'offline', model: 'test' } })
+    const handle = await agents.createFromData(data, { agentOptions: { provider: 'offline', model: 'test' } })
     assert.equal(runtime.adoptIfMaintainerAgent(handle.agent), true)
     return handle
   }
@@ -480,10 +899,12 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
     }))
     const skippedStudy = await runtime.studySpace('default', { manual: false })
     assert.equal(skippedStudy.ran, false)
-    supervisor.agent.inbox.nextTurn.length = 0
+    supervisor.agent.inbox.remove(supervisor.agent.inbox.nextTurn[0]!.id)
 
     replies.push(
       { name: 'memory_write_brief', args: { target: 'memory', content: '越界' } },
+      { name: 'memory_write_brief', args: { target: 'supervisor', content: '不能擅写' } },
+      { name: 'memory_questions', args: { content: '## 研究结果' } },
       { name: 'memory_dialogues', args: { action: 'mark_reviewed', sourceKey } },
       '候选已研究',
     )
@@ -491,6 +912,9 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
     assert.equal(study.ran, true)
     assert.equal(study.sessionId, 'face-supervisor')
     assert.equal(study.reply, '候选已研究')
+    assert.equal(readFileSync(paths.questionsFile, 'utf8'), '## 研究结果')
+    assert.equal(readFileSync(paths.supervisorFile, 'utf8'), '')
+    assert.equal(tools.get('memory_questions', supervisor.agent), undefined)
     assert.equal(store.getDialogue(sourceKey)?.reviewedTurns, 2)
     assert.equal(readFileSync(paths.memoryFile, 'utf8'), '- 项目/a.md：入口')
     assert.ok(supervisor.agent.session.seq > initialSeqs[1]!)

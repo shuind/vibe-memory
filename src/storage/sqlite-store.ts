@@ -5,7 +5,22 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { phraseCoverage, tokenizeQuery } from './recall-query.ts'
+import { expandHome } from './shared-config.ts'
+import {
+  cleanDialogueTitle,
+  detectQuotedUserTurn,
+  extractAssistantLineHashes,
+  foldQuotedUserText,
+  normalizeDialogueQuote,
+  quoteLabel,
+  sameDialogueQuote,
+  type AssistantLineHit,
+} from './dialogue-provenance.ts'
 import type {
+  DialogueFilters,
+  DialogueLink,
+  DialogueModel,
+  DialogueReference,
   DialogueTurn,
   PureDialogueDocument,
   RegisteredSource,
@@ -15,10 +30,17 @@ import type {
   TabAdoption,
 } from '../contracts/types.ts'
 
+export type { DialogueFilters, DialogueLink, DialogueModel, DialogueReference } from '../contracts/types.ts'
+export { cleanDialogueTitle, quoteLabel } from './dialogue-provenance.ts'
+
 export interface DialogueSearchHit extends StoredDialogueMeta {
   readonly snippet: string
   readonly matchedTurn?: number
 }
+
+export const SUPERVISOR_HARNESS = 'dsh-supervisor'
+interface SupervisorSettings { enabled: boolean; auto: boolean; web: boolean; note: string }
+interface SupervisorTimelineEntry { kind: string; text: string; at: number }
 
 /** A prediction made BEFORE input, not a new dialogue or an implicit user rating. */
 export interface ObserverCase {
@@ -40,7 +62,12 @@ export function adoptionLabel(adoption: TabAdoption): string {
 }
 
 function attributedText(turn: DialogueTurn | undefined, text: string): string {
-  return turn?.adoption ? `[${adoptionLabel(turn.adoption)}] ${text}` : text
+  // A search snippet can start well after the relay marker in the original text.
+  if (turn?.role === 'supervisor' && !text.startsWith('[监督者代发]')) return `[监督者代发] ${text}`
+  const tags: string[] = []
+  if (turn?.adoption) tags.push(adoptionLabel(turn.adoption))
+  if (turn?.quoted) tags.push(quoteLabel(turn.quoted))
+  return tags.length ? `[${tags.join(' · ')}] ${text}` : text
 }
 
 export type DialogueResolution =
@@ -64,6 +91,8 @@ export interface RecentDialogueWindowItem {
   readonly cwd: string
   readonly updatedAt: number
   readonly turnCount: number
+  readonly lastModel?: DialogueModel
+  readonly models?: readonly DialogueModel[]
   readonly lastUserText: string
 }
 
@@ -72,9 +101,50 @@ export interface UpsertDialogueInput {
   readonly watermark: string
 }
 
+/** Project only the two displayable fields, never a raw routing/config object. */
+export function normalizeDialogueModel(input: unknown): DialogueModel | undefined {
+  const raw = typeof input === 'string' ? { model: input } : input as { model?: unknown; provider?: unknown } | null
+  if (!raw || typeof raw.model !== 'string') return undefined
+  const model = raw.model.trim().replace(/\s+/g, ' ')
+  if (!model) return undefined
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim().replace(/\s+/g, ' ') : ''
+  return provider ? { model, provider } : { model }
+}
+
+export function formatDialogueModel(model?: DialogueModel): string {
+  return model?.provider ? `${model.provider}/${model.model}` : model?.model ?? ''
+}
+
+type ModelMetadata = Pick<StoredDialogueMeta, 'lastModel' | 'models'>
+
+function encodeModels(doc: PureDialogueDocument, turns: readonly DialogueTurn[]): string | null {
+  // A merged turn can span several models. Only the source can disambiguate its last route.
+  const models = new Map<string, DialogueModel>()
+  let lastModel: DialogueModel | undefined
+  const add = (value?: DialogueModel) => {
+    if (!value) return
+    const key = JSON.stringify(value).toLowerCase()
+    if (!models.has(key)) models.set(key, value)
+    lastModel = value
+  }
+  for (const model of doc.models ?? []) add(normalizeDialogueModel(model))
+  for (const turn of turns) add(turn.model)
+  add(normalizeDialogueModel(doc.lastModel))
+  return lastModel ? JSON.stringify({ lastModel, models: [...models.values()] }) : null
+}
+
+function decodeModels(value: unknown): ModelMetadata {
+  return typeof value === 'string' ? JSON.parse(value) as ModelMetadata : {}
+}
+
+function searchMetadata(meta: StoredDialogueMeta): string {
+  const routes = meta.models?.map(formatDialogueModel).join('\n') ?? ''
+  return `${meta.sourceKey}\n${meta.sessionId}\n${meta.harness}\n${meta.title}\n${meta.cwd}\n${routes}`.toLowerCase()
+}
+
 export function formatDialogueSlice(
   turns: readonly DialogueTurn[],
-  options?: { offset?: number; tail?: number; maxChars?: number },
+  options?: { offset?: number; tail?: number; maxChars?: number; collapseQuotes?: boolean },
 ): FormattedDialogueSlice {
   const numbered: Array<{ turnIdx: number; block: string }> = []
   let userIdx = 0
@@ -85,13 +155,18 @@ export function formatDialogueSlice(
     if (body.length === 0) continue
     if (turn.role === 'user') {
       userIdx++
-      const source = turn.adoption ? ` · ${adoptionLabel(turn.adoption)}` : ''
-      numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}${source}】\n${body}` })
+      const tags: string[] = []
+      if (turn.adoption) tags.push(adoptionLabel(turn.adoption))
+      if (turn.quoted) tags.push(quoteLabel(turn.quoted))
+      const source = tags.length ? ` · ${tags.join(' · ')}` : ''
+      const display = options?.collapseQuotes ? foldQuotedUserText(body, turn.quoted, i) : body
+      numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}${source}】\n${display}` })
     } else if (turn.role === 'supervisor') {
       numbered.push({ turnIdx: i, block: `【监督者代发】\n${body}` })
     } else {
       assistantIdx++
-      numbered.push({ turnIdx: i, block: `【助手 · ${assistantIdx}】\n${body}` })
+      const route = turn.model ? ` ${formatDialogueModel(turn.model)}` : ''
+      numbered.push({ turnIdx: i, block: `【助手 · ${assistantIdx}】${route}\n${body}` })
     }
   }
 
@@ -167,6 +242,8 @@ export function formatDialogueRead(
   const header = [
     `sourceKey: ${dlg.sourceKey}`,
     `harness: ${dlg.harness}`,
+    dlg.lastModel ? `lastModel: ${formatDialogueModel(dlg.lastModel)}` : '',
+    dlg.models && dlg.models.length > 1 ? `models: ${dlg.models.map(formatDialogueModel).join(', ')}` : '',
     `title: ${dlg.title}`,
     dlg.cwd ? `cwd: ${dlg.cwd}` : '',
     dlg.rawPath ? `rawPath: ${dlg.rawPath}` : '',
@@ -198,7 +275,7 @@ function compactCwd(rawCwd: string): string {
   return parts.slice(-2).join('/')
 }
 
-function formatLocalStamp(ms: number): string {
+export function formatLocalStamp(ms: number): string {
   if (!ms) return ''
   const d = new Date(ms)
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -221,6 +298,7 @@ export function formatRecentDialoguesWindow(
     const head = [
       item.sourceKey,
       `[${item.harness}]`,
+      formatDialogueModel(item.lastModel),
       stamp,
       dir,
     ].filter(Boolean).join(' | ')
@@ -277,6 +355,7 @@ function pickSubstantiveLastUserText(turns: readonly DialogueTurn[], maxChars: n
     const labeled = attributedText(turn, cleaned)
     const clipped = labeled.length > maxChars ? `${labeled.slice(0, maxChars - 1)}…` : labeled
     if (!fallback) fallback = clipped
+    if (turn.quoted && turn.quoted.ratio >= 0.85) continue
     if (cleaned.length >= 4 && !TRIVIAL_ACK_RE.test(cleaned)) {
       return clipped
     }
@@ -310,6 +389,10 @@ export class MemorySqliteStore {
       this.db = new DatabaseSync(dbPath)
       this.initSchema()
     }
+    // SQLite lower() is ASCII-only. Match both terms on one route, before reading any turn blobs.
+    this.db.function('matches_dialogue_model', { deterministic: true, directOnly: true }, (json, model, provider) =>
+      Number(decodeModels(json).models?.some(m => m.model.toLowerCase().includes(String(model))
+        && (m.provider ?? '').toLowerCase().includes(String(provider))) ?? false))
   }
 
   private hasTable(name: string): boolean {
@@ -320,21 +403,25 @@ export class MemorySqliteStore {
     return row !== undefined
   }
 
-  private hasReviewCursor(): boolean {
-    return this.db.prepare('PRAGMA table_info(dialogues)').all().some(r => r.name === 'reviewed_turns')
+  private hasDialogueColumn(name: string): boolean {
+    return this.db.prepare('PRAGMA table_info(dialogues)').all().some(r => r.name === name)
+  }
+
+  private get hasModels(): boolean {
+    return !this.readOnly || this.hasDialogueColumn('models_json')
   }
 
   private get dialogueColumns(): string {
     // Read-only CLI/recall may open a pre-migration database. Do not select the blob for lists.
-    const cursor = !this.readOnly || this.hasReviewCursor() ? 'reviewed_turns'
+    const cursor = !this.readOnly || this.hasDialogueColumn('reviewed_turns') ? 'reviewed_turns'
       : 'CASE WHEN reviewed_at IS NULL THEN 0 ELSE turn_count END AS reviewed_turns'
     return `source_key, harness, session_id, title, cwd, raw_path,
             started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-            watermark, ingested_at, reviewed_at, ${cursor}`
+            watermark, ingested_at, reviewed_at, ${cursor}${this.hasModels ? ', models_json' : ''}`
   }
 
   private get unreadFilter(): string {
-    return !this.readOnly || this.hasReviewCursor() ? 'turn_count > reviewed_turns' : 'reviewed_at IS NULL'
+    return !this.readOnly || this.hasDialogueColumn('reviewed_turns') ? 'turn_count > reviewed_turns' : 'reviewed_at IS NULL'
   }
 
   private writeTransaction<T>(write: () => T): T {
@@ -371,12 +458,21 @@ export class MemorySqliteStore {
         ingested_at INTEGER NOT NULL,
         reviewed_at INTEGER,
         reviewed_turns INTEGER NOT NULL DEFAULT 0,
+        models_json TEXT,
         turns_zstd BLOB NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_dialogues_updated ON dialogues(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_dialogues_harness ON dialogues(harness, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_dialogues_session ON dialogues(session_id);
       CREATE INDEX IF NOT EXISTS idx_dialogues_unreviewed ON dialogues(reviewed_at, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS source_skips (
+        source_key TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        watermark TEXT NOT NULL,
+        PRIMARY KEY(source_key, harness)
+      ) WITHOUT ROWID;
 
       CREATE TABLE IF NOT EXISTS sources (
         name TEXT PRIMARY KEY,
@@ -426,21 +522,57 @@ export class MemorySqliteStore {
         UNIQUE(source_key, turn_offset)
       );
 
+      CREATE TABLE IF NOT EXISTS supervisor_state (
+        session_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        auto INTEGER NOT NULL,
+        web INTEGER NOT NULL,
+        note TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS supervisor_timeline (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES supervisor_state(session_id) ON DELETE CASCADE,
+        payload_zstd BLOB NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_supervisor_timeline ON supervisor_timeline(session_id, id);
+
       CREATE TABLE IF NOT EXISTS dsh_tab_adoptions (
         session_id TEXT NOT NULL,
         message_id TEXT NOT NULL,
         adoption TEXT NOT NULL,
         PRIMARY KEY(session_id, message_id)
       ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS assistant_line_hashes (
+        hash TEXT NOT NULL,
+        source_key TEXT NOT NULL REFERENCES dialogues(source_key) ON DELETE CASCADE,
+        turn_idx INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(hash, source_key)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_asst_hash_source ON assistant_line_hashes(source_key);
+
+      CREATE TABLE IF NOT EXISTS dialogue_links (
+        from_key TEXT NOT NULL REFERENCES dialogues(source_key) ON DELETE CASCADE,
+        to_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        from_turn INTEGER NOT NULL DEFAULT -1,
+        to_turn INTEGER NOT NULL DEFAULT -1,
+        chars INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(from_key, to_key, kind, from_turn)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_links_to ON dialogue_links(to_key);
     `)
 
-    if (!this.hasReviewCursor()) {
+    if (!this.hasDialogueColumn('reviewed_turns') || !this.hasDialogueColumn('models_json')) {
       this.writeTransaction(() => {
         // Another process may have finished the migration while this handle waited for the lock.
-        if (!this.hasReviewCursor()) this.db.exec(`
+        if (!this.hasDialogueColumn('reviewed_turns')) this.db.exec(`
           ALTER TABLE dialogues ADD COLUMN reviewed_turns INTEGER NOT NULL DEFAULT 0;
           UPDATE dialogues SET reviewed_turns = turn_count WHERE reviewed_at IS NOT NULL;
         `)
+        if (!this.hasDialogueColumn('models_json')) this.db.exec('ALTER TABLE dialogues ADD COLUMN models_json TEXT')
       })
     }
 
@@ -540,6 +672,58 @@ export class MemorySqliteStore {
       .run(Date.now(), ...ids)
   }
 
+  supervisorEnabled(sessionId: string): boolean {
+    if (!this.hasTable('supervisor_state')) return false
+    return this.db.prepare('SELECT enabled FROM supervisor_state WHERE session_id = ?').get(sessionId)?.enabled === 1
+  }
+
+  supervisorState(sessionId: string): (SupervisorSettings & { timeline: SupervisorTimelineEntry[] }) | undefined {
+    if (!this.hasTable('supervisor_state')) return undefined
+    // One snapshot, ordered by insertion even for events sharing a clock tick.
+    const rows = this.db.prepare(`SELECT enabled, auto, web, note, payload_zstd
+      FROM supervisor_state LEFT JOIN supervisor_timeline USING (session_id)
+      WHERE session_id = ? ORDER BY id`).iterate(sessionId)
+    let settings: SupervisorSettings | undefined
+    const timeline: SupervisorTimelineEntry[] = []
+    for (const row of rows) {
+      settings ??= { enabled: row.enabled === 1, auto: row.auto === 1, web: row.web === 1, note: String(row.note) }
+      if (row.payload_zstd !== null) timeline.push(decompressJson<SupervisorTimelineEntry>(row.payload_zstd as Uint8Array))
+    }
+    return settings && { ...settings, timeline }
+  }
+
+  saveSupervisorState(sessionId: string, state: SupervisorSettings, entry?: SupervisorTimelineEntry, cwd?: string): void {
+    this.writeTransaction(() => {
+      this.db.prepare(`INSERT INTO supervisor_state(session_id, enabled, auto, web, note) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled, auto = excluded.auto,
+          web = excluded.web, note = excluded.note`)
+        .run(sessionId, Number(state.enabled), Number(state.auto), Number(state.web), state.note)
+      if (!entry) return
+      const { kind, text, at } = entry
+      const event = this.db.prepare('INSERT INTO supervisor_timeline(session_id, payload_zstd) VALUES (?, ?)')
+        .run(sessionId, compressJson({ kind, text, at }))
+      if (kind !== 'user' || !text.trim()) return
+
+      // Only human input leaves the private timeline. Never append to the re-syncable dsh: projection.
+      const sourceKey = `${SUPERVISOR_HARNESS}:${sessionId}`
+      const previous = this.getDialogue(sourceKey)
+      const turns: DialogueTurn[] = [...previous?.turns ?? [], { role: 'user', text, timestamp: at }]
+      this.writeDialogue({
+        sourceKey, harness: SUPERVISOR_HARNESS, sessionId, title: `副驾真人原话 · 主会话 dsh:${sessionId}`,
+        cwd: cwd || previous?.cwd || '', startedAt: previous?.startedAt ?? at, updatedAt: at, turns,
+      }, `supervisor:${event.lastInsertRowid}`, turns, compressJson(turns))
+      this.db.prepare('INSERT INTO supervisor_picks(source_key, turn_offset) VALUES (?, ?)').run(sourceKey, turns.length - 1)
+    })
+  }
+
+  clearSupervisorState(sessionId: string): void {
+    this.writeTransaction(() => {
+      // Cascading foreign keys remove the timeline and its research pointers respectively.
+      this.db.prepare('DELETE FROM supervisor_state WHERE session_id = ?').run(sessionId)
+      this.deleteDialogue(`${SUPERVISOR_HARNESS}:${sessionId}`)
+    })
+  }
+
   /** Only pointers cross the maintainer boundary. The supervisor reads the actual exchange. */
   pendingPicksCount(): number {
     if (!this.hasTable('supervisor_picks')) return 0
@@ -585,55 +769,401 @@ export class MemorySqliteStore {
     this.db.prepare('UPDATE dialogues SET watermark = ? WHERE source_key = ?').run(watermark, sourceKey)
   }
 
+  /** Extractor state is unpaginated and includes non-dialogue files, not just browseable sessions. */
+  sourceWatermarks(harness: string): Record<string, string> {
+    const tables = ['source_skips', 'dialogues'].filter(table => this.hasTable(table))
+    if (!tables.length) return {}
+    const sql = tables.map(table => `SELECT source_key, watermark FROM ${table} WHERE harness = ?`).join(' UNION ALL ')
+    const rows = this.db.prepare(sql).all(...tables.map(() => harness))
+    return Object.fromEntries(rows.map(row => [String(row.source_key), String(row.watermark)]))
+  }
+
+  saveSourceSkips(harness: string, rows: readonly { sourceKey: string; watermark: string }[]): void {
+    if (!rows.length) return
+    this.writeTransaction(() => {
+      const save = this.db.prepare(`
+        INSERT INTO source_skips(source_key, harness, watermark)
+        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM dialogues WHERE source_key = ?)
+        ON CONFLICT(source_key, harness) DO UPDATE SET watermark = excluded.watermark
+        WHERE source_skips.watermark <> excluded.watermark
+      `)
+      for (const row of rows) save.run(row.sourceKey, harness, row.watermark, row.sourceKey)
+    })
+  }
+
+  /** A bounded runner batch commits atomically. Count only inserted/updated projections. */
+  upsertDialogues(inputs: readonly UpsertDialogueInput[]): number {
+    if (!inputs.length) return 0
+    return this.writeTransaction(() => {
+      let count = 0
+      for (const input of inputs) if (this.upsertDialogue(input).changed) count++
+      return count
+    })
+  }
+
   upsertDialogue({ doc, watermark }: UpsertDialogueInput): { changed: boolean; compressedBytes: number; rawChars: number } {
+    if (doc.harness === SUPERVISOR_HARNESS || doc.sourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) {
+      throw new Error(`${SUPERVISOR_HARNESS} 是副驾真人输入的保留来源。`)
+    }
     if (this.getWatermark(doc.sourceKey) === watermark) {
       return { changed: false, compressedBytes: 0, rawChars: 0 }
     }
-    const cleanedTurns = doc.turns
-      .map(t => ({
+    const cleanedTurns: DialogueTurn[] = []
+    for (const t of doc.turns) {
+      const text = t.text.trim()
+      if (!text) continue
+      const model = normalizeDialogueModel(t.model)
+      const quoted = t.role === 'user' ? normalizeDialogueQuote(t.quoted) : undefined
+      cleanedTurns.push({
         role: t.role,
-        text: t.text.trim(),
+        text,
+        ...(model ? { model } : {}),
         ...(t.adoption ? { adoption: t.adoption } : {}),
+        ...(quoted ? { quoted } : {}),
         ...(t.timestamp !== undefined ? { timestamp: t.timestamp } : {}),
-      }))
-      .filter(t => t.text.length > 0)
-    const blob = compressJson(cleanedTurns)
-    // Serialize reading the old prefix, pruning picks and updating the row with markReviewed.
-    return this.writeTransaction(() => this.writeDialogue(doc, watermark, cleanedTurns, blob))
+      })
+    }
+    // Serialize reading the old prefix, quote matching, pruning picks and updating the row with markReviewed.
+    const write = () => this.writeDialogue(doc, watermark, cleanedTurns)
+    return this.db.isTransaction ? write() : this.writeTransaction(write)
   }
 
-  private writeDialogue(doc: PureDialogueDocument, watermark: string, cleanedTurns: readonly DialogueTurn[], blob: Buffer) {
-    const existing = this.db.prepare(
-      'SELECT turn_count, raw_chars, reviewed_turns, reviewed_at, turns_zstd FROM dialogues WHERE source_key = ?',
-    ).get(doc.sourceKey) as
-      | { turn_count: number; raw_chars: number; reviewed_turns: number; reviewed_at: number | null; turns_zstd: Uint8Array }
+  private lookupAssistantLineHashes(hashes: readonly string[]): Map<string, readonly AssistantLineHit[]> {
+    const out = new Map<string, AssistantLineHit[]>()
+    if (!hashes.length || !this.hasTable('assistant_line_hashes')) return out
+    const rows = this.db.prepare(`
+      SELECT hash, source_key, turn_idx, updated_at
+      FROM assistant_line_hashes
+      WHERE hash IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(hashes)) as Array<Record<string, unknown>>
+    for (const row of rows) {
+      const hash = String(row.hash)
+      const list = out.get(hash) ?? []
+      list.push({
+        sourceKey: String(row.source_key),
+        turnIdx: Number(row.turn_idx),
+        updatedAt: Number(row.updated_at),
+      })
+      out.set(hash, list)
+    }
+    return out
+  }
+
+  /** Annotate user turns that embed pasted local assistant output or known external paste wrappers. */
+  annotateTurnQuotes(turns: readonly DialogueTurn[], ownSourceKey: string, ownUpdatedAt: number): DialogueTurn[] {
+    if (ownSourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) return [...turns]
+    const lookup = this.hasTable('assistant_line_hashes')
+      ? (hashes: readonly string[]) => this.lookupAssistantLineHashes(hashes)
+      : undefined
+    return turns.map(turn => {
+      if (turn.role !== 'user' || turn.quoted) return turn
+      const quoted = detectQuotedUserTurn(turn.text, ownSourceKey, ownUpdatedAt, lookup)
+      return quoted ? { ...turn, quoted } : turn
+    })
+  }
+
+  private indexDialogueProvenance(
+    sourceKey: string,
+    updatedAt: number,
+    turns: readonly DialogueTurn[],
+    references?: readonly DialogueReference[],
+  ): void {
+    if (this.readOnly || sourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) return
+    if (this.hasTable('assistant_line_hashes')) {
+      this.db.prepare('DELETE FROM assistant_line_hashes WHERE source_key = ?').run(sourceKey)
+      const insertHash = this.db.prepare(
+        'INSERT OR IGNORE INTO assistant_line_hashes(hash, source_key, turn_idx, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      for (const item of extractAssistantLineHashes(turns)) {
+        insertHash.run(item.hash, sourceKey, item.turnIdx, updatedAt)
+      }
+    }
+    if (this.hasTable('dialogue_links')) {
+      this.db.prepare('DELETE FROM dialogue_links WHERE from_key = ?').run(sourceKey)
+      const insertLink = this.db.prepare(`
+        INSERT OR REPLACE INTO dialogue_links(from_key, to_key, kind, from_turn, to_turn, chars)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      for (let i = 0; i < turns.length; i++) {
+        const q = turns[i]!.quoted
+        if (q?.sourceKey && q.sourceKey !== sourceKey) {
+          insertLink.run(sourceKey, q.sourceKey, 'quote', i, q.turn ?? -1, q.chars)
+        }
+      }
+      for (const ref of references ?? []) {
+        const target = ref.sourceKey.trim()
+        if (!target || target === sourceKey) continue
+        const fromTurn = typeof ref.turn === 'number' && Number.isSafeInteger(ref.turn) && ref.turn >= 0 ? ref.turn : -1
+        insertLink.run(sourceKey, target, 'reference', fromTurn, -1, 0)
+      }
+    }
+  }
+
+  /** One-time chronological backfill of line hashes, quote attribution, clean titles, and quote links. */
+  ensureProvenanceIndex(): number {
+    if (this.readOnly || !this.hasTable('dialogues') || this.getKv('provenance_index_v1') === '1') return 0
+    return this.backfillProvenance()
+  }
+
+  backfillProvenance(): number {
+    if (this.readOnly || !this.hasTable('dialogues')) return 0
+    return this.writeTransaction(() => {
+      const rows = this.db.prepare(`
+        SELECT source_key, harness, title, updated_at, turns_zstd
+        FROM dialogues
+        WHERE harness <> ?
+        ORDER BY updated_at ASC
+      `).all(SUPERVISOR_HARNESS) as Array<Record<string, unknown>>
+
+      this.db.prepare('DELETE FROM assistant_line_hashes').run()
+      this.db.prepare("DELETE FROM dialogue_links WHERE kind = 'quote'").run()
+
+      const insertHash = this.db.prepare(
+        'INSERT OR IGNORE INTO assistant_line_hashes(hash, source_key, turn_idx, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      const insertLink = this.db.prepare(`
+        INSERT OR REPLACE INTO dialogue_links(from_key, to_key, kind, from_turn, to_turn, chars)
+        VALUES (?, ?, 'quote', ?, ?, ?)
+      `)
+      const updateRow = this.db.prepare(
+        'UPDATE dialogues SET title = ?, turns_zstd = ?, compressed_bytes = ? WHERE source_key = ?',
+      )
+
+      const memIndex = new Map<string, AssistantLineHit[]>()
+      const lookup = (hashes: readonly string[]) => {
+        const out = new Map<string, readonly AssistantLineHit[]>()
+        for (const h of hashes) {
+          const hits = memIndex.get(h)
+          if (hits) out.set(h, hits)
+        }
+        return out
+      }
+
+      let updated = 0
+      for (const row of rows) {
+        const sourceKey = String(row.source_key)
+        const updatedAt = Number(row.updated_at ?? 0)
+        const oldTitle = String(row.title ?? '')
+        let turns: DialogueTurn[]
+        try {
+          turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+        } catch {
+          continue
+        }
+        let changed = false
+        const nextTurns = turns.map((turn, i) => {
+          if (turn.role !== 'user') return turn
+          const detected = detectQuotedUserTurn(turn.text, sourceKey, updatedAt, lookup)
+          if (detected?.sourceKey && detected.sourceKey !== sourceKey) {
+            insertLink.run(sourceKey, detected.sourceKey, i, detected.turn ?? -1, detected.chars)
+          }
+          if (!sameDialogueQuote(turn.quoted, detected)) {
+            changed = true
+            const { quoted: _old, ...rest } = turn
+            return detected ? { ...rest, quoted: detected } : rest
+          }
+          return turn
+        })
+        const nextTitle = cleanDialogueTitle(oldTitle, nextTurns)
+        if (nextTitle !== oldTitle) changed = true
+        if (changed) {
+          const blob = compressJson(nextTurns)
+          updateRow.run(nextTitle, blob, blob.byteLength, sourceKey)
+          updated++
+        }
+        for (const item of extractAssistantLineHashes(nextTurns)) {
+          insertHash.run(item.hash, sourceKey, item.turnIdx, updatedAt)
+          const list = memIndex.get(item.hash) ?? []
+          list.push({ sourceKey, turnIdx: item.turnIdx, updatedAt })
+          memIndex.set(item.hash, list)
+        }
+      }
+      this.setKv('provenance_index_v1', '1')
+      return updated
+    })
+  }
+
+  /** Return incoming/outgoing quote & reference links, plus newer 2-hop continuations via shared references. */
+  relatedDialogues(sourceKey: string, limit = 6): DialogueLink[] {
+    if (!this.hasTable('dialogues') || !this.hasTable('dialogue_links')) return []
+    const own = this.db.prepare('SELECT updated_at FROM dialogues WHERE source_key = ?').get(sourceKey) as
+      | { updated_at: number }
       | undefined
+    if (!own) return []
+    const ownUpdatedAt = Number(own.updated_at ?? 0)
+
+    const metaCols = `d.source_key, d.harness, d.title, d.updated_at${this.hasModels ? ', d.models_json' : ''}`
+    const incomingRows = this.db.prepare(`
+      SELECT l.from_key AS peer_key, l.kind, l.from_turn, l.to_turn, l.chars, ${metaCols}
+      FROM dialogue_links l
+      JOIN dialogues d ON d.source_key = l.from_key
+      WHERE l.to_key = ? AND l.from_key <> ? AND d.harness <> ?
+      ORDER BY d.updated_at DESC
+    `).all(sourceKey, sourceKey, SUPERVISOR_HARNESS) as Array<Record<string, unknown>>
+
+    const outgoingRows = this.db.prepare(`
+      SELECT l.to_key AS peer_key, l.kind, l.from_turn, l.to_turn, l.chars, ${metaCols}
+      FROM dialogue_links l
+      JOIN dialogues d ON d.source_key = l.to_key
+      WHERE l.from_key = ? AND l.to_key <> ? AND d.harness <> ?
+      ORDER BY d.updated_at DESC
+    `).all(sourceKey, sourceKey, SUPERVISOR_HARNESS) as Array<Record<string, unknown>>
+
+    const toLink = (
+      row: Record<string, unknown>,
+      direction: 'incoming' | 'outgoing',
+      hops: 1 | 2,
+      kindOverride?: DialogueLink['kind'],
+      viaSourceKey?: string,
+    ): DialogueLink => {
+      const models = decodeModels(row.models_json)
+      const fromTurn = Number(row.from_turn ?? -1)
+      const toTurn = Number(row.to_turn ?? -1)
+      const chars = Number(row.chars ?? 0)
+      return {
+        sourceKey: String(row.peer_key),
+        direction,
+        kind: kindOverride ?? (row.kind === 'reference' ? 'reference' : 'quote'),
+        hops,
+        ...(viaSourceKey ? { viaSourceKey } : {}),
+        ...(fromTurn >= 0 ? { fromTurn } : {}),
+        ...(toTurn >= 0 ? { toTurn } : {}),
+        ...(chars > 0 ? { chars } : {}),
+        harness: String(row.harness),
+        title: String(row.title ?? ''),
+        updatedAt: Number(row.updated_at ?? 0),
+        ...(models.lastModel ? { lastModel: models.lastModel } : {}),
+      }
+    }
+
+    const seen = new Set<string>([sourceKey])
+    const incoming: DialogueLink[] = []
+    for (const row of incomingRows) {
+      const peer = String(row.peer_key)
+      if (seen.has(peer)) continue
+      seen.add(peer)
+      incoming.push(toLink(row, 'incoming', 1))
+    }
+
+    const outgoing: DialogueLink[] = []
+    for (const row of outgoingRows) {
+      const peer = String(row.peer_key)
+      if (seen.has(peer)) continue
+      seen.add(peer)
+      outgoing.push(toLink(row, 'outgoing', 1))
+    }
+
+    // 2-hop continuations: newer dialogues referencing/quoting one of this dialogue's direct neighbors
+    // (e.g. GPT session <-> AGY overview <- Gemini continuation session).
+    const continuations: DialogueLink[] = []
+    const neighborKeys = [...outgoing, ...incoming].map(l => l.sourceKey).slice(0, 6)
+    const maxWindowMs = 14 * 86_400_000
+    if (neighborKeys.length > 0 && ownUpdatedAt > 0) {
+      const hopRows = this.db.prepare(`
+        SELECT l.from_key AS peer_key, l.to_key AS via_key, l.kind, l.from_turn, l.to_turn, l.chars, ${metaCols}
+        FROM dialogue_links l
+        JOIN dialogues d ON d.source_key = l.from_key
+        WHERE l.to_key IN (SELECT value FROM json_each(?))
+          AND l.from_key <> ?
+          AND d.harness <> ?
+          AND d.updated_at > ?
+          AND d.updated_at <= ?
+        ORDER BY d.updated_at DESC
+        LIMIT 8
+      `).all(
+        JSON.stringify(neighborKeys),
+        sourceKey,
+        SUPERVISOR_HARNESS,
+        ownUpdatedAt,
+        ownUpdatedAt + maxWindowMs,
+      ) as Array<Record<string, unknown>>
+      for (const row of hopRows) {
+        const peer = String(row.peer_key)
+        if (seen.has(peer)) continue
+        seen.add(peer)
+        continuations.push(toLink(row, 'incoming', 2, 'continuation', String(row.via_key)))
+        if (continuations.length >= 2) break
+      }
+    }
+
+    return [...incoming, ...continuations, ...outgoing].slice(0, Math.max(1, limit))
+  }
+
+  /** Count unreviewed non-supervisor dialogues updated after `sinceMs` matching any given workspace directory. */
+  countUnreadDialoguesAfter(sinceMs: number, workspaces: readonly string[]): number {
+    if (!this.hasTable('dialogues') || !workspaces.length || !Number.isFinite(sinceMs)) return 0
+    const roots = workspaces
+      .map(ws => expandHome(ws))
+      .filter(ws => !isBroadContainerDir(normalizeCwdKey(ws)))
+    if (!roots.length) return 0
+    const rows = this.db.prepare(`
+      SELECT cwd FROM dialogues
+      WHERE harness <> ? AND updated_at > ? AND ${this.unreadFilter}
+    `).all(SUPERVISOR_HARNESS, Math.trunc(sinceMs)) as Array<{ cwd: string }>
+    let count = 0
+    for (const row of rows) {
+      if (!row.cwd) continue
+      if (roots.some(root => isSameWorkspaceCwd(row.cwd, root))) count++
+    }
+    return count
+  }
+
+  private writeDialogue(doc: PureDialogueDocument, watermark: string, rawTurns: readonly DialogueTurn[], preBlob?: Buffer) {
+    // Private material is append-only and has its own study queue, not a memory review cursor.
+    const supervisor = doc.harness === SUPERVISOR_HARNESS
+    const existing = supervisor ? undefined : this.db.prepare(`
+      SELECT harness, watermark, title, cwd, raw_path, updated_at, turn_count, raw_chars, reviewed_turns, reviewed_at, models_json, turns_zstd
+      FROM dialogues WHERE source_key = ?
+    `).get(doc.sourceKey)
+    // Recheck under the write lock. An old extractor may already own an unqualified alias.
+    if (existing && (existing.harness !== doc.harness || existing.watermark === watermark)) {
+      return { changed: false, compressedBytes: 0, rawChars: 0 }
+    }
+    this.db.prepare('DELETE FROM source_skips WHERE source_key = ?').run(doc.sourceKey)
+    const effectiveUpdatedAt = existing ? Math.max(Number(existing.updated_at ?? 0), doc.updatedAt) : doc.updatedAt
+    const cleanedTurns = supervisor ? rawTurns : this.annotateTurnQuotes(rawTurns, doc.sourceKey, effectiveUpdatedAt)
+    const blob = preBlob && cleanedTurns === rawTurns ? preBlob : compressJson(cleanedTurns)
     const rawChars = cleanedTurns.map(t => t.text).join('\n').length
     const compressedBytes = blob.byteLength
     const now = Date.now()
-    const title = (doc.title ?? deriveTitle(cleanedTurns)).slice(0, 200)
+    const title = cleanDialogueTitle(doc.title, cleanedTurns).slice(0, 200)
     const cwd = doc.cwd ?? ''
     const rawPath = doc.rawPath ?? ''
     const startedAt = doc.startedAt ?? doc.updatedAt
+    const modelsJson = encodeModels(doc, cleanedTurns)
 
-    let reviewedTurns = 0
+    let reviewedTurns = supervisor ? cleanedTurns.length : 0
     if (existing) {
       const sameSize = existing.turn_count === cleanedTurns.length && existing.raw_chars === rawChars
       const picks = this.db.prepare('SELECT id, turn_offset FROM supervisor_picks WHERE source_key = ?').all(doc.sourceKey)
       if (sameSize || existing.reviewed_turns || picks.length) {
-        const before = decompressJson<DialogueTurn[]>(existing.turns_zstd)
-        // Ignore timestamp drift, not changes to speaker, wording or Tab attribution.
+        const before = decompressJson<DialogueTurn[]>(existing.turns_zstd as Uint8Array)
+        // Timestamps, route attribution and quote provenance do not invalidate an existing review or a pick.
+        let metaChanged = existing.models_json !== modelsJson
         let prefix = 0
         while (prefix < before.length && prefix < cleanedTurns.length) {
           const a = before[prefix]!, b = cleanedTurns[prefix]!
           if (a.role !== b.role || a.text !== b.text || a.adoption !== b.adoption) break
+          if (a.model?.model !== b.model?.model || a.model?.provider !== b.model?.provider) metaChanged = true
+          if (!sameDialogueQuote(a.quoted, b.quoted)) metaChanged = true
           prefix++
         }
         if (sameSize && prefix === cleanedTurns.length) {
+          // Re-indexing an unchanged conversation must not make it the latest conversation.
+          if (metaChanged || existing.title !== title || existing.cwd !== cwd || existing.raw_path !== rawPath) {
+            this.db.prepare(`UPDATE dialogues SET title = ?, cwd = ?, raw_path = ?, models_json = ?,
+              turns_zstd = ?, compressed_bytes = ?, watermark = ?, ingested_at = ? WHERE source_key = ?`)
+              .run(title, cwd, rawPath, modelsJson, blob, compressedBytes, watermark, now, doc.sourceKey)
+            this.indexDialogueProvenance(doc.sourceKey, Number(existing.updated_at ?? doc.updatedAt), cleanedTurns, doc.references)
+            return { changed: true, compressedBytes, rawChars }
+          }
           this.updateWatermark(doc.sourceKey, watermark)
+          if (doc.references?.length) {
+            this.indexDialogueProvenance(doc.sourceKey, Number(existing.updated_at ?? doc.updatedAt), cleanedTurns, doc.references)
+          }
           return { changed: false, compressedBytes: 0, rawChars: 0 }
         }
-        reviewedTurns = Math.min(existing.reviewed_turns, prefix)
+        reviewedTurns = Math.min(Number(existing.reviewed_turns), prefix)
         // An edit or truncation must not silently retarget a previously selected turn.
         for (const pick of picks) {
           const i = Number(pick.turn_offset)
@@ -649,8 +1179,8 @@ export class MemorySqliteStore {
       INSERT INTO dialogues (
         source_key, harness, session_id, title, cwd, raw_path,
         started_at, updated_at, turn_count, raw_chars, compressed_bytes,
-        watermark, ingested_at, reviewed_at, reviewed_turns, turns_zstd
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        watermark, ingested_at, reviewed_at, reviewed_turns, models_json, turns_zstd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source_key) DO UPDATE SET
         harness = excluded.harness,
         session_id = excluded.session_id,
@@ -666,6 +1196,7 @@ export class MemorySqliteStore {
         ingested_at = excluded.ingested_at,
         reviewed_at = excluded.reviewed_at,
         reviewed_turns = excluded.reviewed_turns,
+        models_json = excluded.models_json,
         turns_zstd = excluded.turns_zstd
     `).run(
       doc.sourceKey,
@@ -683,8 +1214,10 @@ export class MemorySqliteStore {
       now,
       reviewedTurns === cleanedTurns.length ? existing?.reviewed_at ?? now : null,
       reviewedTurns,
+      modelsJson,
       blob,
     )
+    this.indexDialogueProvenance(doc.sourceKey, doc.updatedAt, cleanedTurns, doc.references)
     return { changed: true, compressedBytes, rawChars }
   }
 
@@ -727,31 +1260,96 @@ export class MemorySqliteStore {
       return { status: 'not_found' }
     }
 
+    // The side conversation shares the parent id for search, but must never shadow an id lookup.
     const bySessionId = this.db.prepare(
-      `${selectCols} WHERE session_id = ? ORDER BY updated_at DESC LIMIT 10`,
-    ).all(needle) as Array<Record<string, unknown>>
+      `${selectCols} WHERE session_id = ? AND harness <> ? ORDER BY updated_at DESC LIMIT 10`,
+    ).all(needle, SUPERVISOR_HARNESS) as Array<Record<string, unknown>>
     if (bySessionId.length > 0) return hydrate(bySessionId)
 
     if (needle.length >= 4) {
       const escaped = escapeSqlLike(needle.toLowerCase())
       const byPrefix = this.db.prepare(
-        `${selectCols} WHERE LOWER(source_key) LIKE ? ESCAPE '\\' OR LOWER(session_id) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 10`,
-      ).all(`${escaped}%`, `${escaped}%`) as Array<Record<string, unknown>>
+        `${selectCols} WHERE LOWER(source_key) LIKE ? ESCAPE '\\' OR (harness <> ? AND LOWER(session_id) LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT 10`,
+      ).all(`${escaped}%`, SUPERVISOR_HARNESS, `${escaped}%`) as Array<Record<string, unknown>>
       if (byPrefix.length > 0) return hydrate(byPrefix)
     }
 
     if (needle.length >= 6) {
       const escaped = escapeSqlLike(needle.toLowerCase())
       const bySub = this.db.prepare(
-        `${selectCols} WHERE LOWER(session_id) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 10`,
-      ).all(`%${escaped}%`) as Array<Record<string, unknown>>
+        `${selectCols} WHERE harness <> ? AND LOWER(session_id) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 10`,
+      ).all(SUPERVISOR_HARNESS, `%${escaped}%`) as Array<Record<string, unknown>>
       if (bySub.length > 0) return hydrate(bySub)
     }
 
     return { status: 'not_found' }
   }
 
-  listDialogues(options?: {
+  /** Resolve exclusions against the whole index, never a page of results or a decompressed body. */
+  private excludedKeys(values: readonly string[]): string[] {
+    const keys = new Set<string>()
+    const byKey = this.db.prepare('SELECT 1 FROM dialogues WHERE source_key = ?')
+    const bySession = this.db.prepare('SELECT source_key FROM dialogues WHERE session_id = ?')
+    const byPrefix = this.db.prepare(`SELECT source_key FROM dialogues WHERE source_key LIKE ? ESCAPE '\\'
+      OR (harness <> ? AND session_id LIKE ? ESCAPE '\\') LIMIT 2`)
+    for (const raw of new Set(values)) {
+      const key = raw.trim()
+      if (!key) continue
+      if (byKey.get(key)) {
+        keys.add(key)
+        continue
+      }
+      const sessions = bySession.all(key)
+      if (sessions.length) {
+        for (const row of sessions) keys.add(String(row.source_key))
+      } else if (key.length >= 4) {
+        const prefix = `${escapeSqlLike(key)}%`
+        const matches = byPrefix.all(prefix, SUPERVISOR_HARNESS, prefix)
+        if (matches.length === 1) keys.add(String(matches[0]!.source_key))
+      }
+    }
+    return [...keys]
+  }
+
+  private dialogueWhere(options?: DialogueFilters & { harness?: string; onlyUnreviewed?: boolean }, omitSupervisor = false) {
+    const clauses: string[] = []
+    const params: Array<string | number> = []
+    if (omitSupervisor) {
+      clauses.push('harness <> ?')
+      params.push(SUPERVISOR_HARNESS)
+    }
+    if (options?.harness) {
+      clauses.push('harness = ?')
+      params.push(options.harness)
+    }
+    if (options?.onlyUnreviewed) clauses.push(this.unreadFilter)
+    if (options?.since !== undefined) {
+      clauses.push('updated_at >= ?')
+      params.push(options.since)
+    }
+    if (options?.until !== undefined) {
+      clauses.push('updated_at < ?')
+      params.push(options.until)
+    }
+    const model = options?.model?.trim().toLowerCase() ?? ''
+    const provider = options?.provider?.trim().toLowerCase() ?? ''
+    if (model || provider) {
+      if (this.hasModels) {
+        clauses.push('models_json IS NOT NULL AND matches_dialogue_model(models_json, ?, ?)')
+        params.push(model, provider)
+      } else clauses.push('0')
+    }
+    if (options?.excludeSourceKeys?.length) {
+      const keys = this.excludedKeys(options.excludeSourceKeys)
+      if (keys.length) {
+        clauses.push('source_key NOT IN (SELECT value FROM json_each(?))')
+        params.push(JSON.stringify(keys))
+      }
+    }
+    return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params }
+  }
+
+  listDialogues(options?: DialogueFilters & {
     harness?: string
     onlyUnreviewed?: boolean
     sort?: 'recent' | 'longest'
@@ -759,16 +1357,7 @@ export class MemorySqliteStore {
     offset?: number
   }): StoredDialogueMeta[] {
     if (!this.hasTable('dialogues')) return []
-    const clauses: string[] = []
-    const params: Array<string | number> = []
-    if (options?.harness) {
-      clauses.push('harness = ?')
-      params.push(options.harness)
-    }
-    if (options?.onlyUnreviewed) {
-      clauses.push(this.unreadFilter)
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const { where, params } = this.dialogueWhere(options)
     const orderBy = options?.sort === 'longest'
       ? 'ORDER BY turn_count DESC, raw_chars DESC, updated_at DESC'
       : 'ORDER BY updated_at DESC'
@@ -789,7 +1378,8 @@ export class MemorySqliteStore {
    * Return the most recent dialogues across all harnesses with the latest substantive user turn,
    * optionally filtered to the same workspace directory (`cwdFilter`) to prevent unrelated noise.
    */
-  listRecentWindow(options?: {
+  listRecentWindow(options?: DialogueFilters & {
+    harness?: string
     limit?: number
     cwdFilter?: string
     excludeSourceKey?: string
@@ -800,15 +1390,16 @@ export class MemorySqliteStore {
     if (limit === 0) return []
     const maxChars = Math.max(20, Math.min(options?.maxLastUserChars ?? 80, 300))
     const cwdFilter = options?.cwdFilter?.trim() || undefined
+    const { where, params } = this.dialogueWhere(options, true)
 
     const stmt = this.db.prepare(`
-      SELECT source_key, harness, title, cwd, updated_at, turn_count, turns_zstd
-      FROM dialogues
+      SELECT source_key, harness, title, cwd, updated_at, turn_count, turns_zstd${this.hasModels ? ', models_json' : ''}
+      FROM dialogues ${where}
       ORDER BY updated_at DESC
     `)
 
     const items: RecentDialogueWindowItem[] = []
-    for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
+    for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
       const sourceKey = String(row.source_key)
       if (options?.excludeSourceKey && sourceKey === options.excludeSourceKey) continue
       const rowCwd = String(row.cwd ?? '')
@@ -826,6 +1417,7 @@ export class MemorySqliteStore {
         cwd: rowCwd,
         updatedAt: Number(row.updated_at ?? 0),
         turnCount: Number(row.turn_count ?? 0),
+        ...decodeModels(row.models_json),
         lastUserText,
       })
       if (items.length >= limit) break
@@ -837,34 +1429,33 @@ export class MemorySqliteStore {
    * Stream-scan compressed zstd dialogues without storing an uncompressed FTS5 mirror.
    * Keeps SQLite ~8x smaller while matching arbitrary CJK/ASCII substrings, IDs, and ranked multi-term queries.
    */
-  searchDialogues(query: string, options?: { harness?: string; limit?: number; deepRecallCwd?: string }): DialogueSearchHit[] {
+  searchDialogues(query: string, options?: DialogueFilters & {
+    harness?: string
+    limit?: number
+    deepRecallCwd?: string
+    latest?: boolean
+  }): DialogueSearchHit[] {
     if (!this.hasTable('dialogues')) return []
     const trimmed = query.trim()
     const target = options?.deepRecallCwd
     const limit = Math.max(1, Math.min(options?.limit ?? 20, 100))
+    const { where, params } = this.dialogueWhere(options, options?.latest)
 
     if (!trimmed) {
-      if (target === undefined) {
-        return this.listDialogues({
-          ...(options?.harness !== undefined ? { harness: options.harness } : {}),
-          limit,
-        }).map(m => ({ ...m, snippet: m.title }))
-      }
-      const params: Array<string | number> = []
-      const where = options?.harness ? 'WHERE harness = ?' : ''
-      if (options?.harness) params.push(options.harness)
+      const preferWorkspace = !!target && !options?.latest
+      if (!preferWorkspace) params.push(limit)
       const stmt = this.db.prepare(`
         SELECT ${this.dialogueColumns}
         FROM dialogues
         ${where}
         ORDER BY updated_at DESC
+        ${preferWorkspace ? '' : 'LIMIT ?'}
       `)
       const local: DialogueSearchHit[] = []
       const other: DialogueSearchHit[] = []
       for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
         const meta = rowToMeta(row)
-        const same = target.length > 0 && isSameWorkspaceCwd(meta.cwd, target)
-        if (same) {
+        if (!preferWorkspace || isSameWorkspaceCwd(meta.cwd, target)) {
           local.push({ ...meta, snippet: meta.title })
           if (local.length >= limit) break
         } else if (other.length < limit) {
@@ -873,10 +1464,6 @@ export class MemorySqliteStore {
       }
       return [...local, ...other].slice(0, limit)
     }
-
-    const params: Array<string | number> = []
-    const where = options?.harness ? 'WHERE harness = ?' : ''
-    if (options?.harness) params.push(options.harness)
 
     const stmt = this.db.prepare(`
       SELECT ${this.dialogueColumns}, turns_zstd
@@ -891,14 +1478,10 @@ export class MemorySqliteStore {
       if (terms.length === 0) return []
       const hits: DialogueSearchHit[] = []
       for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
-        const sourceKey = String(row.source_key ?? '')
-        const sessionId = String(row.session_id ?? '')
-        const harness = String(row.harness ?? '')
-        const title = String(row.title ?? '')
-        const cwd = String(row.cwd ?? '')
-        const metaHaystack = `${sourceKey}\n${sessionId}\n${harness}\n${title}\n${cwd}`.toLowerCase()
+        const meta = rowToMeta(row)
+        const metaHaystack = searchMetadata(meta)
         if (terms.every(t => metaHaystack.includes(t))) {
-          hits.push({ ...rowToMeta(row), snippet: title })
+          hits.push({ ...meta, snippet: meta.title })
           if (hits.length >= limit) break
           continue
         }
@@ -912,9 +1495,9 @@ export class MemorySqliteStore {
         const fullLower = `${metaHaystack}\n${joined.toLowerCase()}`
         if (!terms.every(t => fullLower.includes(t))) continue
         const best = findBestMatchingTurn(turns, terms, [])
-        const snippet = best.text ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : terms) : (extractMatchSnippet(joined, terms) || title)
+        const snippet = best.text ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : terms) : (extractMatchSnippet(joined, terms) || meta.title)
         hits.push({
-          ...rowToMeta(row),
+          ...meta,
           snippet: attributedText(turns[best.turnIndex ?? -1], snippet),
           ...(best.turnIndex !== undefined ? { matchedTurn: best.turnIndex } : {}),
         })
@@ -929,15 +1512,11 @@ export class MemorySqliteStore {
 
     const ranked: Array<{ hit: DialogueSearchHit; score: number }> = []
     for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
-      const sourceKey = String(row.source_key ?? '')
-      const sessionId = String(row.session_id ?? '')
-      const harness = String(row.harness ?? '')
-      const title = String(row.title ?? '')
-      const cwd = String(row.cwd ?? '')
-      const sourceKeyLower = sourceKey.toLowerCase()
-      const sessionIdLower = sessionId.toLowerCase()
-      const metaHaystack = `${sourceKeyLower}\n${sessionIdLower}\n${harness.toLowerCase()}\n${title.toLowerCase()}\n${cwd.toLowerCase()}`
-      const same = target.length > 0 && isSameWorkspaceCwd(cwd, target)
+      const meta = rowToMeta(row)
+      const sourceKeyLower = meta.sourceKey.toLowerCase()
+      const sessionIdLower = meta.sessionId.toLowerCase()
+      const metaHaystack = searchMetadata(meta)
+      const same = !options?.latest && target.length > 0 && isSameWorkspaceCwd(meta.cwd, target)
 
       let idBonus = 0
       const metaMatched = new Set<string>()
@@ -958,7 +1537,8 @@ export class MemorySqliteStore {
 
       if (idBonus >= 60 && terms.length === 1) {
         const score = idBonus + 30 + 23 + metaMatched.size * 4 + (same ? 12 : 0)
-        ranked.push({ hit: { ...rowToMeta(row), snippet: title }, score })
+        ranked.push({ hit: { ...meta, snippet: meta.title }, score })
+        if (options?.latest && ranked.length >= limit) break
         continue
       }
 
@@ -995,18 +1575,19 @@ export class MemorySqliteStore {
 
       const snippet = best.text
         ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : pairs, 180)
-        : title
+        : meta.title
       ranked.push({
         hit: {
-          ...rowToMeta(row),
-          snippet: attributedText(turns[best.turnIndex ?? -1], snippet || title),
+          ...meta,
+          snippet: attributedText(turns[best.turnIndex ?? -1], snippet || meta.title),
           ...(best.turnIndex !== undefined ? { matchedTurn: best.turnIndex } : {}),
         },
         score,
       })
+      if (options?.latest && ranked.length >= limit) break // SQL is already ordered by time.
     }
 
-    ranked.sort((a, b) => b.score - a.score || b.hit.updatedAt - a.hit.updatedAt)
+    if (!options?.latest) ranked.sort((a, b) => b.score - a.score || b.hit.updatedAt - a.hit.updatedAt)
     return ranked.slice(0, limit).map(item => item.hit)
   }
 
@@ -1050,6 +1631,10 @@ export class MemorySqliteStore {
           if (!Number.isSafeInteger(n) || offset === undefined) throw new Error(`无效的用户发言编号：${n}`)
           if (offset >= through) throw new Error(`用户 · ${n} 超出 throughTurns 已阅范围。`)
           if (doc.turns[offset]!.adoption) throw new Error(`用户 · ${n} 来自 Tab，改动请从 observations 研究。`)
+          const quoted = doc.turns[offset]!.quoted
+          if (quoted && quoted.ratio >= 0.75) {
+            throw new Error(`用户 · ${n} 主体为转贴内容（${quoteLabel(quoted)}），请勿当作真人原话挑选。`)
+          }
           insert.run(key, offset)
         }
       }
@@ -1058,6 +1643,12 @@ export class MemorySqliteStore {
   }
 
   deleteDialogue(sourceKey: string): boolean {
+    if (this.hasTable('assistant_line_hashes')) {
+      this.db.prepare('DELETE FROM assistant_line_hashes WHERE source_key = ?').run(sourceKey)
+    }
+    if (this.hasTable('dialogue_links')) {
+      this.db.prepare('DELETE FROM dialogue_links WHERE from_key = ? OR to_key = ?').run(sourceKey, sourceKey)
+    }
     const res = this.db.prepare('DELETE FROM dialogues WHERE source_key = ?').run(sourceKey)
     return Number(res.changes ?? 0) > 0
   }
@@ -1067,9 +1658,12 @@ export class MemorySqliteStore {
     this.db.exec('BEGIN')
     try {
       const d = this.db.prepare(`UPDATE dialogues SET reviewed_at = NULL, reviewed_turns = 0
-        WHERE reviewed_at IS NOT NULL OR reviewed_turns > 0`).run()
+        WHERE harness <> ? AND (reviewed_at IS NOT NULL OR reviewed_turns > 0)`).run(SUPERVISOR_HARNESS)
       const o = this.db.prepare('UPDATE observer_cases SET reviewed_at = NULL WHERE reviewed_at IS NOT NULL').run()
-      this.db.exec('DELETE FROM supervisor_picks')
+      // Memory picks will be selected anew. Supervisor inputs bypass that pass, so requeue them here.
+      this.db.prepare(`DELETE FROM supervisor_picks WHERE source_key NOT IN
+        (SELECT source_key FROM dialogues WHERE harness = ?)`).run(SUPERVISOR_HARNESS)
+      this.db.exec('UPDATE supervisor_picks SET reviewed_at = NULL')
       for (const key of [
         'memory_initialized', 'last_auto_maintain_at', 'last_auto_study_at', 'research_recent_topics', 'research_last_study',
         'supervisor_seen_at', 'maintainer_session_id', 'maintainer_session_id:memory', 'maintainer_session_id:supervisor',
@@ -1262,6 +1856,7 @@ function rowToMeta(r: Record<string, unknown>): StoredDialogueMeta {
     rawPath: String(r.raw_path ?? ''),
     startedAt: Number(r.started_at ?? 0),
     updatedAt: Number(r.updated_at ?? 0),
+    ...decodeModels(r.models_json),
     turnCount: Number(r.turn_count ?? 0),
     rawChars: Number(r.raw_chars ?? 0),
     compressedBytes: Number(r.compressed_bytes ?? 0),
@@ -1270,12 +1865,6 @@ function rowToMeta(r: Record<string, unknown>): StoredDialogueMeta {
     reviewedAt: r.reviewed_at === null || r.reviewed_at === undefined ? null : Number(r.reviewed_at),
     reviewedTurns: Number(r.reviewed_turns),
   }
-}
-
-function deriveTitle(turns: readonly DialogueTurn[]): string {
-  const firstUser = turns.find(t => t.role === 'user')?.text ?? turns[0]?.text ?? ''
-  const firstLine = firstUser.split(/\r?\n/).find(l => l.trim().length > 0)?.trim() ?? 'Untitled'
-  return firstLine.slice(0, 80)
 }
 
 function escapeSqlLike(raw: string): string {

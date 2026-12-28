@@ -9,7 +9,7 @@ import path from 'node:path'
 import { expandHome } from './shared-config.ts'
 import { phraseCoverage, tokenizeQuery, type RecallQuery } from './recall-query.ts'
 import { walkLibraryFiles, type SpacePaths } from './space-fs.ts'
-import { isBroadContainerDir, normalizeCwdKey } from './sqlite-store.ts'
+import { formatLocalStamp, isBroadContainerDir, normalizeCwdKey } from './sqlite-store.ts'
 
 export interface LibraryHeading {
   readonly level: 1 | 2 | 3
@@ -36,6 +36,9 @@ export interface LibrarySearchHit {
   readonly snippet: string
   readonly matchedWorkspace: boolean
   readonly score: number
+  readonly mtimeMs?: number
+  readonly workspaces?: readonly string[]
+  readonly staleUnreadCount?: number
 }
 
 interface ParsedFrontmatter {
@@ -55,6 +58,7 @@ interface ParsedLibraryFile {
   readonly scope: MarkdownScope
   readonly relPath: string
   readonly sizeBytes: number
+  readonly mtimeMs: number
   readonly summary: string
   readonly title: string
   readonly workspaces: readonly string[]
@@ -370,6 +374,7 @@ function parseMarkdownFile(
     scope,
     relPath,
     sizeBytes: stat.size,
+    mtimeMs: Math.round(stat.mtimeMs),
     summary,
     title: firstH1,
     workspaces: fm.workspaces,
@@ -687,6 +692,7 @@ function searchFile(file: ParsedLibraryFile, query: RecallQuery, matchedWorkspac
     if (!rawScore || (!contentMatch && metadataOnlyHit)) continue
 
     rawScore += 6 * matchedTerms / terms.length + (contentMatch ? 2 : 0) + (matchedWorkspace ? 3.5 : 0)
+    const boundWorkspaces = file.workspaces.length ? file.workspaces : file.sourceRoots
     const hit: LibrarySearchHit = {
       scope: file.scope,
       path: file.relPath,
@@ -696,6 +702,8 @@ function searchFile(file: ParsedLibraryFile, query: RecallQuery, matchedWorkspac
       snippet: extractMatchSnippet(sec.text || sec.heading, coverage ? pairs : terms),
       matchedWorkspace,
       score: Number((rawScore * scopeMultiplier).toFixed(2)),
+      mtimeMs: file.mtimeMs,
+      ...(boundWorkspaces.length ? { workspaces: boundWorkspaces } : {}),
     }
     if (contentMatch) contentHits.push(hit)
     else metadataOnlyHit = hit
@@ -713,7 +721,14 @@ export function formatLibrarySearchHits(hits: readonly LibrarySearchHit[]): stri
     const loc = `${hit.scope}/${hit.path}:L${hit.startLine}-L${hit.endLine}`
     const tag = hit.matchedWorkspace ? ' [current project]' : ''
     const secLabel = hit.heading ? ` | ${hit.heading}` : ''
-    lines.push(`- ${loc}${tag}${secLabel}`)
+    const freshnessParts: string[] = []
+    if (hit.mtimeMs) freshnessParts.push(`updated ${formatLocalStamp(hit.mtimeMs).slice(0, 10)}`)
+    if (hit.staleUnreadCount && hit.staleUnreadCount > 0) {
+      const noun = hit.staleUnreadCount === 1 ? 'session' : 'sessions'
+      freshnessParts.push(`${hit.staleUnreadCount} unread newer workspace ${noun} — verify against dialogues`)
+    }
+    const freshness = freshnessParts.length ? ` (${freshnessParts.join(' · ')})` : ''
+    lines.push(`- ${loc}${tag}${secLabel}${freshness}`)
     if (hit.snippet) {
       lines.push(`    ${hit.snippet}`)
     }
