@@ -8,6 +8,7 @@ import type { SpacePaths } from '../storage/space-fs.ts'
 export const standpoint = [
   '先认清当前是什么场景、处在哪个阶段：什么是眼下的重点，什么不该展开。',
   '按对应监督记忆切到用户在该场景的站位，只看眼前真实原件（区分实际交付内容与模型的汇报自评），对齐该场景下的 Taste、方向与驱使方式。',
+  '凡属对外交付件（包括供用户填写、答复或对外提交的文字与文档，即便直接输出在对话里而未落文件），都要重点把关：既对照前文已查清的实情看有无漏项或把同一因果拆散，也切到未见过本场对话的外部接收方视角看表述是否自然、依据是否扎实。',
 ].join('\n')
 
 export const digest = (text: string) => createHash('sha256').update(text).digest('hex')

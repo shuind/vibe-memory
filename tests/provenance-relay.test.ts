@@ -6,6 +6,7 @@ import { PassThrough, Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { buildSessionHeader, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { observe } from '../src/agent/observe.ts'
+import { buildMaintainerGuides } from '../src/agent/prompt.ts'
 import { serveMcp } from '../src/cli/mcp.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { executeLocalDeepRecall, formatLocalDeepRecall } from '../src/storage/deep-recall.ts'
@@ -321,4 +322,8 @@ test('title cleanup, external paste wrappers, MCP shared-process warning, and ob
   })
   assert.match(seenPrompt, /turnOrigins/)
   assert.match(seenPrompt, /转贴 ChatGPT 对话/)
+  assert.match(seenPrompt, /对外交付件/)
+  const guides = buildMaintainerGuides({ spaceId: 'default', spaceLabel: '默认', paths, tokenLimit: 300 })
+  assert.match(guides.memory, /对外交付件/)
+  assert.match(guides.supervisor, /对外交付件/)
 })

@@ -82,7 +82,7 @@ CLI 从宿主实际传入的 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`CLAUDE_CODE
 
 - **何时旁观。** 在空闲会话首次开启、主回合完成、点「看一眼」或发私聊时，从主会话当前完整事件前缀建立独立内存分叉，沿用主模型、工作目录、预设与工具声明。自动代发开启时，还会在一轮执行至少 4 个带工具的步骤且持续至少 30 秒后抽检；同轮再查至少间隔 75 秒并有 4 个新工具步骤。没有定时分叉。每次最多 8 个模型步骤、120 秒，另计用量。
 - **Codex 缓存。** 对 `openai-codex`，若 Codex Connect 提供 `openaiCodexForkCache` 服务，有主会话前缀的实时监督者会沿用主会话的远端会话标识和缓存键。旁观和分叉内私聊仍用独立的 DSH 日志与连接，不改写主会话续传。盲测、后台维护和其他子代理不参与。旧版连接器没有此服务时仍按独立会话请求。
-- **只读查证。** 分叉优先核对原件，不把主模型自评当作交付。保留主会话的工具声明；在 TypeScript Hybrid / PTC 下，`run_code` 仅接受参数为字面量的只读调用（如 `inspect(await tools.deeprecall({query:"关键词"}))`），可批量检索。分叉检查完整语法树，宿主仍逐项执行权限检查。网页检索仅在开启公开搜索且非私聊时可用。写文件、任意代码、提权和审批均不放行。盲测使用无工具、无工作区、无历史的空白会话。
+- **只读查证。** 分叉优先核对原件，不把主模型自评当作交付；凡属对外交付件（含对话里直接产出的待填写、答复或提交文字与独立文档）均作为关键原件重点把关实情因果与外部阅读自然度。保留主会话的工具声明；在 TypeScript Hybrid / PTC 下，`run_code` 仅接受参数为字面量的只读调用（如 `inspect(await tools.deeprecall({query:"关键词"}))`），可批量检索。分叉检查完整语法树，宿主仍逐项执行权限检查。网页检索仅在开启公开搜索且非私聊时可用。写文件、任意代码、提权和审批均不放行。盲测使用无工具、无工作区、无历史的空白会话。
 - **随时对话。** 在副驾栏问进展、交代本场要求或说「停掉它，让它只写黄金三章」「重发」「给主会话压缩一下」「接下来你自动推」「先别自动发了」。新消息会中断旧判断，合并未答复的原话。咨询只在副驾回复；即时指令可单次执行，不要求先开自动代发。
 - **自动代发。** 委托范围内可接话、叫停、叫停纠偏、中途插话、撤回或替换自己未消费的消息。主会话只收纯正文，来源保存在 `source`，回放时才加标记。真人输入时撤下未消费代发，礼让到真人这轮结束，不关闭自动。没有建议就待命，不设轮数上限。
 - **压缩与提问。** 结合宿主的上下文用量判断，空闲时调用原生 `/compact`，运行中可安排收尾后压缩；完成后重新分叉。仅在有明确委托依据时可代答主会话问题；开放分岔或安全审批交给真人。
@@ -107,7 +107,7 @@ CLI 从宿主实际传入的 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`CLAUDE_CODE
 
 ```powershell
 # 从 GitHub Release 下载 shuind-vibe-memory-<version>.tgz 后全局安装（需 Node >= 24.9）
-npm install -g ./shuind-vibe-memory-0.4.3.tgz
+npm install -g ./shuind-vibe-memory-0.4.4.tgz
 
 # 初始化共享配置与空间 maintainer/memory/AGENTS.md、maintainer/supervisor/AGENTS.md
 vibe-memory init
@@ -124,10 +124,10 @@ vibe-memory doctor
 
 ```powershell
 # CLI / 默认 profile
-dsh plugin add ./shuind-vibe-memory-0.4.3.tgz
+dsh plugin add ./shuind-vibe-memory-0.4.4.tgz
 
 # DSH Desktop（Windows）
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.4.3.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.4.4.tgz
 ```
 
 ## 开发与验证
