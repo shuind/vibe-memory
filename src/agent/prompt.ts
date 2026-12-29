@@ -64,9 +64,14 @@ export function buildMemoryMaintainerGuide({ spaceId, spaceLabel, paths, tokenLi
   ].join('\n')
 }
 
+const supervisorMaintainerRole = '你是监督记忆的维护者，任务是维护监督者需要的记忆，可以查看对监督者的要求来维护相应的记忆。'
+
 export function buildSupervisorMaintainerGuide({ spaceId, spaceLabel, paths, tokenLimit }: GuideOptions): string {
   return [
     `# 监督维护 · ${spaceLabel} (${spaceId})`,
+    ``,
+    supervisorMaintainerRole,
+    '监督者的要求见 `@shuind/vibe-memory` 包内 `src/agent/observe.ts` 的 `purpose` 和 `instructions`，仅供维护时对照。',
     ``,
     `空间根目录：\`${paths.rootDir}\``,
     ``,
@@ -153,6 +158,7 @@ export function buildSupervisorWakePrompt(options: {
 }): string {
   const lines = [
     options.manual ? WAKE_HEADS.supervisor.manual : WAKE_HEADS.supervisor.auto,
+    supervisorMaintainerRole,
     relayNote,
     privateNote,
   ]

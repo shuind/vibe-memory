@@ -8,6 +8,7 @@ import {
   buildMemoryMaintainerGuide,
   buildMemoryWakePrompt,
   buildSupervisorMaintainerGuide,
+  buildSupervisorWakePrompt,
 } from '../src/agent/prompt.ts'
 import { prepareResearch } from '../src/agent/research.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
@@ -319,6 +320,13 @@ test('prompt local timestamps, concise maintenance principles, and trimmed SKILL
   assert.ok(!memGuide.includes('不授予操作权限'))
 
   const supGuide = buildSupervisorMaintainerGuide(opts)
+  const role = '你是监督记忆的维护者'
+  assert.ok(supGuide.split('\n')[2]?.startsWith(role))
+  assert.ok(supGuide.includes('src/agent/observe.ts'))
+  assert.ok(!memGuide.includes(role))
+  for (const manual of [true, false]) {
+    assert.ok(buildSupervisorWakePrompt({ manual, research: '' }).includes(role))
+  }
   assert.ok(supGuide.includes('反例或场景性替代解释'))
   assert.ok(supGuide.includes('不算多份独立证据'))
   assert.ok(supGuide.includes('quoted'))
