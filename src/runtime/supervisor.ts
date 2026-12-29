@@ -6,6 +6,7 @@ import type { ObserverAgent } from '../agent/observer-model.ts'
 import { SUPERVISOR_TEXT_LIMIT, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import type { SupervisorHost } from './supervisor-host.ts'
 import type { SpacePaths } from '../storage/space-fs.ts'
+import { foldQuotedUserText, quoteLabel } from '../storage/dialogue-provenance.ts'
 import { adoptionLabel, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
 import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
 
@@ -373,15 +374,25 @@ export class Supervisor {
       this.feedback = ''
       if (!relay && reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
         const adoption = tab ? (reply === tab.text ? 'tab' : 'tab-edited') : undefined
-        const body = reply.slice(0, 2000)
-        this.feedback = adoption === 'tab-edited' ? `[${adoptionLabel(adoption)}] 原建议：${tab!.text}\n实际发送：${body}`
-          : adoption ? `[${adoptionLabel(adoption)}] ${body}` : body
+        const ownSourceKey = `dsh:${this.options.parent.session.id}`
+        let quoted: ObserverCase['replyQuoted']
+        try { quoted = this.options.store.detectQuote(reply, ownSourceKey, event.time) } catch {}
+        const displayReply = quoted ? foldQuotedUserText(reply, quoted, -1, 400) : reply
+        const body = displayReply.slice(0, 2000)
+        const tags: string[] = []
+        if (adoption) tags.push(adoptionLabel(adoption))
+        if (quoted) tags.push(quoteLabel(quoted))
+        const prefix = tags.length ? `[${tags.join(' · ')}] ` : ''
+        this.feedback = adoption === 'tab-edited' ? `${prefix}原建议：${tab!.text}\n实际发送：${body}`
+          : `${prefix}${body}`
         try {
           if (adoption) this.options.store.recordTabAdoption(this.options.parent.session.id, event.data.id, adoption)
           // A refresh while the user edited may have replaced the displayed forecast.
           if (prediction && (!tab || tab.suggestionAt === this.view.updatedAt)) {
+            const replySource: ObserverCase['replySource'] = adoption ?? (quoted && quoted.ratio >= 0.7 ? 'quoted' : 'manual')
             this.options.store.saveObserverCase({ ...prediction, replySeq: Number(event.seq),
-              repliedAt: event.time, reply: body, replySource: adoption ?? 'manual' })
+              repliedAt: event.time, reply: body, replySource,
+              ...(quoted ? { replyQuoted: quoted } : {}) })
           }
         } catch { this.view.error = '本次对照未能保存。' }
       }

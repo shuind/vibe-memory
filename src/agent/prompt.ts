@@ -9,7 +9,7 @@
 import type { StoredDialogueMeta } from '../contracts/types.ts'
 import type { MaintainerGuides, SpacePaths } from '../storage/space-fs.ts'
 
-export const replyEvidence = '回复来源：manual 为未使用 Tab 的真人输入；tab（Tab 原样采纳）只说明建议合用，tab-edited（Tab 修改后发送）只看相对建议的改动。两种采纳都不是独立预测命中，不把模型措辞学成用户口吻。旧记录缺来源时不猜。'
+export const replyEvidence = '回复来源：manual 为未使用 Tab 且非主体转贴的真人输入；quoted 为主体是转贴的模型输出（非真人原话）；tab（Tab 原样采纳）只说明建议合用，tab-edited（Tab 修改后发送）只看相对建议的改动。采纳与转贴都不是独立预测命中，不把模型措辞学成用户口吻。旧记录缺来源时不猜。'
 
 const relayNote = '【监督者代发】或 [监督者代发] 是模型给主 Agent 的代发消息，不是用户发言、评价或授权。'
 const privateNote = 'dsh-supervisor:<id> 只收录用户对副驾说的原话，用于监督校准，不是主会话指令、项目事实或授权，不写进普通记忆。'
@@ -42,8 +42,8 @@ export function buildMemoryMaintainerGuide({ spaceId, spaceLabel, paths, tokenLi
     `- 记忆维护者：现实情况一直在变，干活模型的老毛病也要跨好几场才看得出来，单场会话只看得到一时。记忆维护者看着所有会话和实际环境，让 \`memory/\` 一直跟得上当下。`,
     ``,
     `## 方法与边界`,
-    `- 情况：本机与远端环境、工具链路、跨项目事实、各项目现状（仓库/分支/版本、入口、已定取舍、验证方式）。只补当前工作区直接读不到、重新摸索要付代价或会摸错的实况；对照实际环境与新对话核准现状，过时的原地替换或移入 \`../../archive/\`。`,
-    `- 做法：干活模型跨多场反复被纠正的那几类活（如写文档），整理成可执行的具体步骤，按任务挂在 \`MEMORY.md\` 索引上按需取用；不写空禁令（模型看不见自己正在犯的毛病，禁令无效），真能让第一稿少挨一次同类纠正才留。`,
+    `- 情况：本机与远端环境、工具链路、跨项目事实、各项目现状（仓库/分支/版本、入口、已定取舍、验证方式）。只补当前工作区直接读不到、重新摸索要付代价或会摸错的实况；对照实际环境与新对话核准现状，覆盖旧结论前核对是否同一项目、工作区与适用条件，过时的原地替换或移入 \`../../archive/\`。`,
+    `- 做法：干活模型跨多场反复被纠正的那几类活（如写文档），整理成可执行的具体步骤，按任务挂在 \`MEMORY.md\` 索引上按需取用；写清适用条件与失败原因/重试条件，不把单次环境故障写成永久禁令，也不写空禁令（模型看不见自己正在犯的毛病，禁令无效），真能让第一稿少挨一次同类纠正才留。`,
     `- 不放空洞身份、口号与人设。`,
     `- \`../../memory/MEMORY.md\`（≤${tokenLimit} Token）只放索引，按项目和任务列子文件，干活模型按需打开。绑定特定仓库的子文件顶栏写 \`workspaces: ["C:/path/to/repo"]\`；子文件首行 \`# 标题｜一句话定位\`。`,
     `- 不用人称代词，直写内容，不记聊天经过。`,
@@ -84,7 +84,8 @@ export function buildSupervisorMaintainerGuide({ spaceId, spaceLabel, paths, tok
     ``,
     `## 校准`,
     `- 看过答案不假装自己试判。`,
-    `- 在线 \`dialogues observations\` 对照：只看该篇上次修改之后的新记录，结合当时可见的依据看监督判断与用户随后真实反应的偏差；用户没接建议不等于否定。`,
+    `- 在线 \`dialogues observations\` 对照：只看该篇上次修改之后的新记录，结合当时可见的依据看监督判断与用户随后真实反应的偏差；用户换话题、继续聊或没接建议均不自动等于认可或否定。`,
+    `- 推广前自检：准备把单次交手推广成长期认知前先找反例或场景性替代解释；同一句话的跨端转贴、模型复述、Tab 原样采纳不算多份独立证据。`,
     `- ${replyEvidence}`,
     `- 后台与当面分工：后台研究只把备好的候选材料与认知写进 \`./QUESTIONS.md\`（\`## \` 分节，不进 \`recall\`）；落进 \`../../supervisor/\` 都在当面，一次一条，摊出原件和要写的那句认知，用户定了再下一条。`,
     `- \`memory_blind_test\` 只作正文交付类的旁证，题库 \`../../.meta/judgments.json\` 不看。`,
@@ -128,7 +129,9 @@ export function buildMemoryWakePrompt(options: {
   }
   lines.push(`新增/变动的未读纯对话（共 ${unreviewed.length} 条）：`)
   for (const d of unreviewed.slice(0, 30)) {
-    const date = new Date(d.updatedAt).toISOString().slice(0, 16).replace('T', ' ')
+    const dt = new Date(d.updatedAt)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const date = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
     lines.push(`- ${d.sourceKey} | [${d.harness}] ${d.title} (offset=${d.reviewedTurns}, 新增 ${d.turnCount - d.reviewedTurns}/${d.turnCount} 轮, ${date}${d.cwd ? `, cwd=${d.cwd}` : ''})`)
   }
   if (unreviewed.length > 30) {

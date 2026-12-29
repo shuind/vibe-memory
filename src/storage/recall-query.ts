@@ -1,7 +1,29 @@
-/** Keep identifiers and short keywords literal. For unspaced Chinese questions,
- * also try overlapping pairs, without needing a dictionary or a second index. */
+/** Remove balanced presentation wrappers without changing identifiers such as
+ * fn(x), array[0], std::vector<int>, C++, source:key or file paths. */
+function unwrapQueryTerm(term: string): string {
+  const wrappers: Record<string, string> = { '(': ')', '[': ']', '{': '}' }
+  while (term.length >= 2 && wrappers[term[0]!] === term.at(-1)) {
+    const open = term[0]!
+    const close = wrappers[open]!
+    let depth = 0
+    let enclosesWholeTerm = true
+    for (let i = 0; i < term.length; i++) {
+      if (term[i] === open) depth++
+      if (term[i] === close) depth--
+      if (depth === 0 && i < term.length - 1) { enclosesWholeTerm = false; break }
+    }
+    if (!enclosesWholeTerm || depth !== 0) break
+    term = term.slice(1, -1)
+  }
+  return /^[()[\]{}]+$/.test(term) ? '' : term
+}
+
+/** Keep identifiers and short keywords literal. Quotes/backticks are presentation
+ * delimiters here, not a phrase-query language. Keep apostrophes inside words.
+ * For unspaced Chinese questions, also try overlapping pairs without an index. */
 export function tokenizeQuery(query: string) {
-  const parts = query.toLowerCase().split(/[\s，。！？、；：“”‘’（）【】,!?;]+|(?<=\p{Script=Han})(?=[a-z])|(?<=[a-z0-9])(?=\p{Script=Han})/u).filter(Boolean)
+  const parts = query.toLowerCase().split(/[\s，。！？、；：“”‘’（）【】,!?;"`]+|(?<![\p{L}\p{N}_])'|'(?![\p{L}\p{N}_])|(?<=\p{Script=Han})(?=[a-z])|(?<=[a-z0-9])(?=\p{Script=Han})/u)
+    .map(unwrapQueryTerm).filter(Boolean)
   const terms = [...new Set(parts)]
   const pairs = new Set<string>()
   for (const part of terms) {

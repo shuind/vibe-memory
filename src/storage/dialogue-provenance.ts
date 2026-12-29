@@ -11,6 +11,7 @@ import type { DialogueQuote, DialogueTurn } from '../contracts/types.ts'
 export interface IndexedAssistantLine {
   readonly hash: string
   readonly turnIdx: number
+  readonly timestamp?: number
 }
 
 export interface AssistantLineHit {
@@ -71,7 +72,11 @@ export function extractAssistantLineHashes(turns: readonly DialogueTurn[]): Inde
       const hash = hashNormalizedLine(norm)
       if (seen.has(hash)) continue
       seen.add(hash)
-      out.push({ hash, turnIdx: i })
+      out.push({
+        hash,
+        turnIdx: i,
+        ...(typeof turn.timestamp === 'number' && Number.isFinite(turn.timestamp) && turn.timestamp > 0 ? { timestamp: turn.timestamp } : {}),
+      })
     }
   }
   return out
@@ -114,6 +119,38 @@ export function sameDialogueQuote(a: DialogueQuote | undefined, b: DialogueQuote
     && a.ratio === b.ratio
     && a.lineRange?.[0] === b.lineRange?.[0]
     && a.lineRange?.[1] === b.lineRange?.[1]
+}
+
+const REPORT_TAIL_RE = /^(?:[-+*•]\s|\d+[.)]\s|#{1,6}\s|>|```|\||---|\\+$)/
+const ASSISTANT_CLOSING_RE = /(?:[?？]\s*$|要不要|是否需要|需要我|要直接按|请确认|可以继续|下一步建议)/
+
+/**
+ * Strip a user's own short trailing instruction (e.g. "实现一下", "看下这个") after a blank line
+ * from an external paste wrapper's lineRange so folding never swallows real human input.
+ */
+function trimTrailingUserInstruction(lines: readonly string[], startLine: number, lastAnchorLine: number): number {
+  let end = lines.length - 1
+  while (end > lastAnchorLine && !lines[end]!.trim()) end--
+  if (end <= lastAnchorLine) return end
+
+  // Find the blank line separating the final paragraph from the pasted report body.
+  let paraStart = end
+  while (paraStart > lastAnchorLine && lines[paraStart - 1]!.trim()) paraStart--
+  const hasBlankSeparator = paraStart > lastAnchorLine && !lines[paraStart - 1]!.trim()
+  if (!hasBlankSeparator) return end
+
+  const paraLines = lines.slice(paraStart, end + 1).map(l => l.trim()).filter(Boolean)
+  const paraText = paraLines.join('\n')
+  if (!paraText || paraLines.length > 3 || paraText.length > 120) return end
+  // Keep markdown report fragments, isolated escapes/rules, and assistant closing questions inside the quote.
+  if (paraLines.some(l => REPORT_TAIL_RE.test(l) || TRACE_LINE_RE.test(l))) return end
+  if (ASSISTANT_CLOSING_RE.test(paraText)) return end
+  if (/\[[^\]]+\]\([^)]*\)/.test(paraText) || /^https?:\/\//.test(paraText)) return end
+  if (paraStart <= startLine) return end
+
+  let prev = paraStart - 1
+  while (prev > startLine && !lines[prev]!.trim()) prev--
+  return Math.max(lastAnchorLine, prev)
 }
 
 const SHORT_HEADING_RE = /^(?:#{1,4}\s+|[一二三四五六七八九十]+[、.．]\s*|---+$)/
@@ -177,6 +214,8 @@ export function detectQuotedUserTurn(
           if (!acc) {
             acc = { lineIndices: [], chars: 0, turnChars: new Map(), updatedAt: hit.updatedAt }
             bySource.set(hit.sourceKey, acc)
+          } else if (hit.updatedAt < acc.updatedAt) {
+            acc.updatedAt = hit.updatedAt
           }
           acc.lineIndices.push(entry.lineIdx)
           acc.chars += entry.chars
@@ -214,7 +253,7 @@ export function detectQuotedUserTurn(
   const chatgptIdx = lines.findIndex(line => CHATGPT_REF_RE.test(line.trim()))
   if (chatgptIdx !== -1 && text.length >= 200) {
     const reqIdx = lines.findIndex((line, i) => i > chatgptIdx && MY_REQUEST_RE.test(line.trim()))
-    const endLine = reqIdx !== -1 ? reqIdx : lines.length - 1
+    const endLine = reqIdx !== -1 ? reqIdx : trimTrailingUserInstruction(lines, chatgptIdx, chatgptIdx)
     const chars = lines.slice(chatgptIdx, endLine + 1).join('\n').trim().length
     return {
       external: 'chatgpt',
@@ -231,7 +270,8 @@ export function detectQuotedUserTurn(
     }
     if (traceIndices.length >= 2) {
       const startLine = traceIndices[0]!
-      const endLine = lines.length - 1
+      const lastTraceLine = traceIndices[traceIndices.length - 1]!
+      const endLine = trimTrailingUserInstruction(lines, startLine, lastTraceLine)
       const chars = lines.slice(startLine, endLine + 1).join('\n').trim().length
       if (chars >= 300) {
         return {
@@ -275,7 +315,9 @@ export function foldQuotedUserText(text: string, quoted: DialogueQuote | undefin
   const origin = quoted.sourceKey
     ? `来源 ${quoted.sourceKey}${quoted.turn !== undefined ? ` #${quoted.turn + 1}` : ''}`
     : quoteLabel(quoted)
-  const stub = `[已折叠转贴 ${formatCompactChars(quoted.chars)}，${origin}；传 offset=${turnIdx} 展开全文]`
+  const stub = turnIdx >= 0
+    ? `[已折叠转贴 ${formatCompactChars(quoted.chars)}，${origin}；传 offset=${turnIdx} 展开全文]`
+    : `[已折叠转贴 ${formatCompactChars(quoted.chars)}，${origin}]`
   return [before, stub, after].filter(Boolean).join('\n\n')
 }
 

@@ -26,6 +26,9 @@ export async function syncSpaceDialogues(options: {
   signal?: AbortSignal
 }): Promise<SpaceSyncSummary> {
   const { settings, space, spaceDir, store, harness, sessionQuery, signal } = options
+  if (store.readOnly) {
+    return { spaceId: space.id, dshIngested: 0, dshSkipped: 0, externalResults: [], totalIngested: 0, errors: [] }
+  }
   const errors: string[] = []
   // Extractors run in parallel; SQLite batches are committed synchronously on the host.
   const sources = harness === 'dsh' || signal?.aborted ? []

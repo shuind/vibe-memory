@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { foldQuotedUserText, quoteLabel } from '../storage/dialogue-provenance.ts'
 import { walkLibraryFiles, type SpacePaths } from '../storage/space-fs.ts'
 import { SUPERVISOR_HARNESS, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { imitationMaterial, replyEvidence } from './prompt.ts'
@@ -92,7 +93,19 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
       replyEvidence,
       '只拿 observedAt 晚于对应场景篇最后修改时间的记录评该篇。按当时能看到的依据判断是否漏掉或多嘴；主动追问可作模仿材料，不代表先前的 null 就错了。',
       `supervisor/ 各篇最后修改时间：${JSON.stringify(versions.map(v => ({ path: v.path, modifiedAt: v.modifiedAt })))}`,
-      ...samples.map(s => JSON.stringify({ ...s, scene: s.scene.slice(-800), observation: s.observation.slice(0, 700), suggestion: s.suggestion.slice(0, 400), reply: s.reply.slice(0, 600) })))
+      ...samples.map(s => {
+        const foldedReply = s.replyQuoted && !s.reply.includes('[已折叠转贴')
+          ? foldQuotedUserText(s.reply, s.replyQuoted, -1, 400)
+          : s.reply
+        const reply = s.replyQuoted ? `[${quoteLabel(s.replyQuoted)}] ${foldedReply}` : foldedReply
+        return JSON.stringify({
+          ...s,
+          scene: s.scene.slice(-800),
+          observation: s.observation.slice(0, 700),
+          suggestion: s.suggestion.slice(0, 400),
+          reply: reply.slice(0, 600),
+        })
+      }))
   }
   if (studying) {
     lines.push(focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '从交手里找值得模仿的片段，找回当时面对的原件和用户原话，理解为什么这么推进。',

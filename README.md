@@ -107,7 +107,7 @@ CLI 从宿主实际传入的 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`CLAUDE_CODE
 
 ```powershell
 # 从 GitHub Release 下载 shuind-vibe-memory-<version>.tgz 后全局安装（需 Node >= 24.9）
-npm install -g ./shuind-vibe-memory-0.4.4.tgz
+npm install -g ./shuind-vibe-memory-0.4.5.tgz
 
 # 初始化共享配置与空间 maintainer/memory/AGENTS.md、maintainer/supervisor/AGENTS.md
 vibe-memory init
@@ -124,10 +124,10 @@ vibe-memory doctor
 
 ```powershell
 # CLI / 默认 profile
-dsh plugin add ./shuind-vibe-memory-0.4.4.tgz
+dsh plugin add ./shuind-vibe-memory-0.4.5.tgz
 
 # DSH Desktop（Windows）
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.4.4.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.4.5.tgz
 ```
 
 ## 开发与验证

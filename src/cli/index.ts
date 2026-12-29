@@ -211,7 +211,7 @@ async function maybeQuickSync(
   skip: boolean,
   harness?: string,
 ): Promise<void> {
-  if (skip) return
+  if (skip || store.readOnly) return
   const key = harness ? `${KV_LAST_QUICK_SYNC_AT}:${harness}` : KV_LAST_QUICK_SYNC_AT
   const lastQuick = Math.max(Number(store.getKv(KV_LAST_QUICK_SYNC_AT)) || 0, harness ? Number(store.getKv(key)) || 0 : 0)
   if (Date.now() - lastQuick < CLI_QUICK_SYNC_COOLDOWN_MS) return
@@ -275,18 +275,30 @@ function printHelp(): void {
 const pkgRoot = path.dirname(fileURLToPath(import.meta.resolve('@shuind/vibe-memory/package.json')))
 const skillPath = path.join(pkgRoot, 'skills', 'vibe-memory', 'SKILL.md')
 
+function readInstalledPackageVersion(): string | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8')) as { version?: unknown }
+    return typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export async function runCli(argv: readonly string[]): Promise<number> {
   const { positionals, flags } = parseArgs(argv)
   const cmd = positionals[0]
   const asJson = flagBool(flags, 'json')
 
   if (cmd === 'mcp' || cmd === '-v' || flagBool(flags, 'version')) {
-    const version = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8')).version as string
+    const version = readInstalledPackageVersion() ?? 'unknown'
     if (cmd !== 'mcp') { process.stdout.write(`${version}\n`); return 0 }
     if (!flagBool(flags, 'help')) {
       validateFlags({ flags, positionals })
       await serveMcp(version, (name, args, query) => {
         const options = new Map(flags)
+        // If the installed package was upgraded on disk, force read-only mode so a stale MCP daemon never overwrites newer fields.
+        const diskVersion = readInstalledPackageVersion()
+        if (!diskVersion || diskVersion !== version) options.set('no-sync', true)
         for (const [key, value] of args) {
           if (key === 'exclude-session' && flags.has(key)) options.set(key, `${flags.get(key)},${value}`)
           else if (key !== 'cwd' || !flags.has(key)) options.set(key, value)
@@ -575,6 +587,9 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
         return 0
       }
       if (sub === 'sync') {
+        if (store.writerRejected) {
+          throw new Error(`Database requires a newer vibe-memory writer (min_writer_schema > current). Upgrade before syncing.`)
+        }
         const harness = flagStr(flags, 'harness')
         const summary = await syncSpaceDialogues({
           ...(harness ? { harness } : {}),

@@ -20,6 +20,7 @@ import type {
   DialogueFilters,
   DialogueLink,
   DialogueModel,
+  DialogueQuote,
   DialogueReference,
   DialogueTurn,
   PureDialogueDocument,
@@ -39,6 +40,11 @@ export interface DialogueSearchHit extends StoredDialogueMeta {
 }
 
 export const SUPERVISOR_HARNESS = 'dsh-supervisor'
+/** Minimum writer schema version recorded in `kv.min_writer_schema` to block stale writers. */
+export const SCHEMA_WRITER_VERSION = 2
+const PROVENANCE_INDEX_KEY = 'provenance_index_v2'
+const QUOTE_CLOCK_SKEW_MS = 120_000
+const MIN_USER_CHARS_FOR_QUOTE = 150
 interface SupervisorSettings { enabled: boolean; auto: boolean; web: boolean; note: string }
 interface SupervisorTimelineEntry { kind: string; text: string; at: number }
 
@@ -54,7 +60,9 @@ export interface ObserverCase {
   repliedAt: number
   reply: string
   /** Missing on old records; absence is not evidence of independent wording. */
-  replySource?: 'manual' | TabAdoption
+  replySource?: 'manual' | 'quoted' | TabAdoption
+  /** Detected pasted model output on the full pre-truncation reply (when present). */
+  replyQuoted?: DialogueQuote
 }
 
 export function adoptionLabel(adoption: TabAdoption): string {
@@ -376,12 +384,35 @@ function decompressJson<T>(blob: Uint8Array): T {
 export class MemorySqliteStore {
   readonly dbPath: string
   readonly readOnly: boolean
+  readonly writerRejected: boolean
   private readonly db: DatabaseSync
   private closed = false
 
   constructor(dbPath: string, options?: { readOnly?: boolean }) {
     this.dbPath = dbPath
-    this.readOnly = options?.readOnly === true
+    let readOnly = options?.readOnly === true
+    let writerRejected = false
+    if (!readOnly && fs.existsSync(dbPath)) {
+      let probe: DatabaseSync | undefined
+      try {
+        probe = new DatabaseSync(dbPath, { readOnly: true })
+        const hasKv = probe.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'kv'").get()
+        if (hasKv !== undefined) {
+          const row = probe.prepare("SELECT value FROM kv WHERE key = 'min_writer_schema'").get() as { value?: string } | undefined
+          const required = Number(row?.value ?? 0)
+          if (Number.isFinite(required) && required > SCHEMA_WRITER_VERSION) {
+            readOnly = true
+            writerRejected = true
+          }
+        }
+      } catch {
+        // Leave normal open path to handle corrupt/new/locked files.
+      } finally {
+        probe?.close()
+      }
+    }
+    this.readOnly = readOnly
+    this.writerRejected = writerRejected
     if (this.readOnly) {
       this.db = new DatabaseSync(dbPath, { readOnly: true })
     } else {
@@ -601,6 +632,11 @@ export class MemorySqliteStore {
       ).run()
       this.setKv('migrated_maintainer_exclusions_v1', '1')
     }
+
+    const currentMinWriter = Number(this.getKv('min_writer_schema') ?? 0)
+    if (!Number.isFinite(currentMinWriter) || currentMinWriter < SCHEMA_WRITER_VERSION) {
+      this.setKv('min_writer_schema', String(SCHEMA_WRITER_VERSION))
+    }
   }
 
   close(): void {
@@ -663,7 +699,78 @@ export class MemorySqliteStore {
     const rows = this.db.prepare(`SELECT id, payload_zstd FROM observer_cases
       ${pending ? 'WHERE reviewed_at IS NULL ORDER BY id' : 'ORDER BY id DESC'} LIMIT ?`)
       .all(Math.max(1, Math.min(200, Math.trunc(limit))))
-    return rows.map(r => ({ ...decompressJson<ObserverCase>(r.payload_zstd as Uint8Array), id: Number(r.id) }))
+    const lookup = this.hasTable('assistant_line_hashes')
+      ? (hashes: readonly string[]) => this.lookupAssistantLineHashes(hashes)
+      : undefined
+    const dialogueTurnsCache = new Map<string, readonly DialogueTurn[] | null>()
+    return rows.map(r => {
+      const id = Number(r.id)
+      const base: ObserverCase = decompressJson<ObserverCase>(r.payload_zstd as Uint8Array)
+      const enriched = base.replyQuoted ? undefined : this.enrichObserverCase(base, lookup, dialogueTurnsCache)
+      return { ...(enriched ?? base), id }
+    })
+  }
+
+  private enrichObserverCase(
+    sample: ObserverCase,
+    lookup?: (hashes: readonly string[]) => Map<string, readonly AssistantLineHit[]>,
+    turnsCache?: Map<string, readonly DialogueTurn[] | null>,
+  ): ObserverCase | undefined {
+    if (sample.replyQuoted || !sample.reply || sample.reply.length < 150) return undefined
+    let quoted: DialogueQuote | undefined
+    let sourceText: string | undefined
+    let sourceTurnIdx = -1
+
+    // Prefer the full pre-truncation user turn from the stored dialogue so ratio and lineRange stay exact.
+    if (sample.sourceKey && this.hasTable('dialogues') && !sample.reply.includes('[已折叠转贴')) {
+      let turns = turnsCache?.get(sample.sourceKey)
+      if (turns === undefined) {
+        const row = this.db.prepare('SELECT turns_zstd FROM dialogues WHERE source_key = ?').get(sample.sourceKey) as
+          | { turns_zstd: Uint8Array }
+          | undefined
+        try {
+          turns = row ? decompressJson<DialogueTurn[]>(row.turns_zstd) : null
+        } catch {
+          turns = null
+        }
+        turnsCache?.set(sample.sourceKey, turns)
+      }
+      if (turns) {
+        const needle = sample.reply.slice(0, 120).replace(/\r\n/g, '\n').trim()
+        if (needle.length >= 20) {
+          for (let i = 0; i < turns.length; i++) {
+            const t = turns[i]!
+            if (t.role !== 'user') continue
+            const normText = t.text.replace(/\r\n/g, '\n').trim()
+            if (normText.startsWith(needle) || sample.reply.replace(/\r\n/g, '\n').trim().startsWith(normText.slice(0, 120))) {
+              sourceText = t.text
+              sourceTurnIdx = i
+              quoted = t.quoted ?? detectQuotedUserTurn(t.text, sample.sourceKey, t.timestamp ?? sample.repliedAt, lookup)
+              break
+            }
+          }
+        }
+      }
+    }
+
+    if (!quoted) {
+      quoted = detectQuotedUserTurn(sample.reply, sample.sourceKey, sample.repliedAt, lookup)
+    }
+    if (!quoted) return undefined
+
+    const nextSource = (!sample.replySource || sample.replySource === 'manual') && quoted.ratio >= 0.7
+      ? 'quoted'
+      : sample.replySource
+    const rawForFold = sourceText ?? sample.reply
+    const folded = !sample.reply.includes('[已折叠转贴') && quoted.chars >= 400
+      ? foldQuotedUserText(rawForFold, quoted, sourceTurnIdx >= 0 ? sourceTurnIdx : -1, 400).slice(0, 2000)
+      : sample.reply
+    return {
+      ...sample,
+      ...(nextSource ? { replySource: nextSource } : {}),
+      replyQuoted: quoted,
+      reply: folded,
+    }
   }
 
   markObserverCasesReviewed(ids: readonly number[]): void {
@@ -849,6 +956,15 @@ export class MemorySqliteStore {
     return out
   }
 
+  /** Detect pasted local assistant output or known external wrapper on a single user reply. */
+  detectQuote(text: string, ownSourceKey: string, ownUpdatedAt: number): DialogueQuote | undefined {
+    if (ownSourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) return undefined
+    const lookup = this.hasTable('assistant_line_hashes')
+      ? (hashes: readonly string[]) => this.lookupAssistantLineHashes(hashes)
+      : undefined
+    return detectQuotedUserTurn(text, ownSourceKey, ownUpdatedAt, lookup)
+  }
+
   /** Annotate user turns that embed pasted local assistant output or known external paste wrappers. */
   annotateTurnQuotes(turns: readonly DialogueTurn[], ownSourceKey: string, ownUpdatedAt: number): DialogueTurn[] {
     if (ownSourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) return [...turns]
@@ -857,7 +973,8 @@ export class MemorySqliteStore {
       : undefined
     return turns.map(turn => {
       if (turn.role !== 'user' || turn.quoted) return turn
-      const quoted = detectQuotedUserTurn(turn.text, ownSourceKey, ownUpdatedAt, lookup)
+      const turnTs = turn.timestamp && turn.timestamp > 0 ? turn.timestamp : ownUpdatedAt
+      const quoted = detectQuotedUserTurn(turn.text, ownSourceKey, turnTs, lookup)
       return quoted ? { ...turn, quoted } : turn
     })
   }
@@ -865,17 +982,50 @@ export class MemorySqliteStore {
   private indexDialogueProvenance(
     sourceKey: string,
     updatedAt: number,
+    startedAt: number,
     turns: readonly DialogueTurn[],
     references?: readonly DialogueReference[],
-  ): void {
-    if (this.readOnly || sourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) return
+  ): { newHashes: string[]; minNewHashTs: number } {
+    const newHashes: string[] = []
+    let minNewHashTs = 0
+    if (this.readOnly || sourceKey.startsWith(`${SUPERVISOR_HARNESS}:`)) return { newHashes, minNewHashTs }
     if (this.hasTable('assistant_line_hashes')) {
-      this.db.prepare('DELETE FROM assistant_line_hashes WHERE source_key = ?').run(sourceKey)
+      const existingRows = this.db.prepare(
+        'SELECT hash, turn_idx, updated_at FROM assistant_line_hashes WHERE source_key = ?',
+      ).all(sourceKey) as Array<{ hash: string; turn_idx: number; updated_at: number }>
+      const existing = new Map<string, { turnIdx: number; updatedAt: number }>()
+      for (const r of existingRows) {
+        existing.set(String(r.hash), { turnIdx: Number(r.turn_idx), updatedAt: Number(r.updated_at) })
+      }
+      const fallbackTs = startedAt > 0 && startedAt <= updatedAt ? startedAt : updatedAt
+      const extracted = extractAssistantLineHashes(turns)
+      const currentHashes = new Set<string>(extracted.map(e => e.hash))
+
+      const delHash = this.db.prepare('DELETE FROM assistant_line_hashes WHERE source_key = ? AND hash = ?')
+      for (const oldHash of existing.keys()) {
+        if (!currentHashes.has(oldHash)) delHash.run(sourceKey, oldHash)
+      }
       const insertHash = this.db.prepare(
         'INSERT OR IGNORE INTO assistant_line_hashes(hash, source_key, turn_idx, updated_at) VALUES (?, ?, ?, ?)',
       )
-      for (const item of extractAssistantLineHashes(turns)) {
-        insertHash.run(item.hash, sourceKey, item.turnIdx, updatedAt)
+      const updateHash = this.db.prepare(
+        'UPDATE assistant_line_hashes SET turn_idx = ?, updated_at = ? WHERE source_key = ? AND hash = ?',
+      )
+      for (const item of extracted) {
+        const old = existing.get(item.hash)
+        const explicitTs = item.timestamp && item.timestamp > 0 ? item.timestamp : undefined
+        if (old) {
+          // Preserve earliest known timestamp so continuing a parallel session never hides earlier quotes.
+          const nextTs = explicitTs !== undefined && explicitTs < old.updatedAt ? explicitTs : old.updatedAt
+          if (old.turnIdx !== item.turnIdx || nextTs !== old.updatedAt) {
+            updateHash.run(item.turnIdx, nextTs, sourceKey, item.hash)
+          }
+        } else {
+          const ts = explicitTs ?? fallbackTs
+          insertHash.run(item.hash, sourceKey, item.turnIdx, ts)
+          newHashes.push(item.hash)
+          if (ts > 0 && (minNewHashTs === 0 || ts < minNewHashTs)) minNewHashTs = ts
+        }
       }
     }
     if (this.hasTable('dialogue_links')) {
@@ -897,19 +1047,88 @@ export class MemorySqliteStore {
         insertLink.run(sourceKey, target, 'reference', fromTurn, -1, 0)
       }
     }
+    return { newHashes, minNewHashTs }
+  }
+
+  /**
+   * When a source dialogue introduces new assistant line hashes after a quoting peer was already
+   * synced, retroactively annotate matching unquoted user turns without disturbing review cursors.
+   */
+  private backfillPeerQuotesForNewSource(sourceKey: string, minHashTs: number, newHashes: readonly string[]): number {
+    if (this.readOnly || !newHashes.length || !this.hasTable('dialogues') || !this.hasTable('assistant_line_hashes')) return 0
+    const minUpdatedAt = minHashTs > 0 ? Math.max(0, minHashTs - QUOTE_CLOCK_SKEW_MS) : 0
+    const rows = this.db.prepare(`
+      SELECT source_key, updated_at, turns_zstd
+      FROM dialogues
+      WHERE source_key <> ? AND harness <> ? AND raw_chars >= ? AND updated_at >= ?
+    `).all(sourceKey, SUPERVISOR_HARNESS, MIN_USER_CHARS_FOR_QUOTE, minUpdatedAt) as Array<Record<string, unknown>>
+    if (!rows.length) return 0
+
+    const lookup = (hashes: readonly string[]) => this.lookupAssistantLineHashes(hashes)
+    const updateRow = this.db.prepare(
+      'UPDATE dialogues SET turns_zstd = ?, compressed_bytes = ? WHERE source_key = ?',
+    )
+    const insertLink = this.hasTable('dialogue_links')
+      ? this.db.prepare(`
+          INSERT OR REPLACE INTO dialogue_links(from_key, to_key, kind, from_turn, to_turn, chars)
+          VALUES (?, ?, 'quote', ?, ?, ?)
+        `)
+      : undefined
+    let updated = 0
+    for (const row of rows) {
+      const peerKey = String(row.source_key)
+      const peerUpdatedAt = Number(row.updated_at ?? 0)
+      let turns: DialogueTurn[]
+      try {
+        turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+      } catch {
+        continue
+      }
+      let changed = false
+      const nextTurns = turns.map((turn, i) => {
+        if (turn.role !== 'user' || turn.quoted || turn.text.length < MIN_USER_CHARS_FOR_QUOTE) return turn
+        const turnTs = turn.timestamp && turn.timestamp > 0 ? turn.timestamp : peerUpdatedAt
+        const detected = detectQuotedUserTurn(turn.text, peerKey, turnTs, lookup)
+        if (!detected) return turn
+        changed = true
+        if (detected.sourceKey && detected.sourceKey !== peerKey) {
+          insertLink?.run(peerKey, detected.sourceKey, i, detected.turn ?? -1, detected.chars)
+        }
+        return { ...turn, quoted: detected }
+      })
+      if (changed) {
+        const blob = compressJson(nextTurns)
+        updateRow.run(blob, blob.byteLength, peerKey)
+        updated++
+      }
+    }
+    return updated
   }
 
   /** One-time chronological backfill of line hashes, quote attribution, clean titles, and quote links. */
   ensureProvenanceIndex(): number {
-    if (this.readOnly || !this.hasTable('dialogues') || this.getKv('provenance_index_v1') === '1') return 0
+    if (this.readOnly || !this.hasTable('dialogues') || this.getKv(PROVENANCE_INDEX_KEY) === '1') return 0
     return this.backfillProvenance()
   }
 
   backfillProvenance(): number {
     if (this.readOnly || !this.hasTable('dialogues')) return 0
     return this.writeTransaction(() => {
+      // Preserve earliest known per-hash timestamp across parallel conversations.
+      const prevTimestamps = new Map<string, number>()
+      if (this.hasTable('assistant_line_hashes')) {
+        const oldHashes = this.db.prepare('SELECT hash, source_key, updated_at FROM assistant_line_hashes').all() as Array<{
+          hash: string; source_key: string; updated_at: number
+        }>
+        for (const h of oldHashes) {
+          const k = `${h.source_key}\0${h.hash}`
+          const ts = Number(h.updated_at ?? 0)
+          if (ts > 0) prevTimestamps.set(k, ts)
+        }
+      }
+
       const rows = this.db.prepare(`
-        SELECT source_key, harness, title, updated_at, turns_zstd
+        SELECT source_key, harness, title, started_at, updated_at, turns_zstd
         FROM dialogues
         WHERE harness <> ?
         ORDER BY updated_at ASC
@@ -929,7 +1148,39 @@ export class MemorySqliteStore {
         'UPDATE dialogues SET title = ?, turns_zstd = ?, compressed_bytes = ? WHERE source_key = ?',
       )
 
+      // Pass 1: build the full order-independent assistant hash index using per-turn / earliest timestamps.
+      const decoded: Array<{ sourceKey: string; oldTitle: string; updatedAt: number; turns: DialogueTurn[] }> = []
       const memIndex = new Map<string, AssistantLineHit[]>()
+      for (const row of rows) {
+        const sourceKey = String(row.source_key)
+        const updatedAt = Number(row.updated_at ?? 0)
+        const startedAt = Number(row.started_at ?? 0)
+        const oldTitle = String(row.title ?? '')
+        let turns: DialogueTurn[]
+        try {
+          turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
+        } catch {
+          continue
+        }
+        decoded.push({ sourceKey, oldTitle, updatedAt, turns })
+        const fallbackTs = startedAt > 0 && startedAt <= updatedAt ? startedAt : updatedAt
+        for (const item of extractAssistantLineHashes(turns)) {
+          const prevTs = prevTimestamps.get(`${sourceKey}\0${item.hash}`)
+          let ts: number
+          if (item.timestamp && item.timestamp > 0) {
+            ts = item.timestamp
+          } else if (prevTs && fallbackTs > 0) {
+            ts = Math.min(prevTs, fallbackTs)
+          } else {
+            ts = prevTs || fallbackTs
+          }
+          insertHash.run(item.hash, sourceKey, item.turnIdx, ts)
+          const list = memIndex.get(item.hash) ?? []
+          list.push({ sourceKey, turnIdx: item.turnIdx, updatedAt: ts })
+          memIndex.set(item.hash, list)
+        }
+      }
+
       const lookup = (hashes: readonly string[]) => {
         const out = new Map<string, readonly AssistantLineHit[]>()
         for (const h of hashes) {
@@ -939,21 +1190,16 @@ export class MemorySqliteStore {
         return out
       }
 
+      // Pass 2: match every user turn using its own timestamp against the full index.
       let updated = 0
-      for (const row of rows) {
-        const sourceKey = String(row.source_key)
-        const updatedAt = Number(row.updated_at ?? 0)
-        const oldTitle = String(row.title ?? '')
-        let turns: DialogueTurn[]
-        try {
-          turns = decompressJson<DialogueTurn[]>(row.turns_zstd as Uint8Array)
-        } catch {
-          continue
-        }
+      const turnsCache = new Map<string, readonly DialogueTurn[] | null>()
+      for (const item of decoded) {
+        const { sourceKey, oldTitle, updatedAt, turns } = item
         let changed = false
         const nextTurns = turns.map((turn, i) => {
           if (turn.role !== 'user') return turn
-          const detected = detectQuotedUserTurn(turn.text, sourceKey, updatedAt, lookup)
+          const turnTs = turn.timestamp && turn.timestamp > 0 ? turn.timestamp : updatedAt
+          const detected = detectQuotedUserTurn(turn.text, sourceKey, turnTs, lookup)
           if (detected?.sourceKey && detected.sourceKey !== sourceKey) {
             insertLink.run(sourceKey, detected.sourceKey, i, detected.turn ?? -1, detected.chars)
           }
@@ -964,6 +1210,7 @@ export class MemorySqliteStore {
           }
           return turn
         })
+        turnsCache.set(sourceKey, nextTurns)
         const nextTitle = cleanDialogueTitle(oldTitle, nextTurns)
         if (nextTitle !== oldTitle) changed = true
         if (changed) {
@@ -971,14 +1218,29 @@ export class MemorySqliteStore {
           updateRow.run(nextTitle, blob, blob.byteLength, sourceKey)
           updated++
         }
-        for (const item of extractAssistantLineHashes(nextTurns)) {
-          insertHash.run(item.hash, sourceKey, item.turnIdx, updatedAt)
-          const list = memIndex.get(item.hash) ?? []
-          list.push({ sourceKey, turnIdx: item.turnIdx, updatedAt })
-          memIndex.set(item.hash, list)
+      }
+
+      // Pass 3: backfill existing observer_cases (<= 200 rows) so pasted replies never masquerade as manual.
+      if (this.hasTable('observer_cases')) {
+        const caseRows = this.db.prepare('SELECT id, payload_zstd FROM observer_cases ORDER BY id DESC LIMIT 200').all() as Array<{
+          id: number; payload_zstd: Uint8Array
+        }>
+        const updateCase = this.db.prepare('UPDATE observer_cases SET payload_zstd = ? WHERE id = ?')
+        for (const cr of caseRows) {
+          let parsed: ObserverCase
+          try {
+            parsed = decompressJson<ObserverCase>(cr.payload_zstd)
+          } catch {
+            continue
+          }
+          const enriched = this.enrichObserverCase(parsed, lookup, turnsCache)
+          if (enriched) {
+            updateCase.run(compressJson(enriched), cr.id)
+          }
         }
       }
-      this.setKv('provenance_index_v1', '1')
+
+      this.setKv(PROVENANCE_INDEX_KEY, '1')
       return updated
     })
   }
@@ -1154,12 +1416,14 @@ export class MemorySqliteStore {
             this.db.prepare(`UPDATE dialogues SET title = ?, cwd = ?, raw_path = ?, models_json = ?,
               turns_zstd = ?, compressed_bytes = ?, watermark = ?, ingested_at = ? WHERE source_key = ?`)
               .run(title, cwd, rawPath, modelsJson, blob, compressedBytes, watermark, now, doc.sourceKey)
-            this.indexDialogueProvenance(doc.sourceKey, Number(existing.updated_at ?? doc.updatedAt), cleanedTurns, doc.references)
+            const idx = this.indexDialogueProvenance(doc.sourceKey, Number(existing.updated_at ?? doc.updatedAt), startedAt, cleanedTurns, doc.references)
+            if (idx.newHashes.length) this.backfillPeerQuotesForNewSource(doc.sourceKey, idx.minNewHashTs, idx.newHashes)
             return { changed: true, compressedBytes, rawChars }
           }
           this.updateWatermark(doc.sourceKey, watermark)
           if (doc.references?.length) {
-            this.indexDialogueProvenance(doc.sourceKey, Number(existing.updated_at ?? doc.updatedAt), cleanedTurns, doc.references)
+            const idx = this.indexDialogueProvenance(doc.sourceKey, Number(existing.updated_at ?? doc.updatedAt), startedAt, cleanedTurns, doc.references)
+            if (idx.newHashes.length) this.backfillPeerQuotesForNewSource(doc.sourceKey, idx.minNewHashTs, idx.newHashes)
           }
           return { changed: false, compressedBytes: 0, rawChars: 0 }
         }
@@ -1217,7 +1481,8 @@ export class MemorySqliteStore {
       modelsJson,
       blob,
     )
-    this.indexDialogueProvenance(doc.sourceKey, doc.updatedAt, cleanedTurns, doc.references)
+    const idx = this.indexDialogueProvenance(doc.sourceKey, doc.updatedAt, startedAt, cleanedTurns, doc.references)
+    if (idx.newHashes.length) this.backfillPeerQuotesForNewSource(doc.sourceKey, idx.minNewHashTs, idx.newHashes)
     return { changed: true, compressedBytes, rawChars }
   }
 
