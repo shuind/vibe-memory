@@ -88,11 +88,11 @@ CLI 从宿主实际传入的 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`CLAUDE_CODE
 - **后台自动维护可以关。** 设置页或 `~/.vibe-memory/config.json` 里的 `autoMaintain: false` 只保留 0 Token 的纯对话同步，不再自动唤醒任何维护会话；需要时点按钮，或叫任意 AI 打开维护目录去维护。
 - 本地同步默认每 5 分钟一次。自动维护的默认最小间隔是 **12 小时**（`maintainIntervalMinutes: 720`）。记忆维护只在有静置满 20 分钟的未读对话时启动；手动触发不受间隔限制。这些参数都能在设置页改，立即生效并写回共享配置。
 - 已阅进度按**所有角色的连续轮数**计。已阅 208 轮后又聊了 2 轮，提示从 `offset=208` 读，仍可回看前文。CLI 用 `vibe-memory dialogues read <sourceKey> --offset 208`，处理完后按返回的 `throughTurns` 执行 `vibe-memory dialogues mark-reviewed <sourceKey> --through-turns 210`。插件唤醒期间追加的轮次不会被本轮标掉。历史被改写时，进度只保留到相同前缀。旧库第一次可写打开时自动迁移。
-- 新快照覆盖 `memory/`、`supervisor/`、`archive/` 和两个维护者工作目录中的非隐藏常规文件，含大文件与二进制文件；读取失败中止备份。恢复先核对清单，旧版快照只能覆盖已备份文件，不因缺项删除或清空当前内容。首次可写打开将库的最低写入版本升到 3，共用同一个库的插件和 CLI 请同步升级并重启常驻进程。
+- 新快照覆盖 `memory/`、`supervisor/`、`archive/` 和两个维护者工作目录中的非隐藏常规文件，含大文件与二进制文件；读取失败中止备份。恢复先核对清单，旧版快照只能覆盖已备份文件，不因缺项删除或清空当前内容。
 
 ## 监督者与记忆研究
 
-此版本面向 DSH `0.4.0-rc.1`。在普通会话顶栏点 **监督者**，从右侧副驾栏为本会话开启。运行中也可切换「网页搜索」，仅影响之后的观察工具调用，私聊仍不允许网页检索。长观察默认折叠，底部私聊框按 Enter 发送，Shift+Enter 换行。收起后顶栏仍显示状态和「待你拍板」。收起不停止，停止监督不清空记录。
+在普通会话顶栏点 **监督者**，从右侧副驾栏为本会话开启。运行中也可切换「网页搜索」，仅影响之后的观察工具调用，私聊仍不允许网页检索。长观察默认折叠，底部私聊框按 Enter 发送，Shift+Enter 换行。收起后顶栏仍显示状态和「待你拍板」。收起不停止，停止监督不清空记录。
 
 - **何时旁观。** 在空闲会话首次开启、主回合完成、点「看一眼」或发私聊时，从主会话当前完整事件前缀建立独立内存分叉，沿用主模型、工作目录、预设与工具声明。自动代发开启时，还会在一轮执行至少 4 个带工具的步骤且持续至少 30 秒后抽检；同轮再查至少间隔 75 秒并有 4 个新工具步骤。没有定时分叉。每次最多 8 个模型步骤、120 秒，另计用量。
 - **Codex 缓存。** 对 `openai-codex`，若 Codex Connect 提供 `openaiCodexForkCache` 服务，有主会话前缀的实时监督者会沿用主会话的远端会话标识和缓存键。旁观和分叉内私聊仍用独立的 DSH 日志与连接，不改写主会话续传。盲测、后台维护和其他子代理不参与。旧版连接器没有此服务时仍按独立会话请求。
@@ -118,11 +118,13 @@ CLI 从宿主实际传入的 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`CLAUDE_CODE
 
 ## 安装
 
+**从 0.4.x 升级**：0.5.0 首次以可写方式打开记忆库时，会将最低写入版本升到 3。共用同一个库的 DSH 插件和 CLI 请同步升级，并重启常驻的 MCP 进程。
+
 ### 1. 安装统一 CLI（供任意 Harness 使用）
 
 ```powershell
 # 从 GitHub Release 下载 shuind-vibe-memory-<version>.tgz 后全局安装（需 Node >= 24.9）
-npm install -g ./shuind-vibe-memory-0.4.5.tgz
+npm install -g ./shuind-vibe-memory-0.5.0.tgz
 
 # 初始化共享配置与空间 maintainer/memory/AGENTS.md、maintainer/supervisor/AGENTS.md
 vibe-memory init
@@ -137,12 +139,14 @@ vibe-memory doctor
 
 ### 2. 作为 DSH 原生插件安装（可选，获得 DSH 侧栏工作区、设置页与原生 recall/deeprecall 工具）
 
-```powershell
-# CLI / 默认 profile
-dsh plugin add ./shuind-vibe-memory-0.4.5.tgz
+支持 DSH `0.4.0-rc.1` 和 `0.4.0-rc.2`。请按实际使用的 profile 安装。
 
-# DSH Desktop（Windows）
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.4.5.tgz
+```powershell
+# CLI（以 web profile 为例）
+dsh plugin --profile web add ./shuind-vibe-memory-0.5.0.tgz
+
+# DSH Desktop（Windows）：首次启动桌面端完成初始化，完全退出后再在外部终端执行
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.5.0.tgz
 ```
 
 ## 开发与验证
