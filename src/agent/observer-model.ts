@@ -24,17 +24,13 @@ export class ObserverAgent {
   private readonly parent: Agent
   private readonly seed: readonly SessionEvent[] | 'exam'
   private readonly active: () => boolean
-  private web: boolean
 
-  constructor(ctx: Context, parent: Agent, active: () => boolean, seed: readonly SessionEvent[] | 'exam', web = false) {
+  constructor(ctx: Context, parent: Agent, active: () => boolean, seed: readonly SessionEvent[] | 'exam') {
     this.ctx = ctx
     this.parent = parent
     this.seed = seed
     this.active = active
-    this.web = web
   }
-
-  setWeb(allow: boolean) { this.web = allow }
 
   run(prompt: string, signal: AbortSignal, progress?: (tool: string) => void): Promise<string> {
     // Abort does not imply idle. A replacement may start only after the old driver has drained.
@@ -50,7 +46,7 @@ export class ObserverAgent {
     const parent = this.parent
     const live = () => !this.ended && this.active() && agents?.get(parent.id) === parent
     if (!agents?.createFromData || !service) throw new Error('监督者需要支持内存会话的 DSH 宿主。')
-    if (!live()) throw new Error('主会话已离线或记忆空间已切换。')
+    if (!live()) throw new Error('主会话已离线或监督者已停止。')
     const route = parent.model.current()
     if (!route) throw new Error('主会话尚未选择模型。')
     if (!this.handle) {
@@ -86,7 +82,7 @@ export class ObserverAgent {
           } else {
             // Keep the parent's native/PTC root and exact tool declarations for prefix reuse.
             presets?.composeFrom(child, parent.ctx)
-            restrictObserverTools(child, () => this.web && !this.ended)
+            restrictObserverTools(child)
           }
           child.on('agent/pre-step', async ({ agent }, next) => {
             const decision = await next()

@@ -13,21 +13,19 @@ import {
 import { prepareResearch } from '../src/agent/research.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { detectQuotedUserTurn, foldQuotedUserText } from '../src/storage/dialogue-provenance.ts'
-import { ensureSpaceLayout, resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { ensureMemoryLayout, resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { formatLocalStamp, MemorySqliteStore, SCHEMA_WRITER_VERSION } from '../src/storage/sqlite-store.ts'
 
 function fixture(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-fix045-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const space = settings.spaces[0]!
-  const paths = resolveSpacePaths(settings, space)
-  ensureSpaceLayout(paths)
+  const paths = resolveMemoryPaths(normalizeMemorySettings({ dir: rootDir }))
+  ensureMemoryLayout(paths)
   const store = new MemorySqliteStore(paths.dbFile)
   t.after(() => {
     store.close()
     rmSync(rootDir, { recursive: true, force: true })
   })
-  return { rootDir, settings, space, paths, store }
+  return { paths, store }
 }
 
 const longAssistantText = [
@@ -313,7 +311,7 @@ test('prompt local timestamps, concise maintenance principles, and trimmed SKILL
   assert.ok(wake.includes(expectedLocal))
   assert.ok(!wake.includes(' UTC'))
 
-  const opts = { spaceId: 'default', spaceLabel: '默认', paths, tokenLimit: 300 }
+  const opts = { paths, tokenLimit: 300 }
   const memGuide = buildMemoryMaintainerGuide(opts)
   assert.ok(memGuide.includes('同一项目、工作区与适用条件'))
   assert.ok(memGuide.includes('失败原因/重试条件'))
@@ -337,5 +335,4 @@ test('prompt local timestamps, concise maintenance principles, and trimmed SKILL
   assert.ok(lineCount >= 35 && lineCount <= 55, `Expected concise SKILL.md (got ${lineCount} lines)`)
   assert.ok(skill.includes('Stop when the next query tests no new lead'))
   assert.ok(skill.includes('Do not silently relax'))
-  assert.ok(!skill.includes('separate spaces for information that must not mix'))
 })

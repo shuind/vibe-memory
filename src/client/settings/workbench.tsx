@@ -2,10 +2,14 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { QUESTIONS_PATH, type MemoryDocument } from '../../contracts/remote-schema.ts'
 import { estimateTokens } from '../../storage/tokens.ts'
 import { unwrap, type BriefTarget } from '../api.ts'
-import { NumberField, ReadState, fmtBytes, useRead, type PageProps } from './shared.tsx'
+import { ReadState, fmtBytes, useRead, type PageProps } from './shared.tsx'
 
 export const MEMORY_PATH = 'memory/MEMORY.md'
 const SUPERVISOR_PATH = 'supervisor/SUPERVISOR.md'
+
+function workspaceLabel(raw: string): string {
+  return raw.split(/[\\/]/).filter(Boolean).at(-1) || raw
+}
 
 /** Render structural blocks as text only. Markdown cannot load URLs or inject HTML. */
 function Markdown({ content, questions }: { content: string; questions: boolean }) {
@@ -53,35 +57,37 @@ interface WorkbenchProps extends PageProps {
 }
 
 export function Workbench(page: WorkbenchProps) {
-  const { space, t, tf, bridge, file, select, leave, update } = page
-  const spaceId = space.id
+  const { status, t, bridge, file, select, leave } = page
   const [revision, bump] = useState(0)
-  const runs = `${space.lastMemoryRun?.at}:${space.lastSupervisorRun?.at}`
-  const tree = useRead(`${spaceId}:${runs}`, async () => unwrap(await bridge.api().listDocuments({ spaceId })).items)
+  const runs = `${status.lastMemoryRun?.at}:${status.lastSupervisorRun?.at}`
+  const tree = useRead(runs, async () => unwrap(await bridge.api().listDocuments()).items)
   // Refresh automatically after a maintenance run, but never remount an editable draft.
   const readOnly = file !== MEMORY_PATH && file !== SUPERVISOR_PATH
   const items = tree.data ?? []
+  const activeDoc = items.find(d => d.path === file)
   const refresh = () => leave(() => { tree.reload(); bump(n => n + 1); void page.refresh() })
   function entry(path: string, detail?: MemoryDocument, usage?: number) {
+    const label = path === QUESTIONS_PATH ? 'QUESTIONS.md' : path.slice(path.indexOf('/') + 1)
+    const stem = label.split('/').at(-1)?.replace(/\.[^.]+$/, '').toLowerCase() ?? ''
+    const names = detail?.workspaces.length
+      ? [...new Set(detail.workspaces.map(workspaceLabel))].filter(name => name.toLowerCase() !== stem)
+      : []
     return <button key={path} type="button" className="dsh-mem-entry" aria-pressed={file === path}
       title={detail ? `${path} · ${fmtBytes(detail.sizeBytes)}` : path} onClick={() => { if (path !== file) leave(() => select(path)) }}>
-      <span>{path === QUESTIONS_PATH ? 'QUESTIONS.md' : path.slice(path.indexOf('/') + 1)}</span>
-      {usage !== undefined && <small>{usage} / {space.memoryTokenLimit}</small>}
-      {detail?.workspaces.map(w => <small className="dsh-mem-ellipsis" key={w} title={w}>{w}</small>)}
+      <span>{label}</span>
+      {usage !== undefined && <small>{usage} / {status.memoryTokenLimit}</small>}
+      {names.length > 0 && <small className="dsh-mem-ellipsis" title={detail!.workspaces.join('\n')}>{names.join(' · ')}</small>}
     </button>
   }
   return <div className="dsh-mem-card">
-    <div className="dsh-mem-row">
-      <h3 className="dsh-mem-title">{t('workSections')}</h3>
-      <button type="button" className="dsh-mem-btn" onClick={refresh}>{t('refresh')}</button>
-    </div>
     <div className="dsh-mem-split">
       <nav className="dsh-mem-tree" aria-label={t('workSections')}>
-        <strong>{t('briefTitle')}</strong>
-        {entry(MEMORY_PATH, undefined, space.memoryTokens)}
-        {entry(SUPERVISOR_PATH, undefined, space.supervisorTokens)}
-        <NumberField label={t('tokenLimit')} hint={t('tokenLimitHint')} min={100} max={16000} value={space.memoryTokenLimit} tf={tf}
-          disabled={page.busy('saveBrief')} save={memoryTokenLimit => update({ memoryTokenLimit, spaceId })} />
+        <div className="dsh-mem-tree-head">
+          <strong>{t('briefTitle')}</strong>
+          <button type="button" className="dsh-mem-btn dsh-mem-btn-ghost" onClick={refresh}>{t('refresh')}</button>
+        </div>
+        {entry(MEMORY_PATH, undefined, status.memoryTokens)}
+        {entry(SUPERVISOR_PATH, undefined, status.supervisorTokens)}
         <strong>{t('candidates')}</strong>
         {entry(QUESTIONS_PATH, items.find(d => d.scope === 'questions'))}
         <strong>{t('notes')}</strong>
@@ -96,17 +102,32 @@ export function Workbench(page: WorkbenchProps) {
           })}
         </>}</ReadState>
       </nav>
-      <DocumentView key={`${file}:${revision}:${readOnly ? runs : ''}`} {...page} />
+      <DocumentView key={`${file}:${revision}:${readOnly ? runs : ''}`} {...page} docMeta={activeDoc} />
     </div>
   </div>
 }
 
-function DocumentView({ space, file, t, tf, bridge, busy, setDirty, notify, run, refresh }: WorkbenchProps) {
-  const spaceId = space.id
+function LimitInput({ value, disabled, label, hint, save }: {
+  value: number; disabled: boolean; label: string; hint: string; save: (next: number) => Promise<void>
+}) {
+  const [draft, setDraft] = useState<string>()
+  const n = draft === undefined ? value : Number(draft)
+  const invalid = !Number.isInteger(n) || n < 100 || n > 16000
+  function commit() {
+    if (draft !== undefined && !invalid && n !== value) void save(n)
+    if (!invalid) setDraft(undefined)
+  }
+  return <input className="dsh-mem-limit-input" type="number" inputMode="numeric" step={1} min={100} max={16000}
+    aria-label={label} title={hint} aria-invalid={invalid} disabled={disabled} value={draft ?? value}
+    onChange={e => setDraft(e.target.value)} onBlur={commit}
+    onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setDraft(undefined) }} />
+}
+
+function DocumentView({ status, file, t, tf, bridge, busy, setDirty, notify, run, refresh, update, copyText, docMeta }: WorkbenchProps & { docMeta?: MemoryDocument | undefined }) {
   const target: BriefTarget | undefined = file === MEMORY_PATH ? 'memory' : file === SUPERVISOR_PATH ? 'supervisor' : undefined
   const doc = useRead(file, async () => target
-    ? unwrap(await bridge.api().readBrief({ spaceId, target })).content
-    : unwrap(await bridge.api().readDocument({ spaceId, path: file })).content)
+    ? unwrap(await bridge.api().readBrief({ target })).content
+    : unwrap(await bridge.api().readDocument({ path: file })).content)
   const [preview, setPreview] = useState(!target)
   const [saved, setSaved] = useState<string>()
   const [draft, setDraft] = useState<string>()
@@ -114,7 +135,7 @@ function DocumentView({ space, file, t, tf, bridge, busy, setDirty, notify, run,
   const content = draft ?? original
   const dirty = content !== original
   const tokens = useMemo(() => target ? estimateTokens(content) : 0, [target, content])
-  const ratio = tokens / space.memoryTokenLimit
+  const ratio = tokens / status.memoryTokenLimit
   const saving = busy('saveBrief')
   function edit(value: string) {
     setDraft(value)
@@ -123,7 +144,7 @@ function DocumentView({ space, file, t, tf, bridge, busy, setDirty, notify, run,
   function save() {
     if (!target || !dirty || ratio > 1) return
     void run('saveBrief', async () => {
-      const res = unwrap(await bridge.api().saveBrief({ spaceId, target, content, expectedContent: original }))
+      const res = unwrap(await bridge.api().saveBrief({ target, content, expectedContent: original }))
       setSaved(content)
       setDirty(false)
       notify(tf('briefSaved', { tokens: res.tokens, limit: res.limit }))
@@ -138,10 +159,24 @@ function DocumentView({ space, file, t, tf, bridge, busy, setDirty, notify, run,
         <button type="button" aria-pressed={preview} onClick={() => setPreview(true)}>{t('preview')}</button>
       </div> : <span className="dsh-mem-pill">{t('readOnly')}</span>}
     </div>
+    {docMeta && docMeta.workspaces.length > 0 && (
+      <div className="dsh-mem-workspaces" aria-label={t('boundWorkspaces')}>
+        <span className="dsh-mem-faint">{t('boundWorkspaces')}</span>
+        {docMeta.workspaces.map(w => (
+          <button key={w} type="button" className="dsh-mem-pill dsh-mem-ellipsis" title={w}
+            onClick={() => void copyText(w)}>{w}</button>
+        ))}
+      </div>
+    )}
     <ReadState {...doc} t={t}>{doc.data !== undefined ? <>
       {target && <div className="dsh-mem-meter" data-tone={ratio > 1 ? 'over' : ratio >= 0.85 ? 'warn' : 'ok'}>
         <div className="dsh-mem-bar"><span style={{ width: `${Math.min(100, ratio * 100)}%` }} /></div>
-        <span className="dsh-mem-meter-text">{tokens} / {space.memoryTokenLimit} tokens</span>
+        <span className="dsh-mem-meter-text">
+          {tokens} /
+          <LimitInput value={status.memoryTokenLimit} disabled={saving} label={t('tokenLimit')} hint={t('tokenLimitHint')}
+            save={memoryTokenLimit => update({ memoryTokenLimit })} />
+          tokens
+        </span>
       </div>}
       {preview ? content ? <Markdown content={content} questions={file === QUESTIONS_PATH} />
         : <div className="dsh-mem-empty">{t(file === QUESTIONS_PATH ? 'emptyQuestions' : 'briefPlaceholder')}</div>
@@ -152,7 +187,7 @@ function DocumentView({ space, file, t, tf, bridge, busy, setDirty, notify, run,
           : dirty && <span className="dsh-mem-muted">{t('unsaved')}</span>}
         <button type="button" className="dsh-mem-btn" disabled={!dirty || saving} onClick={() => edit(original)}>{t('revert')}</button>
         <button type="button" className="dsh-mem-btn dsh-mem-btn-primary"
-          disabled={!dirty || saving || busy('settings') || space.maintainerRunning || busy('memory') || busy('supervisor') || busy('rollback') || ratio > 1}
+          disabled={!dirty || saving || busy('settings') || status.maintainerRunning || busy('memory') || busy('supervisor') || busy('rollback') || ratio > 1}
           onClick={save}>{t(saving ? 'saving' : 'saveBrief')}</button>
       </div>}
     </> : null}</ReadState>

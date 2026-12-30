@@ -6,6 +6,8 @@ import type {
   listDocumentsOutputSchema, readDocumentInputSchema, readDocumentOutputSchema, saveBriefInputSchema,
   exportDialogueOutputSchema,
   maintainOutputSchema,
+  memoryReadOutputSchema,
+  memorySaveInputSchema,
   memorySaveOutputSchema,
   modelCatalogSchema,
   modelEffortsSchema,
@@ -13,14 +15,14 @@ import type {
   readBriefOutputSchema,
   rollbackOutputSchema,
   studyOutputSchema,
-  syncSpaceOutputSchema,
+  syncOutputSchema,
   SupervisorInput,
   SupervisorView,
   updateSettingsInputSchema,
 } from '../contracts/remote-schema.ts'
 
 export type Overview = z.infer<typeof overviewSchema>
-export type SpaceStatus = Overview['spaces'][number]
+export type MemoryStatus = Overview['status']
 export type UpdateSettingsInput = z.infer<typeof updateSettingsInputSchema>
 export type ModelCatalog = z.infer<typeof modelCatalogSchema>
 export type ModelEfforts = z.infer<typeof modelEffortsSchema>
@@ -33,20 +35,22 @@ export interface DshMemoryClientApi {
   modelCatalog(): Promise<RemoteResult<ModelCatalog>>
   modelEfforts(input: { provider: string; model: string }): Promise<RemoteResult<ModelEfforts>>
   updateSettings(input: UpdateSettingsInput): Promise<RemoteResult<Overview>>
-  readBrief(input: { spaceId: string; target: BriefTarget }): Promise<RemoteResult<z.infer<typeof readBriefOutputSchema>>>
-  listDocuments(input: { spaceId: string }): Promise<RemoteResult<z.infer<typeof listDocumentsOutputSchema>>>
+  readMemory(): Promise<RemoteResult<z.infer<typeof memoryReadOutputSchema>>>
+  saveMemory(input: z.infer<typeof memorySaveInputSchema>): Promise<RemoteResult<z.infer<typeof memorySaveOutputSchema>>>
+  readBrief(input: { target: BriefTarget }): Promise<RemoteResult<z.infer<typeof readBriefOutputSchema>>>
+  listDocuments(): Promise<RemoteResult<z.infer<typeof listDocumentsOutputSchema>>>
   readDocument(input: z.infer<typeof readDocumentInputSchema>): Promise<RemoteResult<z.infer<typeof readDocumentOutputSchema>>>
   saveBrief(input: z.infer<typeof saveBriefInputSchema>): Promise<RemoteResult<z.infer<typeof memorySaveOutputSchema>>>
-  syncSpace(input: { spaceId: string }): Promise<RemoteResult<z.infer<typeof syncSpaceOutputSchema>>>
-  maintainNow(input: { spaceId: string }): Promise<RemoteResult<z.infer<typeof maintainOutputSchema>>>
-  studyNow(input: { spaceId: string; topic?: string }): Promise<RemoteResult<z.infer<typeof studyOutputSchema>>>
-  resetSession(input: { spaceId: string; role?: MaintainerRole }): Promise<RemoteResult<{ ok: boolean }>>
-  rollback(input: { spaceId: string; snapshotId: number }): Promise<RemoteResult<z.infer<typeof rollbackOutputSchema>>>
-  toggleSource(input: { spaceId: string; name: string; enabled: boolean }): Promise<RemoteResult<{ ok: boolean }>>
-  removeSource(input: { spaceId: string; name: string }): Promise<RemoteResult<{ ok: boolean }>>
+  sync(): Promise<RemoteResult<z.infer<typeof syncOutputSchema>>>
+  maintainNow(): Promise<RemoteResult<z.infer<typeof maintainOutputSchema>>>
+  studyNow(input: { topic?: string }): Promise<RemoteResult<z.infer<typeof studyOutputSchema>>>
+  resetSession(input: { role?: MaintainerRole }): Promise<RemoteResult<{ ok: boolean }>>
+  rollback(input: { snapshotId: number }): Promise<RemoteResult<z.infer<typeof rollbackOutputSchema>>>
+  toggleSource(input: { name: string; enabled: boolean }): Promise<RemoteResult<{ ok: boolean }>>
+  removeSource(input: { name: string }): Promise<RemoteResult<{ ok: boolean }>>
   listDialogues(input: ListDialoguesInput): Promise<RemoteResult<ListDialoguesOutput>>
   readDialogue(input: ReadDialogueInput): Promise<RemoteResult<ReadDialogueOutput>>
-  exportDialogue(input: { spaceId: string; sourceKey: string }): Promise<RemoteResult<z.infer<typeof exportDialogueOutputSchema>>>
+  exportDialogue(input: { sourceKey: string }): Promise<RemoteResult<z.infer<typeof exportDialogueOutputSchema>>>
 }
 
 export interface MemoryRemoteBridge {

@@ -1,6 +1,6 @@
 /**
  * Progressive L0/L1 indexing, workspace-scoped project highlighting, and section-aware search
- * directly over `<space>/library/` and `<space>/archive/` Markdown files (single source of truth,
+ * directly over `<root>/memory/` and `<root>/archive/` Markdown files (single source of truth,
  * zero sidecar summary files, zero vector DB).
  */
 import fs from 'node:fs'
@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { expandHome } from './shared-config.ts'
 import { phraseCoverage, tokenizeQuery, type RecallQuery } from './recall-query.ts'
-import { walkLibraryFiles, type SpacePaths } from './space-fs.ts'
+import { walkLibraryFiles, type MemoryPaths } from './space-fs.ts'
 import { formatLocalStamp, isBroadContainerDir, normalizeCwdKey } from './sqlite-store.ts'
 
 export interface LibraryHeading {
@@ -488,7 +488,7 @@ interface SearchOptions {
 }
 
 /** Scan each file once. Only keep the best summaries and hits, never a corpus of section bodies. */
-export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & SearchOptions & { query?: string } = {}) {
+export function readLibraryIndex(paths: MemoryPaths, options: CatalogOptions & SearchOptions & { query?: string } = {}) {
   const maxItems = Math.max(0, Math.trunc(options.maxItems ?? 60))
   const maxHighlighted = options.maxHighlighted ?? 2
   const limit = Math.max(1, Math.min(options.limit ?? 8, 30))
@@ -547,11 +547,11 @@ export function readLibraryIndex(paths: SpacePaths, options: CatalogOptions & Se
   return { libraryEntries, libraryFiles, libraryFileCount, libraryHits: libraryHits.sort(compareHits) }
 }
 
-export function indexLibraryEntries(paths: SpacePaths, options?: CatalogOptions): LibraryEntrySummary[] {
+export function indexLibraryEntries(paths: MemoryPaths, options?: CatalogOptions): LibraryEntrySummary[] {
   return readLibraryIndex(paths, options).libraryEntries
 }
 
-export function readSupervisorIndex(paths: SpacePaths, cwd = ''): LibraryEntrySummary[] {
+export function readSupervisorIndex(paths: MemoryPaths, cwd = ''): LibraryEntrySummary[] {
   const context = workspaceContext(cwd)
   const items: Array<{ score: number; entry: LibraryEntrySummary }> = []
   const skip = new Set(['SUPERVISOR.md'])
@@ -652,10 +652,10 @@ function extractMatchSnippet(text: string, terms: readonly string[], maxChars = 
 }
 
 /**
- * Section-aware search over `<space>/library/` (and optionally `<space>/archive/`),
+ * Section-aware search over `<root>/memory/` (and optionally `<root>/archive/`),
  * ranking curated library sections above archive and boosting matches in the caller's workspace.
  */
-export function searchSpaceMarkdown(paths: SpacePaths, query: string, options?: SearchOptions): LibrarySearchHit[] {
+export function searchMemoryMarkdown(paths: MemoryPaths, query: string, options?: SearchOptions): LibrarySearchHit[] {
   if (!query.trim()) return []
   return readLibraryIndex(paths, { ...options, query, maxItems: 0 }).libraryHits
 }

@@ -11,22 +11,20 @@ import { serveMcp } from '../src/cli/mcp.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { executeLocalDeepRecall, formatLocalDeepRecall } from '../src/storage/deep-recall.ts'
 import { cleanDialogueTitle } from '../src/storage/dialogue-provenance.ts'
-import { ensureSpaceLayout, resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { ensureMemoryLayout, resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 import { runRegisteredSourceScript } from '../src/sync/script-runner.ts'
 
 function fixture(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-prov-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const space = settings.spaces[0]!
-  const paths = resolveSpacePaths(settings, space)
-  ensureSpaceLayout(paths)
+  const paths = resolveMemoryPaths(normalizeMemorySettings({ dir: rootDir }))
+  ensureMemoryLayout(paths)
   const store = new MemorySqliteStore(paths.dbFile)
   t.after(() => {
     store.close()
     rmSync(rootDir, { recursive: true, force: true })
   })
-  return { rootDir, settings, space, paths, store }
+  return { rootDir, paths, store }
 }
 
 const longAssistantMarkdown = [
@@ -48,7 +46,7 @@ const longPastedPlainText = longAssistantMarkdown
   .replace(/^- /gm, '')
 
 test('cross-harness markdown-stripped quote attribution, folding, offset expand, and pick guard', t => {
-  const { space, paths, store } = fixture(t)
+  const { paths, store } = fixture(t)
   const t0 = new Date(2026, 11, 28, 11, 0).getTime()
 
   // Older Antigravity assistant response
@@ -112,7 +110,7 @@ test('cross-harness markdown-stripped quote attribution, folding, offset expand,
 
   // DeepRecall tail view folds the long pasted block while keeping user's own prompt line visible.
   const tailRead = executeLocalDeepRecall({
-    spaceId: space.id, spaceLabel: space.label, paths, store, sourceKey: 'dsh:gpt-2222', tail: 6,
+    paths, store, sourceKey: 'dsh:gpt-2222', tail: 6,
   })
   const tailText = formatLocalDeepRecall(tailRead, { surface: 'tool' })
   assert.match(tailText, /先按下面这份分析核对下方案/)
@@ -121,7 +119,7 @@ test('cross-harness markdown-stripped quote attribution, folding, offset expand,
 
   // Explicit offset expands full verbatim text without shifting offsets.
   const expanded = executeLocalDeepRecall({
-    spaceId: space.id, spaceLabel: space.label, paths, store, sourceKey: 'dsh:gpt-2222', offset: 0,
+    paths, store, sourceKey: 'dsh:gpt-2222', offset: 0,
   })
   const expandedText = formatLocalDeepRecall(expanded, { surface: 'tool' })
   assert.match(expandedText, /只读 MCP 接入方案/)
@@ -129,7 +127,7 @@ test('cross-harness markdown-stripped quote attribution, folding, offset expand,
 })
 
 test('2-hop relay links via extractor references and chronological backfill preserve reviews', async t => {
-  const { rootDir, space, paths, store } = fixture(t)
+  const { rootDir, paths, store } = fixture(t)
   const t0 = new Date(2026, 11, 28, 11, 0).getTime()
 
   // Seed overview and GPT sessions first, then ingest Antigravity continuation via script-runner with explicit reference.
@@ -174,7 +172,7 @@ test('2-hop relay links via extractor references and chronological backfill pres
 
   // Reading GPT session surfaces BOTH direct quote link AND 2-hop newer Gemini continuation!
   const readGpt = executeLocalDeepRecall({
-    spaceId: space.id, spaceLabel: space.label, paths, store, sourceKey: 'dsh:gpt-2222', tail: 4,
+    paths, store, sourceKey: 'dsh:gpt-2222', tail: 4,
   })
   const textGpt = formatLocalDeepRecall(readGpt, { surface: 'tool' })
   assert.match(textGpt, /related:/)
@@ -191,7 +189,7 @@ test('2-hop relay links via extractor references and chronological backfill pres
 })
 
 test('stale memory hit warns about unread newer workspace sessions and model filter hides library index', t => {
-  const { rootDir, space, paths, store } = fixture(t)
+  const { rootDir, paths, store } = fixture(t)
   const projDir = join(rootDir, 'proj-vm')
   mkdirSync(projDir, { recursive: true })
   const noteFile = join(paths.memoryDir, '项目', 'vibe-memory.md')
@@ -237,7 +235,7 @@ test('stale memory hit warns about unread newer workspace sessions and model fil
 
   // Unfiltered search shows stale memory hit with exact 2 unread newer workspace sessions warning.
   const searchAll = executeLocalDeepRecall({
-    spaceId: space.id, spaceLabel: space.label, paths, store, cwd: projDir, query: 'MCP',
+    paths, store, cwd: projDir, query: 'MCP',
   })
   assert.equal(searchAll.libraryHits[0]?.staleUnreadCount, 2)
   const searchAllText = formatLocalDeepRecall(searchAll, { cwd: projDir, surface: 'tool' })
@@ -245,13 +243,13 @@ test('stale memory hit warns about unread newer workspace sessions and model fil
 
   // Model-filtered browse and search suppress model-agnostic library/ output completely.
   const modelBrowse = formatLocalDeepRecall(executeLocalDeepRecall({
-    spaceId: space.id, spaceLabel: space.label, paths, store, cwd: projDir, model: 'gpt',
+    paths, store, cwd: projDir, model: 'gpt',
   }), { cwd: projDir, surface: 'tool' })
   assert.doesNotMatch(modelBrowse, /Memory Index|Current Project in memory\/|memory\/:/)
   assert.match(modelBrowse, /dsh:s1/)
 
   const modelSearch = formatLocalDeepRecall(executeLocalDeepRecall({
-    spaceId: space.id, spaceLabel: space.label, paths, store, cwd: projDir, query: 'MCP', model: 'gpt',
+    paths, store, cwd: projDir, query: 'MCP', model: 'gpt',
   }), { cwd: projDir, surface: 'tool' })
   assert.doesNotMatch(modelSearch, /Memory & Archive Matches|memory\/:/)
   assert.match(modelSearch, /dsh:s1/)
@@ -314,7 +312,7 @@ test('title cleanup, external paste wrappers, MCP shared-process warning, and ob
     paths, header, events, adoptions: new Map(),
     annotateQuotes: (turns, key, at) => store.annotateTurnQuotes(turns, key, at),
     state: { auto: false, sent: 0, quotaPause: false, history: [], replying: false },
-    pendingChat: [], situation: {}, note: '', feedback: '', web: false,
+    pendingChat: [], situation: {}, note: '', feedback: '',
     generate: async prompt => {
       seenPrompt = prompt
       return JSON.stringify({ observation: 'ok', note: '', suggestion: null, action: { kind: 'none' } })
@@ -323,7 +321,7 @@ test('title cleanup, external paste wrappers, MCP shared-process warning, and ob
   assert.match(seenPrompt, /turnOrigins/)
   assert.match(seenPrompt, /转贴 ChatGPT 对话/)
   assert.match(seenPrompt, /对外交付件/)
-  const guides = buildMaintainerGuides({ spaceId: 'default', spaceLabel: '默认', paths, tokenLimit: 300 })
+  const guides = buildMaintainerGuides({ paths, tokenLimit: 300 })
   assert.match(guides.memory, /对外交付件/)
   assert.match(guides.supervisor, /对外交付件/)
 })

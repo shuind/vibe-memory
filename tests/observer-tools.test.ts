@@ -29,12 +29,13 @@ import { MemoryRuntime } from '../src/runtime/manager.ts'
 
 test('observer SDK accepts only complete literal reads, including batches; no dynamic execution, escalation or mixed writes', () => {
   const read = 'inspect(await tools.read({file_path:"file.md",offset:1}))'
-  assert.equal(isReadProgram(read, false), true)
-  assert.equal(isReadProgram(`inspect((await tools.deeprecall({query:'原话'})).text); ${read}`, false), true)
-  assert.equal(isReadProgram('inspect(await tools.web_fetch({url:"https://example.com"}))', true), true)
-  assert.equal(isReadProgram('return await tools.recall({})', false, true), true)
+  assert.equal(isReadProgram(read), true)
+  assert.equal(isReadProgram(`inspect((await tools.deeprecall({query:'原话'})).text); ${read}`), true)
+  assert.equal(isReadProgram('inspect(await tools.web_fetch({url:"https://example.com"}))'), true)
+  assert.equal(isReadProgram('inspect(await tools.web_search({query:"docs"}))'), true)
+  assert.equal(isReadProgram('return await tools.recall({})', true), true)
   for (const code of [
-    '', 'return await tools.recall({})', 'inspect(await tools.web_fetch({}))', 'inspect(await tools.web_search({}))',
+    '', 'return await tools.recall({})',
     'inspect(await tools.read({file_path:process.cwd()}))', 'inspect(await tools["read"]({}))',
     'inspect(await tools.read({[evil()]:1}))', 'inspect(await tools.read({get file_path(){return bad()}}))',
     'inspect(await tools.read({file_path:`${evil()}`}))', 'inspect(await tools.read({...x}))',
@@ -43,17 +44,17 @@ test('observer SDK accepts only complete literal reads, including batches; no dy
     'inspect(await tools.recall({}),bad())', 'inspect(await tools.recall({})).constructor()',
     'inspect(await tools.pwsh({}))', 'inspect(await tools.userApproval({}))', 'inspect(await tools.ask_user({}))',
     'inspect(await import("node:fs"))', `// ${read}\nbad()`, `${read};await import('node:fs')`, `${read};`.repeat(17),
-  ]) assert.equal(isReadProgram(code, false), false, code)
+  ]) assert.equal(isReadProgram(code), false, code)
 })
 
 const sdk = (code: string, extra = {}) => ({ name: 'run_code', args: { code, description: '核对只读查询实际返回的证据', ...extra } })
 const hybrid = process.env.VIBE_TEST_HYBRID
 // Optional path to the Codex Harness bundle; the standard suite also exercises rc.1's stock SDK-only root.
-for (const mode of hybrid ? ['PTC', 'Hybrid'] : ['PTC']) test(`observer ${mode}: real read SDK, unchanged parent prefix, no general program or unsolicited web access`, async t => {
+for (const mode of hybrid ? ['PTC', 'Hybrid'] : ['PTC']) test(`observer ${mode}: real read SDK, unchanged parent prefix, allows read-only web, blocks writes and arbitrary code`, async t => {
   const ctx = new Context()
   const cwd = mkdtempSync(join(tmpdir(), 'observer-sdk-'))
-  const runtime = new MemoryRuntime({ getSettings: () => normalizeMemorySettings({ rootDir: join(cwd, 'memory-root') }) })
-  runtime.saveMemoryManual('default', 'RECALL_INDEX_OK')
+  const runtime = new MemoryRuntime({ getSettings: () => normalizeMemorySettings({ dir: join(cwd, 'memory-root') }) })
+  runtime.saveMemoryManual('RECALL_INDEX_OK')
   writeFileSync(join(runtime.recall().libraryDir, 'evidence.md'), '# 证据\nDEEP_RETRIEVAL_OK')
   writeFileSync(join(cwd, 'draft.md'), 'DELIVERY_ORIGINAL')
   const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
@@ -139,8 +140,7 @@ for (const mode of hybrid ? ['PTC', 'Hybrid'] : ['PTC']) test(`observer ${mode}:
     return next()
   }))
   const local = new ObserverAgent(ctx, main.agent, () => true, seed)
-  const online = new ObserverAgent(ctx, main.agent, () => true, seed, true)
-  cleanup.push(() => local.dispose(), () => online.dispose())
+  cleanup.push(() => local.dispose())
   const signal = AbortSignal.timeout(30_000)
   const query = `inspect(await tools.deeprecall({query:'DEEP_RETRIEVAL_OK'}))`
   const web = sdk('inspect(await tools.web_fetch({}))')
@@ -166,27 +166,20 @@ for (const mode of hybrid ? ['PTC', 'Hybrid'] : ['PTC']) test(`observer ${mode}:
   assert.ok(prefixes.length > 0)
   for (const prefix of prefixes) assert.deepEqual(prefix, declarations)
   logs.length = 0
-  replies.push(web, call('web_search'), sdk(`${query};await tools.write({})`), sdk('inspect(await import("node:fs"))'),
+  replies.push(sdk(`${query};await tools.write({})`), sdk('inspect(await import("node:fs"))'),
     sdk(query, { sandbox_permissions: 'workspace-write', justification: 'test' }), 'denied')
   assert.equal(await local.run('私聊', signal), 'denied')
-  assert.equal(logs.length, 5)
+  assert.equal(logs.length, 3)
   for (const log of logs) assert.equal(log.failed, true, log.text)
   assert.deepEqual(effects, [])
   logs.length = 0
   replies.push(web, call('web_search'), 'public')
-  assert.equal(await online.run('允许联网', signal), 'public')
+  assert.equal(await local.run('联网查证', signal), 'public')
   for (const log of logs) assert.equal(log.failed, false, log.text)
-  assert.deepEqual(effects, ['web_fetch', 'web_search'])
-  // The same live child must consult the current setting, not its initial permission.
-  online.setWeb(false)
-  logs.length = 0
-  replies.push(web, call('web_search'), 'revoked')
-  assert.equal(await online.run('收回联网权限', signal), 'revoked')
-  assert.deepEqual(logs.map(log => log.failed), [true, true])
   assert.deepEqual(effects, ['web_fetch', 'web_search'])
   assert.deepEqual(await main.agent.session.readEvents(), seed)
   assert.deepEqual(tools.getAll(main.agent), declarations)
-  // A regular parent call still uses the full SDK, with both forks alive. `write` is a counter only.
+  // A regular parent call still uses the full SDK, with the fork alive. `write` is a counter only.
   replies.push(sdk('const value = await tools.write({}); inspect(value)'), 'done')
   main.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '主会话' }] }))
   await main.agent.whenIdle()

@@ -20,7 +20,7 @@ import { buildMaintainerTools } from '../src/agent/maintainer-tools.ts'
 import { DshSessionMaintainer, acquireWorkerLock } from '../src/agent/session-maintainer.ts'
 import { ObserverAgent } from '../src/agent/observer-model.ts'
 import { prepareResearch } from '../src/agent/research.ts'
-import { resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { mergeWithSharedConfig } from '../src/storage/shared-config.ts'
 import { MemoryRuntime } from '../src/runtime/manager.ts'
 import { DshMemoryRemote } from '../src/runtime/remote.ts'
@@ -32,7 +32,7 @@ import { modelCatalogSchema, modelEffortsSchema, overviewSchema, supervisorInput
 
 function memory(t: TestContext, ctx?: Context) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-memory-'))
-  const settings = normalizeMemorySettings({ rootDir })
+  const settings = normalizeMemorySettings({ dir: rootDir })
   const runtime = new MemoryRuntime({ getSettings: () => settings, ...(ctx && { ctx }) })
   t.after(async () => {
     await runtime.dispose()
@@ -43,19 +43,19 @@ function memory(t: TestContext, ctx?: Context) {
 
 test('memory, local recall and rollback', async t => {
   const runtime = memory(t)
-  runtime.saveMemoryManual('default', '原记忆')
+  runtime.saveMemoryManual('原记忆')
   writeFileSync(join(runtime.recall().libraryDir, 'guide.md'), '# 部署\n用 devctl 发布')
-  writeFileSync(join(runtime.getSpaceStatus().dir, 'supervisor', '工程设计.md'), '# 工程设计\n先算现成手段能覆盖到哪')
+  writeFileSync(join(runtime.getStatus().dir, 'supervisor', '工程设计.md'), '# 工程设计\n先算现成手段能覆盖到哪')
   const memSearch = (await runtime.deepRecall({ query: 'devctl', noSync: true })).text
   assert.match(memSearch, /memory\/guide\.md:L/)
   assert.doesNotMatch(memSearch, /library\//)
   const supSearch = (await runtime.deepRecall({ query: '现成手段', noSync: true })).text
   assert.doesNotMatch(supSearch, /supervisor\/工程设计\.md/)
-  runtime.saveMemoryManual('default', '新记忆')
+  runtime.saveMemoryManual('新记忆')
   assert.equal(runtime.recall().memory.trim(), '新记忆')
-  runtime.rollbackSnapshot('default', runtime.getSpaceStatus().snapshots[0]!.id)
+  runtime.rollbackSnapshot(runtime.getStatus().snapshots[0]!.id)
   assert.equal(runtime.recall().memory.trim(), '原记忆')
-  const rebuilt = await runtime.rebuildSpace('default')
+  const rebuilt = await runtime.rebuild()
   assert.equal(runtime.recall().memory.trim(), '')
   assert.ok(rebuilt.snapshotId > 0)
 })
@@ -175,7 +175,7 @@ test('only seeded Codex observers opt into parent cache affinity, with no depend
 
 async function offlineFork(t: TestContext, replies: (string | typeof quota)[], blank = false, beforeText?: (text: string) => Promise<void>) {
   const ctx = new Context()
-  // Node's after hooks run in registration order; release SQLite before removing the temp space.
+  // Node's after hooks run in registration order; release SQLite before removing the temp directory.
   let store: MemorySqliteStore | undefined
   t.after(() => store?.close())
   const runtime = memory(t, ctx)
@@ -203,7 +203,7 @@ async function offlineFork(t: TestContext, replies: (string | typeof quota)[], b
   await runtime.supervise({ sessionId, action: 'start' })
   const view = () => runtime.observer(sessionId)!.snapshot()
   await t.waitFor(() => assert.ok(!view().busy && view().canAsk))
-  store = new MemorySqliteStore(join(runtime.getSpaceStatus().dir, '.meta', 'state.sqlite'))
+  store = new MemorySqliteStore(join(runtime.getStatus().dir, '.meta', 'state.sqlite'))
   return { main, runtime, sessionId, view, store, prompts }
 }
 
@@ -677,23 +677,22 @@ test('discarded queue entries leave no Tab receipt for the next user message', a
 
 test('two maintainer guides live in their own directories; legacy single guide leaves maintainer/', async t => {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-memory-'))
-  const space = join(rootDir, 'default')
-  mkdirSync(join(space, 'maintainer'), { recursive: true })
-  writeFileSync(join(space, 'maintainer', 'AGENTS.md'), '# 旧的单一维护者指引')
-  writeFileSync(join(space, 'maintainer', 'QUESTIONS.md'), '## 旧问题\n线索')
-  const settings = normalizeMemorySettings({ rootDir })
+  mkdirSync(join(rootDir, 'maintainer'), { recursive: true })
+  writeFileSync(join(rootDir, 'maintainer', 'AGENTS.md'), '# 旧的单一维护者指引')
+  writeFileSync(join(rootDir, 'maintainer', 'QUESTIONS.md'), '## 旧问题\n线索')
+  const settings = normalizeMemorySettings({ dir: rootDir })
   const runtime = new MemoryRuntime({ getSettings: () => settings })
   t.after(async () => { await runtime.dispose(); rmSync(rootDir, { recursive: true, force: true }) })
   await runtime.ensureWorkspacesRegistered()
 
   // A guide in maintainer/ would be inherited by both maintainers (parent AGENTS.md files are loaded).
-  assert.equal(existsSync(join(space, 'maintainer', 'AGENTS.md')), false)
-  assert.equal(existsSync(join(space, 'maintainer', 'QUESTIONS.md')), false)
-  assert.equal(existsSync(join(space, 'AGENTS.md')), false)
-  assert.match(readFileSync(join(space, '.meta', 'AGENTS.legacy.md'), 'utf8'), /旧的单一维护者指引/)
-  assert.match(readFileSync(join(space, 'maintainer', 'supervisor', 'QUESTIONS.md'), 'utf8'), /## 旧问题/)
-  const memoryGuide = readFileSync(join(space, 'maintainer', 'memory', 'AGENTS.md'), 'utf8')
-  const supervisorGuide = readFileSync(join(space, 'maintainer', 'supervisor', 'AGENTS.md'), 'utf8')
+  assert.equal(existsSync(join(rootDir, 'maintainer', 'AGENTS.md')), false)
+  assert.equal(existsSync(join(rootDir, 'maintainer', 'QUESTIONS.md')), false)
+  assert.equal(existsSync(join(rootDir, 'AGENTS.md')), false)
+  assert.match(readFileSync(join(rootDir, '.meta', 'AGENTS.legacy.md'), 'utf8'), /旧的单一维护者指引/)
+  assert.match(readFileSync(join(rootDir, 'maintainer', 'supervisor', 'QUESTIONS.md'), 'utf8'), /## 旧问题/)
+  const memoryGuide = readFileSync(join(rootDir, 'maintainer', 'memory', 'AGENTS.md'), 'utf8')
+  const supervisorGuide = readFileSync(join(rootDir, 'maintainer', 'supervisor', 'AGENTS.md'), 'utf8')
   assert.match(memoryGuide, /`\.\.\/\.\.\/memory\/MEMORY\.md`/)
   assert.match(memoryGuide, /`\.\.\/\.\.\/\.meta\/sources\/`/)
   assert.doesNotMatch(memoryGuide, /QUESTIONS|memory_blind_test|--target supervisor/)
@@ -701,18 +700,17 @@ test('two maintainer guides live in their own directories; legacy single guide l
   assert.match(supervisorGuide, /`\.\/QUESTIONS\.md`/)
   assert.doesNotMatch(supervisorGuide, /mark-reviewed \S|--target memory|sources register/)
   for (const guide of [memoryGuide, supervisorGuide]) assert.doesNotMatch(guide, /(?<!其)他/)
-  assert.equal(readFileSync(join(space, 'supervisor', 'SUPERVISOR.md'), 'utf8'), '')
+  assert.equal(readFileSync(join(rootDir, 'supervisor', 'SUPERVISOR.md'), 'utf8'), '')
 })
 
 test('memory maintenance and supervisor study use separate sessions and cursors', async t => {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-memory-'))
   isolateDsh(t, rootDir)
-  const settings = normalizeMemorySettings({ rootDir })
+  const settings = normalizeMemorySettings({ dir: rootDir })
   const calls: Array<{ role: string; prompt: string }> = []
   const runtime = new MemoryRuntime({
     getSettings: () => settings,
     createMaintainer: ({ role, store }) => ({
-      spaceId: 'default',
       role,
       getSessionId: () => store.getKv(`maintainer_session_id:${role}`) || undefined,
       isRunning: () => false,
@@ -725,8 +723,8 @@ test('memory maintenance and supervisor study use separate sessions and cursors'
       async dispose() {},
     }),
   })
-  const dir = runtime.getSpaceStatus().dir
-  const store = new MemorySqliteStore(join(dir, '.meta', 'state.sqlite'))
+  assert.equal(runtime.getStatus().dir, rootDir)
+  const store = new MemorySqliteStore(join(rootDir, '.meta', 'state.sqlite'))
   t.after(async () => { store.close(); await runtime.dispose(); rmSync(rootDir, { recursive: true, force: true }) })
 
   store.upsertDialogue({
@@ -737,9 +735,9 @@ test('memory maintenance and supervisor study use separate sessions and cursors'
     },
     watermark: 'w1',
   })
-  writeFileSync(join(dir, 'maintainer', 'supervisor', 'QUESTIONS.md'), '## 写文档时用户站在哪看\n线索')
+  writeFileSync(join(rootDir, 'maintainer', 'supervisor', 'QUESTIONS.md'), '## 写文档时用户站在哪看\n线索')
 
-  const maintained = await runtime.maintainSpace('default', { manual: true })
+  const maintained = await runtime.maintain({ manual: true })
   assert.equal(maintained.ran, true)
   assert.equal(calls[0]!.role, 'memory')
   assert.match(calls[0]!.prompt, /codex:readme/)
@@ -748,7 +746,7 @@ test('memory maintenance and supervisor study use separate sessions and cursors'
   const unreviewed = () => store.listDialogues({ onlyUnreviewed: true, limit: 500 }).length
   const pending = unreviewed()
 
-  const studied = await runtime.studySpace('default', { manual: true })
+  const studied = await runtime.study({ manual: true })
   assert.equal(studied.ran, true)
   assert.equal(calls[1]!.role, 'supervisor')
   assert.match(calls[1]!.prompt, /写文档时用户站在哪看/)
@@ -765,22 +763,22 @@ test('memory maintenance and supervisor study use separate sessions and cursors'
     watermark: 'w2',
   })
   assert.equal(unreviewed(), pending + 1)
-  await runtime.studySpace('default', { manual: true })
+  await runtime.study({ manual: true })
   assert.equal(unreviewed(), pending + 1)
   assert.ok(!store.pendingResearch().some(d => d.sourceKey === 'codex:readme'))
 
-  const status = runtime.getSpaceStatus()
+  const status = runtime.getStatus()
   assert.equal(status.maintainerSessionId, 'memory-session')
   assert.equal(status.supervisorMaintainerSessionId, 'supervisor-session')
 
   // Nothing new and not due: a background study does not wake the supervisor maintainer.
   calls.length = 0
-  assert.equal((await runtime.studySpace('default', { manual: false })).ran, false)
+  assert.equal((await runtime.study({ manual: false })).ran, false)
   assert.equal(calls.length, 0)
 
-  await runtime.resetMaintainerSession('default', 'supervisor')
-  assert.equal(runtime.getSpaceStatus().maintainerSessionId, 'memory-session')
-  assert.equal(runtime.getSpaceStatus().supervisorMaintainerSessionId, undefined)
+  await runtime.resetMaintainerSession('supervisor')
+  assert.equal(runtime.getStatus().maintainerSessionId, 'memory-session')
+  assert.equal(runtime.getStatus().supervisorMaintainerSessionId, undefined)
 })
 
 test('wake turns of both maintainers are stripped from pure dialogues; human calibration stays', () => {
@@ -802,8 +800,7 @@ test('wake turns of both maintainers are stripped from pure dialogues; human cal
 
 test('comparisons older than every current supervisor document are settled, not studied', t => {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-memory-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+  const paths = resolveMemoryPaths(normalizeMemorySettings({ dir: rootDir }))
   mkdirSync(paths.supervisorDir, { recursive: true })
   const store = new MemorySqliteStore(join(rootDir, 'state.sqlite'))
   t.after(() => { store.close(); rmSync(rootDir, { recursive: true, force: true }) })
@@ -834,10 +831,10 @@ function isolateDsh(t: TestContext, rootDir: string) {
   })
 }
 
-function isolatedSpace(t: TestContext) {
+function isolatedLibrary(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-memory-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+  const settings = normalizeMemorySettings({ dir: rootDir })
+  const paths = resolveMemoryPaths(settings)
   const store = new MemorySqliteStore(paths.dbFile)
   isolateDsh(t, rootDir)
   t.after(() => {
@@ -853,7 +850,7 @@ function hostDefault(ctx: Context, model: string) {
 }
 
 test('maintenance inherits the DSH default on creation and resumes a persisted failed wake without replacing the session', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   const ctx = new Context()
   const stop = await offlineHost(ctx, ['研究完成', '维护完成'])
   const data = ctx.get('sessionData')!
@@ -886,9 +883,9 @@ test('maintenance inherits the DSH default on creation and resumes a persisted f
   })
   store.setKv('maintainer_session_id:supervisor', id)
   hostDefault(ctx, 'desktop')
-  const deps = { ctx, paths, store, getSpace: () => settings.spaces[0]! }
+  const deps = { ctx, paths, store, getSettings: () => settings }
   const study = new DshSessionMaintainer({ ...deps, role: 'supervisor' })
-  const memory = new DshSessionMaintainer({ ...deps, getSpace: () => ({ ...deps.getSpace(), maintainerEffort: 'low' }) })
+  const memory = new DshSessionMaintainer({ ...deps, getSettings: () => ({ ...settings, maintainerEffort: 'low' }) })
   try {
     const result = await study.runTurn({ prompt: buildSupervisorWakePrompt({ research: '最新研究材料' }), skipIfQueued: true })
     assert.deepEqual(result, { sessionId: id, reply: '研究完成' })
@@ -905,14 +902,13 @@ test('maintenance inherits the DSH default on creation and resumes a persisted f
 })
 
 test('live maintenance checks for a route before enqueue, preserves selections and reports turn failure', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   const ctx = new Context()
   const stop = await offlineHost(ctx, ['恢复成功', '沿用自选', quota])
   const header = buildSessionHeader(SessionId('live-maintainer'), { cwd: paths.supervisorMaintainerDir })
   const data = new ArraySessionData({ header, events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
   const live = await ctx.get('agents')!.createFromData(data)
-  const config = { ...settings.spaces[0]! }
-  const study = new DshSessionMaintainer({ ctx, paths, store, role: 'supervisor', getSpace: () => config })
+  const study = new DshSessionMaintainer({ ctx, paths, store, role: 'supervisor', getSettings: () => settings })
   study.adoptAgent(live.agent)
   const wake = () => study.runTurn({ prompt: '研究', skipIfQueued: true })
   try {
@@ -928,9 +924,9 @@ test('live maintenance checks for a route before enqueue, preserves selections a
     assert.equal(live.agent.inbox.nextTurn[0]?.id, pasted.id)
     live.agent.inbox.remove(pasted.id)
     hostDefault(ctx, 'desktop')
-    config.maintainerProvider = 'offline'
+    settings.maintainerProvider = 'offline'
     await assert.rejects(wake(), /maintainerProvider.*maintainerModel/)
-    config.maintainerModel = 'dedicated'
+    settings.maintainerModel = 'dedicated'
     assert.equal((await wake()).reply, '恢复成功')
     assert.deepEqual(live.agent.model.current(), { provider: 'offline', model: 'dedicated' })
     live.agent.model.select({ provider: 'offline', model: 'sidebar' })
@@ -943,8 +939,7 @@ test('live maintenance checks for a route before enqueue, preserves selections a
 })
 
 test('settings pin independent models on existing sessions, survive restart and allow switching back', async t => {
-  const { settings, paths } = isolatedSpace(t)
-  settings.spaces.push({ ...settings.spaces[0]!, id: 'other' })
+  const { settings, paths } = isolatedLibrary(t)
   const configFile = join(paths.rootDir, 'models.json')
   const previous = process.env.VIBE_MEMORY_CONFIG
   process.env.VIBE_MEMORY_CONFIG = configFile
@@ -967,7 +962,7 @@ test('settings pin independent models on existing sessions, survive restart and 
   }
   const memory = await open('memory-existing', paths.memoryMaintainerDir)
   const supervisor = await open('supervisor-existing', paths.supervisorMaintainerDir)
-  const study = () => remote.studyNow({ spaceId: 'default', topic: '对照' })
+  const study = () => remote.studyNow({ topic: '对照' })
   try {
     const catalog = modelCatalogSchema.parse(await remote.modelCatalog())
     assert.equal(catalog.defaultModel?.model, 'desktop')
@@ -975,37 +970,37 @@ test('settings pin independent models on existing sessions, survive restart and 
     const selected = { provider: 'offline', model: 'critic', reasoningEffort: 'low' }
     assert.deepEqual(modelEffortsSchema.parse(await remote.modelEfforts(selected)).map(x => x.id), ['low', 'high'])
     assert.equal(updateSettingsInputSchema.safeParse({ memoryWakeModel: { model: 'missing-provider' } }).success, false)
-    const patch = { spaceId: 'default', supervisorWakeModel: selected, memoryWakeModel: { provider: 'offline', model: 'writer' } }
+    const patch = { supervisorWakeModel: selected, memoryWakeModel: { provider: 'offline', model: 'writer' } }
     const ov = overviewSchema.parse(await remote.updateSettings(patch))
-    assert.deepEqual(ov.spaces[0]!.supervisorWakeModel, selected)
-    assert.equal(ov.spaces[1]!.supervisorWakeModel, 'session')
+    assert.deepEqual(ov.status.supervisorWakeModel, selected)
+    assert.deepEqual(ov.status.memoryWakeModel, patch.memoryWakeModel)
     await assert.rejects(remote.updateSettings({ ...patch, supervisorWakeModel: { ...selected, reasoningEffort: 'bad' } }))
-    await remote.updateSettings({ spaceId: 'default', memoryTokenLimit: 600 })
+    await remote.updateSettings({ memoryTokenLimit: 600 })
     const reloaded = normalizeMemorySettings(MEMORY_SETTINGS_SCHEMA(JSON.parse(readFileSync(configFile, 'utf8'))))
-    assert.deepEqual(reloaded.spaces[0]?.supervisorWakeModel, selected)
-    assert.deepEqual(reloaded.spaces[0]?.memoryWakeModel, patch.memoryWakeModel)
-    assert.equal(reloaded.spaces[1]?.memoryWakeModel, undefined)
+    assert.deepEqual(reloaded.supervisorWakeModel, selected)
+    assert.deepEqual(reloaded.memoryWakeModel, patch.memoryWakeModel)
+    assert.equal(reloaded.memoryTokenLimit, 600)
     assert.equal(supervisor.agent.model.current()?.model, 'old')
     assert.equal((await study()).sessionId, supervisor.agent.id)
     assert.deepEqual(supervisor.agent.model.current(), selected)
     assert.equal(memory.agent.model.current()?.model, 'old')
-    assert.equal((await remote.maintainNow({ spaceId: 'default' })).sessionId, memory.agent.id)
+    assert.equal((await remote.maintainNow()).sessionId, memory.agent.id)
     assert.deepEqual(memory.agent.model.current(), patch.memoryWakeModel)
-    await remote.updateSettings({ spaceId: 'default', supervisorWakeModel: 'default' })
+    await remote.updateSettings({ supervisorWakeModel: 'default' })
     assert.equal((await study()).reply, '默认')
     assert.equal(supervisor.agent.model.current()?.model, 'desktop')
-    await remote.updateSettings({ spaceId: 'default', supervisorWakeModel: 'session' })
+    await remote.updateSettings({ supervisorWakeModel: 'session' })
     supervisor.agent.model.select({ provider: 'offline', model: 'sidebar' })
     assert.equal((await study()).reply, '自选')
     assert.equal(supervisor.agent.model.current()?.model, 'sidebar')
-    assert.deepEqual(mergeWithSharedConfig(undefined).spaces[0]?.memoryWakeModel, patch.memoryWakeModel)
+    assert.deepEqual(mergeWithSharedConfig(undefined).memoryWakeModel, patch.memoryWakeModel)
   } finally {
     await runtime.dispose(); await supervisor.dispose(); await memory.dispose(); await stop()
   }
 })
 
 test('persistent dual DSH maintainer sessions handle wakes in place, enforce role tools & wake ceilings, and skip when queued', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   assert.equal(settings.maintainIntervalMinutes, 720)
   assert.equal(normalizeMemorySettings({ maintainIntervalMinutes: 60 }).maintainIntervalMinutes, 60)
   const ctx = new Context()
@@ -1039,7 +1034,7 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
     assert.ok(tools.get('memory_blind_test', supervisor.agent))
     assert.equal(tools.get('memory_sources', supervisor.agent), undefined)
 
-    await runtime.syncSpace()
+    await runtime.sync()
     seed(['old'])
     store.markReviewed([sourceKey])
     seed(['old', 'recent'])
@@ -1050,7 +1045,7 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
       { name: 'memory_dialogues', args: { action: 'mark_reviewed', sourceKey, throughTurns: 2 } },
       '已维护',
     )
-    const first = await runtime.maintainSpace('default')
+    const first = await runtime.maintain()
     assert.equal(first.ran, true)
     assert.equal(first.sessionId, 'face-memory')
     assert.equal(first.reply, '已维护')
@@ -1063,7 +1058,7 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
 
     // Interval throttle blocks an immediate second auto-maintain, while manual runs proceed.
     seed(['old', 'recent', 'more'])
-    assert.equal((await runtime.maintainSpace('default')).ran, false)
+    assert.equal((await runtime.maintain()).ran, false)
 
     // Queued user input in the sidebar session causes background wakes to skip without interrupting.
     writeFileSync(paths.questionsFile, '## 候选问题\n线索')
@@ -1071,7 +1066,7 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
       content: [{ type: 'text', text: '我正在聊' }],
       source: { kind: 'user' },
     }))
-    const skippedStudy = await runtime.studySpace('default', { manual: false })
+    const skippedStudy = await runtime.study({ manual: false })
     assert.equal(skippedStudy.ran, false)
     supervisor.agent.inbox.remove(supervisor.agent.inbox.nextTurn[0]!.id)
 
@@ -1082,7 +1077,7 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
       { name: 'memory_dialogues', args: { action: 'mark_reviewed', sourceKey } },
       '候选已研究',
     )
-    const study = await runtime.studySpace('default', { manual: true })
+    const study = await runtime.study({ manual: true })
     assert.equal(study.ran, true)
     assert.equal(study.sessionId, 'face-supervisor')
     assert.equal(study.reply, '候选已研究')
@@ -1092,19 +1087,19 @@ test('persistent dual DSH maintainer sessions handle wakes in place, enforce rol
     assert.equal(store.getDialogue(sourceKey)?.reviewedTurns, 2)
     assert.equal(readFileSync(paths.memoryFile, 'utf8'), '- 项目/a.md：入口')
     assert.ok(supervisor.agent.session.seq > initialSeqs[1]!)
-    assert.equal(runtime.getSpaceStatus().maintainerSessionId, 'face-memory')
-    assert.equal(runtime.getSpaceStatus().supervisorMaintainerSessionId, 'face-supervisor')
+    assert.equal(runtime.getStatus().maintainerSessionId, 'face-memory')
+    assert.equal(runtime.getStatus().supervisorMaintainerSessionId, 'face-supervisor')
   } finally {
     observed(); await runtime.dispose(); await supervisor.dispose(); await memory.dispose(); await stop()
   }
 })
 
 test('maintain.lock excludes concurrent maintenance across roles and releases on abort or completion', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   const held = acquireWorkerLock(paths)
   assert.ok(held)
   assert.equal(acquireWorkerLock(paths), undefined)
-  const deps = { ctx: new Context(), getSpace: () => settings.spaces[0]!, paths, store }
+  const deps = { ctx: new Context(), getSettings: () => settings, paths, store }
   const memory = new DshSessionMaintainer(deps)
   const supervisor = new DshSessionMaintainer({ ...deps, role: 'supervisor' })
   try {
@@ -1119,7 +1114,7 @@ test('maintain.lock excludes concurrent maintenance across roles and releases on
 })
 
 test('remote RPC overview, updateSettings (autoMaintain off + shared config), and dual readBrief/saveBrief', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   const configFile = join(paths.rootDir, 'test-shared-config.json')
   const prevConfig = process.env.VIBE_MEMORY_CONFIG
   process.env.VIBE_MEMORY_CONFIG = configFile
@@ -1139,7 +1134,6 @@ test('remote RPC overview, updateSettings (autoMaintain off + shared config), an
     ctx,
     getSettings: () => settings,
     createMaintainer: ({ role }) => ({
-      spaceId: 'default',
       role,
       getSessionId: () => store.getKv(`maintainer_session_id:${role}`) || undefined,
       isRunning: () => false,
@@ -1165,41 +1159,38 @@ test('remote RPC overview, updateSettings (autoMaintain off + shared config), an
 
     const initial = overviewSchema.parse(await remote.overview())
     assert.equal(initial.settings.autoMaintain, true)
-    assert.equal(initial.spaces[0]!.memoryMaintainerDir, paths.memoryMaintainerDir)
-    assert.equal(initial.spaces[0]!.supervisorMaintainerDir, paths.supervisorMaintainerDir)
-    assert.equal(initial.spaces[0]!.pendingPicksCount, 1)
+    assert.equal(initial.status.memoryMaintainerDir, paths.memoryMaintainerDir)
+    assert.equal(initial.status.supervisorMaintainerDir, paths.supervisorMaintainerDir)
+    assert.equal(initial.status.pendingPicksCount, 1)
 
-    const updated = overviewSchema.parse(await remote.updateSettings({
+    const patch = {
       autoMaintain: false,
       maintainIntervalMinutes: 360,
-      spaceId: 'default',
       memoryTokenLimit: 450,
-    }))
+    }
+    const updated = overviewSchema.parse(await remote.updateSettings(patch))
     assert.equal(updated.settings.autoMaintain, false)
     assert.equal(updated.settings.maintainIntervalMinutes, 360)
-    assert.equal(updated.spaces[0]!.memoryTokenLimit, 450)
+    assert.equal(updated.status.memoryTokenLimit, 450)
     assert.equal(runtime.getEffectiveSettings().autoMaintain, false)
     const persisted = JSON.parse(readFileSync(configFile, 'utf8'))
     assert.equal(persisted.autoMaintain, false)
     assert.equal(persisted.maintainIntervalMinutes, 360)
-    assert.equal(persisted.spaces[0].memoryTokenLimit, 450)
-    assert.equal(hostUpdates[0]?.ns, 'dsh-memory-preferences')
-    assert.equal((hostUpdates[0]?.patch as { spaces?: Array<{ memoryTokenLimit: number }> })?.spaces?.[0]?.memoryTokenLimit, 450)
+    assert.equal(persisted.memoryTokenLimit, 450)
+    assert.deepEqual(hostUpdates[0], { ns: 'dsh-memory-preferences', patch })
 
-    // Restart / cross-profile regression: Schema defaults from prefsService.current() or spaces with workspacePrefixes
-    // must never clobber explicit values saved in ~/.vibe-memory/config.json.
+    // Restart / cross-profile: schema defaults must not clobber explicit shared settings.
     const fromDefaultProfile = mergeWithSharedConfig(normalizeMemorySettings({}))
     assert.equal(fromDefaultProfile.autoMaintain, false)
     assert.equal(fromDefaultProfile.maintainIntervalMinutes, 360)
-    assert.equal(fromDefaultProfile.spaces[0]!.memoryTokenLimit, 450)
+    assert.equal(fromDefaultProfile.memoryTokenLimit, 450)
 
-    const fromPrefixedHost = mergeWithSharedConfig(normalizeMemorySettings({
-      spaces: [{ id: 'default', label: '默认', workspacePrefixes: ['C:/work/alpha'] }],
-    }))
-    assert.equal(fromPrefixedHost.autoMaintain, false)
-    assert.equal(fromPrefixedHost.maintainIntervalMinutes, 360)
-    assert.equal(fromPrefixedHost.spaces[0]!.memoryTokenLimit, 450)
-    assert.deepEqual(fromPrefixedHost.spaces[0]!.workspacePrefixes, ['C:/work/alpha'])
+    const maintainer = {
+      maintainerSessionId: 'pinned', maintainerPreset: 'custom',
+      maintainerProvider: 'offline', maintainerModel: 'writer', maintainerEffort: 'low',
+    }
+    const fromConfiguredHost = mergeWithSharedConfig(normalizeMemorySettings(maintainer))
+    assert.partialDeepStrictEqual(fromConfiguredHost, { ...patch, ...maintainer })
 
     ;(ctx as unknown as { set?: (k: string, v: unknown) => void }).set?.('settings', {
       describe: () => [{ ns: 'dsh-memory-preferences', value: normalizeMemorySettings({}), user: undefined }],
@@ -1210,49 +1201,51 @@ test('remote RPC overview, updateSettings (autoMaintain off + shared config), an
     const fromHostUserLayer = mergeWithSharedConfig(hostUser.user, { explicitHost: true })
     assert.equal(fromHostUserLayer.autoMaintain, false)
     assert.equal(fromHostUserLayer.maintainIntervalMinutes, 360)
-    assert.equal(fromHostUserLayer.spaces[0]!.memoryTokenLimit, 450)
+    assert.equal(fromHostUserLayer.memoryTokenLimit, 450)
 
-    const savedMem = await remote.saveBrief({ spaceId: 'default', target: 'memory', content: '- 项目/a.md：入口' })
+    const savedMem = await remote.saveBrief({ target: 'memory', content: '- 项目/a.md：入口' })
     assert.equal(savedMem.limit, 450)
-    const savedSup = await remote.saveBrief({ spaceId: 'default', target: 'supervisor', content: '- 极简口语，直指问题' })
+    assert.deepEqual(await remote.readMemory(), { memory: '- 项目/a.md：入口', tokens: savedMem.tokens, limit: 450 })
+    const savedSup = await remote.saveBrief({ target: 'supervisor', content: '- 极简口语，直指问题' })
     assert.ok(savedSup.tokens > 0)
-    assert.equal((await remote.readBrief({ spaceId: 'default', target: 'memory' })).content, '- 项目/a.md：入口')
-    assert.equal((await remote.readBrief({ spaceId: 'default', target: 'supervisor' })).content, '- 极简口语，直指问题')
-    await assert.rejects(remote.saveBrief({ spaceId: 'default', target: 'memory', content: 'stale edit', expectedContent: '' }), /brief-conflict/)
-    assert.equal((await remote.readBrief({ spaceId: 'default', target: 'memory' })).content, '- 项目/a.md：入口')
+    assert.equal((await remote.readBrief({ target: 'memory' })).content, '- 项目/a.md：入口')
+    assert.equal((await remote.readBrief({ target: 'supervisor' })).content, '- 极简口语，直指问题')
+    await assert.rejects(remote.saveBrief({ target: 'memory', content: 'stale edit', expectedContent: '' }), /brief-conflict/)
+    assert.equal((await remote.readBrief({ target: 'memory' })).content, '- 项目/a.md：入口')
     const afterBriefs = overviewSchema.parse(await remote.overview())
-    assert.equal(afterBriefs.spaces[0]!.supervisorTokens, savedSup.tokens)
+    assert.equal(afterBriefs.status.supervisorTokens, savedSup.tokens)
     const lock = acquireWorkerLock(paths)!
     try {
-      await assert.rejects(remote.saveBrief({ spaceId: 'default', target: 'memory', content: 'locked' }), /已有维护任务/)
-      await assert.rejects(remote.rollback({ spaceId: 'default', snapshotId: afterBriefs.spaces[0]!.snapshots[0]!.id }), /已有维护任务/)
-      assert.equal((await remote.readBrief({ spaceId: 'default', target: 'memory' })).content, '- 项目/a.md：入口')
+      await assert.rejects(remote.saveBrief({ target: 'memory', content: 'locked' }), /已有维护任务/)
+      await assert.rejects(remote.rollback({ snapshotId: afterBriefs.status.snapshots[0]!.id }), /已有维护任务/)
+      assert.equal((await remote.readBrief({ target: 'memory' })).content, '- 项目/a.md：入口')
     } finally { lock.close() }
 
-    await remote.maintainNow({ spaceId: 'default' })
-    await remote.studyNow({ spaceId: 'default', topic: '写文档视角' })
+    assert.deepEqual(await remote.sync(), { ok: true })
+    await remote.maintainNow()
+    await remote.studyNow({ topic: '写文档视角' })
     assert.equal(maintainCalls, 2)
-    assert.equal(runtime.getSpaceStatus().maintainerSessionId, 'memory-sid')
-    assert.equal(runtime.getSpaceStatus().supervisorMaintainerSessionId, 'supervisor-sid')
+    assert.equal(runtime.getStatus().maintainerSessionId, 'memory-sid')
+    assert.equal(runtime.getStatus().supervisorMaintainerSessionId, 'supervisor-sid')
     const reopened = new MemoryRuntime({ getSettings: () => settings })
     try {
-      const status = overviewSchema.parse(await new DshMemoryRemote(new Context(), { runtime: reopened }).overview())
-      assert.equal(status.settings.defaultSpace, settings.defaultSpace)
-      assert.equal(status.spaces[0]?.lastMemoryRun?.reply, 'ok')
-      assert.equal(status.spaces[0]?.lastSupervisorRun?.reply, 'ok')
+      const { status } = overviewSchema.parse(await new DshMemoryRemote(new Context(), { runtime: reopened }).overview())
+      assert.equal(status.dir, paths.rootDir)
+      assert.equal(status.lastMemoryRun?.reply, 'ok')
+      assert.equal(status.lastSupervisorRun?.reply, 'ok')
     } finally { await reopened.dispose() }
-    await remote.resetSession({ spaceId: 'default', role: 'supervisor' })
-    assert.equal(runtime.getSpaceStatus().lastSupervisorRun, undefined)
-    assert.equal(runtime.getSpaceStatus().lastMemoryRun?.reply, 'ok')
-    assert.equal(runtime.getSpaceStatus().maintainerSessionId, 'memory-sid')
-    assert.equal(runtime.getSpaceStatus().supervisorMaintainerSessionId, undefined)
+    await remote.resetSession({ role: 'supervisor' })
+    assert.equal(runtime.getStatus().lastSupervisorRun, undefined)
+    assert.equal(runtime.getStatus().lastMemoryRun?.reply, 'ok')
+    assert.equal(runtime.getStatus().maintainerSessionId, 'memory-sid')
+    assert.equal(runtime.getStatus().supervisorMaintainerSessionId, undefined)
   } finally {
     await runtime.dispose()
   }
 })
 
 test('first foreground calls await the same parallel import and a different session refreshes inside cooldown', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   const runtime = new MemoryRuntime({ getSettings: () => settings })
   const cwd = paths.rootDir
   // Both scripts must be alive together; a serial importer fails the rendezvous.
@@ -1289,21 +1282,21 @@ test('first foreground calls await the same parallel import and a different sess
 })
 
 test('a short wait or cancellation never cancels another caller’s refresh or starts a duplicate sync', async t => {
-  const { settings } = isolatedSpace(t)
+  const { settings } = isolatedLibrary(t)
   let scans = 0
   const gate = Promise.withResolvers<void>()
   const runtime = new MemoryRuntime({ getSettings: () => settings, getSessionQuery: () => ({
     async listSessions() { scans++; await gate.promise; return [] },
     async readSession() { throw new Error('no session') },
   }) })
-  const sync = runtime.syncSpace()
+  const sync = runtime.sync()
   try {
     const controller = new AbortController()
     const cancelled = runtime.deepRecall({ signal: controller.signal })
     controller.abort()
     await assert.rejects(cancelled, { name: 'AbortError' })
-    const waiting = runtime.syncSpaceIfStale()
-    assert.equal(await runtime.syncSpaceIfStale(undefined, { timeoutMs: 15 }), false)
+    const waiting = runtime.syncIfStale()
+    assert.equal(await runtime.syncIfStale({ timeoutMs: 15 }), false)
     gate.resolve()
     assert.equal(await waiting, true)
     assert.equal(scans, 1)
@@ -1311,7 +1304,7 @@ test('a short wait or cancellation never cancels another caller’s refresh or s
 })
 
 test('the memory maintainer can hand off proactive questions without writing conclusions or promoting Tab wording', async t => {
-  const { settings, paths, store } = isolatedSpace(t)
+  const { settings, paths, store } = isolatedLibrary(t)
   const runtime = new MemoryRuntime({ getSettings: () => settings })
   await runtime.ensureWorkspacesRegistered()
   const dialogueTool = (role: 'memory' | 'supervisor') => buildMaintainerTools({ role, paths, store, getTokenLimit: () => 300 })

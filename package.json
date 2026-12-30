@@ -1,7 +1,7 @@
 {
   "name": "@shuind/vibe-memory",
   "displayName": "Vibe Memory",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "packageManager": "pnpm@11.22.0",
   "description": "Vibe Memory for DeepSeek Harness: memory of a person's taste, philosophy, and judgment — and memory you can vibe with directly through a real DSH maintainer session, with zero-injection recall()/deeprecall() and zstd-compressed cross-harness dialogues.",
   "type": "module",
@@ -128,6 +128,7 @@
     "@deepseek-ai/dsh-session-projection": ">=0.4.0-rc.1 <=0.4.0-rc.2",
     "@deepseek-ai/dsh-session-query": ">=0.4.0-rc.1 <=0.4.0-rc.2",
     "@deepseek-ai/dsh-settings": ">=0.4.0-rc.1 <=0.4.0-rc.2",
+    "@deepseek-ai/dsh-system-prompt": ">=0.4.0-rc.1 <=0.4.0-rc.2",
     "@deepseek-ai/dsh-token-meter": ">=0.4.0-rc.1 <=0.4.0-rc.2",
     "@deepseek-ai/dsh-tools": ">=0.4.0-rc.1 <=0.4.0-rc.2",
     "@deepseek-ai/dsh-typert-protocol": ">=0.4.0-rc.1 <=0.4.0-rc.2",
@@ -188,6 +189,9 @@
       "optional": true
     },
     "@deepseek-ai/dsh-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-system-prompt": {
       "optional": true
     },
     "@deepseek-ai/dsh-tools": {

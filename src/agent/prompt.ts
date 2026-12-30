@@ -1,5 +1,5 @@
 /**
- * Two maintainer guides (`<space>/maintainer/memory/AGENTS.md` and `<space>/maintainer/supervisor/AGENTS.md`)
+ * Two maintainer guides (`<root>/maintainer/memory/AGENTS.md` and `<root>/maintainer/supervisor/AGENTS.md`)
  * and their wake prompts.
  *
  * Any harness opened in one of those directories natively loads that guide and becomes that maintainer.
@@ -7,7 +7,7 @@
  * never hold one either.
  */
 import type { StoredDialogueMeta } from '../contracts/types.ts'
-import type { MaintainerGuides, SpacePaths } from '../storage/space-fs.ts'
+import type { MaintainerGuides, MemoryPaths } from '../storage/space-fs.ts'
 
 export const replyEvidence = 'replySource：manual 是真人输入；quoted 为主体转贴；tab（Tab 原样采纳）只说明合用，tab-edited（Tab 修改后发送）只看改动；relay 是已执行的模型代发，只看推动了什么。转贴、采纳和代发都不算独立预测命中，旧记录缺来源时不猜。'
 
@@ -25,17 +25,15 @@ export const WAKE_HEADS = {
 } as const
 
 interface GuideOptions {
-  spaceId: string
-  spaceLabel: string
-  paths: SpacePaths
+  paths: MemoryPaths
   tokenLimit: number
 }
 
-export function buildMemoryMaintainerGuide({ spaceId, spaceLabel, paths, tokenLimit }: GuideOptions): string {
+export function buildMemoryMaintainerGuide({ paths, tokenLimit }: GuideOptions): string {
   return [
-    `# 记忆维护 · ${spaceLabel} (${spaceId})`,
+    `# 记忆维护`,
     ``,
-    `空间根目录：\`${paths.rootDir}\``,
+    `记忆库根目录：\`${paths.rootDir}\``,
     ``,
     `## 第一性原理`,
     `- \`memory/\`：干活的模型每次从零开始，不知道眼前直接读不到的现实情况，做某些活的老毛病也会一犯再犯。\`memory/\` 就是它动手前缺的情况和做法。`,
@@ -53,27 +51,27 @@ export function buildMemoryMaintainerGuide({ spaceId, spaceLabel, paths, tokenLi
     ``,
     `## 目录与命令（DSH 会话可调同名 \`memory_*\` 工具）`,
     `- \`../../memory/\`、\`../../archive/\`。`,
-    `- \`../../.meta/sources/\`：外部 Harness 提取脚本（\`.mjs\`。初次建库或未登记时先只读巡查本机其他 Harness 会话目录，写脚本登记入库；环境变量 \`DSH_MEMORY_SPACE_DIR\` / \`DSH_MEMORY_SOURCE_NAME\` / \`DSH_MEMORY_WATERMARKS_FILE\`，stdout 优先逐行输出 \`{ sessionId, title?, cwd?, rawPath?, startedAt?, updatedAt, watermark?, lastModel?, models?, turns: [{ role: "user"|"assistant"|"supervisor", text, timestamp?, model?, origin?, adoption?, quoted? }] }\`，兼容 JSON 数组）。按原始元数据标代发 supervisor、user 来源 origin=manual|automated|unknown、adoption=tab|tab-edited 及助手路由 {model,provider?}，不凭正文猜。水位按 sourceKey 查，包含提取版本、大小和修改时间（SQLite 含 WAL）；确认子代理或稳定空记录发 \`{sessionId,watermark,skip:true}\`，读失败不记跳过。`,
-    `- \`vibe-memory write-brief --space ${spaceId} --target memory --file <tmp.md> --reason "<说明>"\`（自动快照 + ${tokenLimit} Token 校验）`,
-    `- \`vibe-memory dialogues sync|list|search|read|mark-reviewed --space ${spaceId} ...\`（\`list --sort recent|longest --unreviewed --harness <name>\`；\`read <sourceKey|prefix> --offset --tail\`）。已阅标记只归记忆维护者。`,
-    `- 挑原话：\`vibe-memory dialogues mark-reviewed <完整sourceKey> --pick-users 2,5 --space ${spaceId}\`。`,
-    `- \`vibe-memory sources list|register|run --space ${spaceId} ...\``,
-    `- \`vibe-memory snapshots list|rollback --space ${spaceId} [<id>]\``,
-    `- \`vibe-memory rebuild --space ${spaceId}\`（快照备份后清空现有 Markdown 记忆，全部对话重置为未阅，用于从头重建）`,
+    `- \`../../.meta/sources/\`：外部 Harness 提取脚本（\`.mjs\`。初次建库或未登记时先只读巡查本机其他 Harness 会话目录，写脚本登记入库；环境变量 \`DSH_MEMORY_ROOT_DIR\` / \`DSH_MEMORY_SOURCE_NAME\` / \`DSH_MEMORY_WATERMARKS_FILE\`，stdout 优先逐行输出 \`{ sessionId, title?, cwd?, rawPath?, startedAt?, updatedAt, watermark?, lastModel?, models?, turns: [{ role: "user"|"assistant"|"supervisor", text, timestamp?, model?, origin?, adoption?, quoted? }] }\`，兼容 JSON 数组）。按原始元数据标代发 supervisor、user 来源 origin=manual|automated|unknown、adoption=tab|tab-edited 及助手路由 {model,provider?}，不凭正文猜。水位按 sourceKey 查，包含提取版本、大小和修改时间（SQLite 含 WAL）；确认子代理或稳定空记录发 \`{sessionId,watermark,skip:true}\`，读失败不记跳过。`,
+    `- \`vibe-memory write-brief --target memory --file <tmp.md> --reason "<说明>"\`（自动快照 + ${tokenLimit} Token 校验）`,
+    `- \`vibe-memory dialogues sync|list|search|read|mark-reviewed ...\`（\`list --sort recent|longest --unreviewed --harness <name>\`；\`read <sourceKey|prefix> --offset --tail\`）。已阅标记只归记忆维护者。`,
+    `- 挑原话：\`vibe-memory dialogues mark-reviewed <完整sourceKey> --pick-users 2,5\`。`,
+    `- \`vibe-memory sources list|register|run ...\``,
+    `- \`vibe-memory snapshots list|rollback [<id>]\``,
+    `- \`vibe-memory rebuild\`（快照备份后清空现有 Markdown 记忆，全部对话重置为未阅，用于从头重建）`,
     ``,
   ].join('\n')
 }
 
 const supervisorMaintainerRole = '你是监督记忆的维护者，任务是维护监督者需要的记忆，可以查看对监督者的要求来维护相应的记忆。'
 
-export function buildSupervisorMaintainerGuide({ spaceId, spaceLabel, paths, tokenLimit }: GuideOptions): string {
+export function buildSupervisorMaintainerGuide({ paths, tokenLimit }: GuideOptions): string {
   return [
-    `# 监督维护 · ${spaceLabel} (${spaceId})`,
+    `# 监督维护`,
     ``,
     supervisorMaintainerRole,
     '监督者的要求见 `@shuind/vibe-memory` 包内 `src/agent/observe.ts` 的 `purpose` 和 `instructions`，仅供维护时对照。',
     ``,
-    `空间根目录：\`${paths.rootDir}\``,
+    `记忆库根目录：\`${paths.rootDir}\``,
     ``,
     `## 第一性原理`,
     `- 监督者替用户把握取舍、驱使主模型。维护 \`supervisor/\` 是为了下次看得准、推得动，必要时知道不该开口。${imitationMaterial}`,
@@ -94,9 +92,9 @@ export function buildSupervisorMaintainerGuide({ spaceId, spaceLabel, paths, tok
     `- ${relayNote}`,
     ``,
     `## 命令（DSH 会话可调同名 \`memory_*\` 工具）`,
-    `- \`vibe-memory write-brief --space ${spaceId} --target supervisor --file <tmp.md> --reason "<说明>"\`（自动快照 + ${tokenLimit} Token 校验）`,
-    `- \`vibe-memory dialogues search|read|observations|picks --space ${spaceId} ...\`（\`read <sourceKey|prefix> --offset --tail\`）。已阅标记归记忆维护者，这里不标。`,
-    `- \`vibe-memory snapshots list|rollback --space ${spaceId} [<id>]\``,
+    `- \`vibe-memory write-brief --target supervisor --file <tmp.md> --reason "<说明>"\`（自动快照 + ${tokenLimit} Token 校验）`,
+    `- \`vibe-memory dialogues search|read|observations|picks ...\`（\`read <sourceKey|prefix> --offset --tail\`）。已阅标记归记忆维护者，这里不标。`,
+    `- \`vibe-memory snapshots list|rollback [<id>]\``,
     ``,
   ].join('\n')
 }

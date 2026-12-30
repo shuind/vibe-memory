@@ -3,7 +3,7 @@
  *
  * Lets ANY coding harness (Codex, Claude Code, Antigravity, Pi, Cursor, DSH Freehand,
  * company internal CLI, or plain terminal) act as both a User and a Maintainer over the
- * exact same memory space directory and zstd-compressed SQLite store.
+ * exact same memory directory and zstd-compressed SQLite store.
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -21,16 +21,15 @@ import {
 import {
   briefFileLabel,
   briefFilePath,
-  captureSpaceSnapshotFiles,
-  ensureSpaceLayout,
+  captureSnapshotFiles,
+  ensureMemoryLayout,
   MAINTAINER_ROLES,
   maintainerLayout,
-  rebuildSpaceFiles,
+  rebuildMemoryFiles,
   readBriefText,
   readMemoryText,
-  resolveSpaceForCwd,
-  resolveSpacePaths,
-  restoreSpaceSnapshotFiles,
+  resolveMemoryPaths,
+  restoreSnapshotFiles,
   syncAgentsGuideFile,
   writeBriefTextEnforced,
   writeExportCacheFile,
@@ -55,7 +54,7 @@ import {
 } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import { runRegisteredSourceScript } from '../sync/script-runner.ts'
-import { syncSpaceDialogues } from '../sync/sync-service.ts'
+import { syncDialogues } from '../sync/sync-service.ts'
 
 interface ParsedArgs {
   positionals: string[]
@@ -77,7 +76,7 @@ const FILTER_FLAGS = 'model provider exclude-session since until'
 const READ_FLAGS = 'offset tail max-chars maxChars'
 const COMMAND_FLAGS: Record<string, string> = {
   'install': 'harness dry-run force', doctor: 'harness dry-run force', uninstall: 'harness dry-run force',
-  mcp: 'no-sync exclude-session', init: 'refresh-guide', spaces: '', rebuild: '',
+  mcp: 'no-sync exclude-session', init: 'refresh-guide', rebuild: '',
   recall: `recent all-recent no-sync ${FILTER_FLAGS}`,
   deeprecall: `latest no-sync source-key sourceKey harness sort limit ${READ_FLAGS} ${FILTER_FLAGS}`,
   'write-brief': 'file reason target supervisor',
@@ -90,9 +89,11 @@ const COMMAND_FLAGS: Record<string, string> = {
 }
 
 function validateFlags({ positionals, flags }: ParsedArgs) {
-  const name = ['dialogues', 'sources', 'snapshots'].includes(positionals[0]!)
-    ? positionals.slice(0, 2).join(' ') : positionals[0]!
-  const allowed = new Set(`help json space cwd ${COMMAND_FLAGS[name] ?? ''}`.split(' '))
+  const command = positionals[0] ?? 'vibe-memory'
+  const name = ['dialogues', 'sources', 'snapshots'].includes(command)
+    ? positionals.slice(0, 2).join(' ') : command
+  const allowed = new Set(`help json cwd ${COMMAND_FLAGS[name] ?? ''}`.split(' '))
+  if (command !== 'mcp') allowed.add('version')
   for (const [key, value] of flags) {
     if (!allowed.has(key)) throw new Error(`Unknown option for ${name}: --${key}`)
     if (BOOLEAN_FLAGS.has(key)) {
@@ -188,25 +189,12 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-/** Resolve space configuration and paths purely in memory — NEVER creates files or modifies AGENTS.md. */
-function resolveSpaceTarget(flags: Map<string, string | boolean>) {
-  const settings = loadStandaloneSettings()
-  const explicitSpace = flagStr(flags, 'space')
-  const cwd = flagStr(flags, 'cwd') ?? process.cwd()
-  const space = explicitSpace ? settings.spaces.find(s => s.id === explicitSpace) : resolveSpaceForCwd(settings, cwd)
-  if (!space) throw new Error(`Unknown space: ${explicitSpace}`)
-  const paths = resolveSpacePaths(settings, space)
-  return { settings, space, paths }
-}
-
 const KV_LAST_QUICK_SYNC_AT = 'last_quick_sync_at'
 const CLI_QUICK_SYNC_COOLDOWN_MS = 15_000
 const CLI_QUICK_SYNC_TIMEOUT_MS = 3_000
 
 async function maybeQuickSync(
-  settings: ReturnType<typeof loadStandaloneSettings>,
-  space: ReturnType<typeof resolveSpaceForCwd>,
-  spaceDir: string,
+  rootDir: string,
   store: MemorySqliteStore,
   skip: boolean,
   harness?: string,
@@ -218,10 +206,8 @@ async function maybeQuickSync(
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), CLI_QUICK_SYNC_TIMEOUT_MS)
   try {
-    const result = await syncSpaceDialogues({
-      settings,
-      space,
-      spaceDir,
+    const result = await syncDialogues({
+      rootDir,
       store,
       ...(harness ? { harness } : {}),
       signal: ac.signal,
@@ -240,34 +226,34 @@ function printHelp(): void {
     '',
     'User commands:',
     '  vibe-memory install|uninstall|doctor [--harness <name>] [--dry-run] [--json]',
-    '  vibe-memory mcp [--space <id>] [--cwd <dir>] [--no-sync]  (local stdio: recall & deeprecall only)',
+    '  vibe-memory mcp [--cwd <dir>] [--no-sync]  (local stdio: recall & deeprecall only)',
     '  vibe-memory deeprecall --model gpt --latest --tail 8   (last matching dialogue, across workspaces)',
     '  Filters for recall, deeprecall and dialogues list/search: --model <substring> --provider <substring>',
     '    --since <date> --until <exclusive date> --exclude-session <sourceKey|sessionId>[,...]',
-    '  vibe-memory recall [--cwd <dir>] [--space <id>] [--recent 3] [--all-recent] [--no-sync] [--json]',
-    '  vibe-memory deeprecall [query...] [--source-key <key|prefix>] [--harness <name>] [--sort recent|longest] [--cwd <dir>] [--space <id>] [--limit <n>] [--offset <n>] [--tail <n>] [--max-chars <n>] [--no-sync] [--json]',
+    '  vibe-memory recall [--cwd <dir>] [--recent 3] [--all-recent] [--no-sync] [--json]',
+    '  vibe-memory deeprecall [query...] [--source-key <key|prefix>] [--harness <name>] [--sort recent|longest] [--cwd <dir>] [--limit <n>] [--offset <n>] [--tail <n>] [--max-chars <n>] [--no-sync] [--json]',
+    '  --cwd prioritizes a project for retrieval; it does not change the memory directory.',
     '',
     'Maintainer commands:',
-    '  vibe-memory init [--space <id>] [--refresh-guide]',
-    '  vibe-memory rebuild [--space <id>] [--json]',
-    '  vibe-memory spaces [--json]',
-    '  vibe-memory write-brief [--space <id>] [--target memory|supervisor] [--file <path>] [--reason "..."]   (reads --file or stdin)',
-    '  vibe-memory dialogues sync [--space <id>] [--harness <name>] [--json]',
-    '  vibe-memory dialogues list [--space <id>] [--harness <name>] [--unreviewed] [--sort recent|longest] [--limit 30] [--offset 0] [--json]',
-    '  vibe-memory dialogues search <query...> [--space <id>] [--harness <name>] [--limit 20] [--json]',
-    '  vibe-memory dialogues observations [--space <id>] [--unreviewed] [--limit 10]',
-    '  vibe-memory dialogues read <sourceKey|prefix> [--space <id>] [--offset 0] [--tail <n>] [--max-chars 24000]',
-    '  vibe-memory dialogues mark-reviewed <sourceKey...> [--through-turns <n>] [--pick-users <N,N,...>] [--space <id>]',
+    '  vibe-memory init [--refresh-guide] [--json]',
+    '  vibe-memory rebuild [--json]',
+    '  vibe-memory write-brief [--target memory|supervisor] [--file <path>] [--reason "..."]   (reads --file or stdin)',
+    '  vibe-memory dialogues sync [--harness <name>] [--json]',
+    '  vibe-memory dialogues list [--harness <name>] [--unreviewed] [--sort recent|longest] [--limit 30] [--offset 0] [--json]',
+    '  vibe-memory dialogues search <query...> [--harness <name>] [--limit 20] [--json]',
+    '  vibe-memory dialogues observations [--unreviewed] [--limit 10]',
+    '  vibe-memory dialogues read <sourceKey|prefix> [--offset 0] [--tail <n>] [--max-chars 24000]',
+    '  vibe-memory dialogues mark-reviewed <sourceKey...> [--through-turns <n>] [--pick-users <N,N,...>]',
     '    Read from --offset <reviewedTurns>; mark one exact key through the last fully processed turn (all roles).',
-    '  vibe-memory dialogues picks [--space <id>] [--limit 24]',
-    '  vibe-memory dialogues export <sourceKey> [--space <id>] [--path-only]',
-    '  vibe-memory sources list [--space <id>] [--json]',
-    '  vibe-memory sources register <name> <scriptPath> [--space <id>] [--command <cmd>] [--description "..."]',
-    '  vibe-memory sources run <name> [--space <id>]',
-    '  vibe-memory sources toggle <name> <on|off> [--space <id>]',
-    '  vibe-memory sources remove <name> [--space <id>]',
-    '  vibe-memory snapshots list [--space <id>] [--limit 20] [--json]',
-    '  vibe-memory snapshots rollback <id> [--space <id>]',
+    '  vibe-memory dialogues picks [--limit 24]',
+    '  vibe-memory dialogues export <sourceKey> [--path-only]',
+    '  vibe-memory sources list [--json]',
+    '  vibe-memory sources register <name> <scriptPath> [--command <cmd>] [--description "..."]',
+    '  vibe-memory sources run <name>',
+    '  vibe-memory sources toggle <name> <on|off>',
+    '  vibe-memory sources remove <name>',
+    '  vibe-memory snapshots list [--limit 20] [--json]',
+    '  vibe-memory snapshots rollback <id>',
     '',
   ].join('\n'))
 }
@@ -286,6 +272,7 @@ function readInstalledPackageVersion(): string | undefined {
 
 export async function runCli(argv: readonly string[]): Promise<number> {
   const { positionals, flags } = parseArgs(argv)
+  validateFlags({ flags, positionals })
   const cmd = positionals[0]
   const asJson = flagBool(flags, 'json')
 
@@ -293,7 +280,6 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const version = readInstalledPackageVersion() ?? 'unknown'
     if (cmd !== 'mcp') { process.stdout.write(`${version}\n`); return 0 }
     if (!flagBool(flags, 'help')) {
-      validateFlags({ flags, positionals })
       await serveMcp(version, (name, args, query) => {
         const options = new Map(flags)
         // If the installed package was upgraded on disk, force read-only mode so a stale MCP daemon never overwrites newer fields.
@@ -313,81 +299,44 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     printHelp()
     return 0
   }
-  validateFlags({ flags, positionals })
   if (cmd === 'install' || cmd === 'uninstall' || cmd === 'doctor') {
     const harness = flagStr(flags, 'harness')
     return manageSkills(cmd, { skillPath, ...(harness ? { harness } : {}), json: asJson,
       dryRun: flagBool(flags, 'dry-run'), force: flagBool(flags, 'force') })
   }
 
-  if (cmd === 'spaces') {
-    const settings = loadStandaloneSettings()
-    const items = settings.spaces.map(s => {
-      const paths = resolveSpacePaths(settings, s)
-      const mem = readMemoryText(paths)
-      return {
-        id: s.id,
-        label: s.label,
-        rootDir: paths.rootDir,
-        memoryAgentsFile: paths.memoryAgentsFile,
-        supervisorAgentsFile: paths.supervisorAgentsFile,
-        memoryTokens: estimateTokens(mem),
-        memoryTokenLimit: s.memoryTokenLimit,
-        workspacePrefixes: s.workspacePrefixes,
-      }
-    })
-    if (asJson) {
-      process.stdout.write(`${JSON.stringify({ configPath: resolveSharedConfigPath(), spaces: items }, null, 2)}\n`)
-    } else {
-      process.stdout.write(`Config: ${resolveSharedConfigPath()}\n`)
-      for (const s of items) {
-        process.stdout.write(`- ${s.id} (${s.label}) | ${s.memoryTokens}/${s.memoryTokenLimit} tokens | ${s.rootDir}\n`)
-      }
-    }
+  if (cmd === 'recall' || cmd === 'deeprecall') {
+    const text = await runQuery(cmd, flags, positionals.slice(1).join(' ').trim(), asJson)
+    process.stdout.write(`${text}\n`)
     return 0
   }
 
   if (cmd === 'init') {
     const settings = loadStandaloneSettings()
+    const paths = resolveMemoryPaths(settings)
     const createdConfig = writeSharedConfigIfMissing(settings)
-    const explicitSpace = flagStr(flags, 'space')
     const refreshGuide = flagBool(flags, 'refresh-guide')
-    const targets = explicitSpace
-      ? settings.spaces.filter(s => s.id === explicitSpace)
-      : settings.spaces
-    const initialized: Array<{ id: string; rootDir: string; guides: Array<{ role: string; file: string; status: string; upstreamFile?: string }> }> = []
-    for (const space of targets) {
-      const paths = resolveSpacePaths(settings, space)
-      ensureSpaceLayout(paths)
-      const store = new MemorySqliteStore(paths.dbFile)
-      const guides = buildMaintainerGuides({
-        spaceId: space.id,
-        spaceLabel: space.label,
-        paths,
-        tokenLimit: space.memoryTokenLimit,
-      })
-      const results: Array<{ role: string; file: string; status: string; upstreamFile?: string }> = []
-      try {
-        for (const role of MAINTAINER_ROLES) {
-          const layout = maintainerLayout(paths, role)
-          const status = syncAgentsGuideFile(paths, store, guides[role], { forceRefresh: refreshGuide, role })
-          results.push({ role, file: layout.agentsFile, status, ...(status === 'staged-upstream' ? { upstreamFile: layout.upstreamFile } : {}) })
-        }
-      } finally {
-        store.close()
+    ensureMemoryLayout(paths)
+    const guides = buildMaintainerGuides({ paths, tokenLimit: settings.memoryTokenLimit })
+    const store = new MemorySqliteStore(paths.dbFile)
+    const results = []
+    try {
+      for (const role of MAINTAINER_ROLES) {
+        const layout = maintainerLayout(paths, role)
+        const status = syncAgentsGuideFile(paths, store, guides[role], { forceRefresh: refreshGuide, role })
+        results.push({ role, file: layout.agentsFile, status, ...(status === 'staged-upstream' ? { upstreamFile: layout.upstreamFile } : {}) })
       }
-      initialized.push({ id: space.id, rootDir: paths.rootDir, guides: results })
+    } finally {
+      store.close()
     }
     if (asJson) {
-      process.stdout.write(`${JSON.stringify({ configPath: resolveSharedConfigPath(), createdConfig, initialized, skillPath }, null, 2)}\n`)
+      process.stdout.write(`${JSON.stringify({ configPath: resolveSharedConfigPath(), createdConfig, rootDir: paths.rootDir, guides: results, skillPath }, null, 2)}\n`)
     } else {
       process.stdout.write(`Config: ${resolveSharedConfigPath()}${createdConfig ? ' (created)' : ''}\n`)
-      for (const item of initialized) {
-        process.stdout.write(`Space [${item.id}]: ${item.rootDir}\n`)
-        for (const g of item.guides) {
-          process.stdout.write(`  maintainer/${g.role}/AGENTS.md: ${g.file} (${g.status})\n`)
-          if (g.upstreamFile) process.stdout.write(`  Pending upstream merge: ${g.upstreamFile}\n`)
-        }
+      process.stdout.write(`Memory: ${paths.rootDir}\n`)
+      for (const g of results) {
+        process.stdout.write(`  maintainer/${g.role}/AGENTS.md: ${g.file} (${g.status})\n`)
+        if (g.upstreamFile) process.stdout.write(`  Pending upstream merge: ${g.upstreamFile}\n`)
       }
       if (fs.existsSync(skillPath)) {
         process.stdout.write(`User Skill: ${skillPath}\nRun vibe-memory install --dry-run to preview harness integration.\n`)
@@ -396,35 +345,31 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     return 0
   }
 
-  if (cmd === 'recall' || cmd === 'deeprecall') {
-    const text = await runQuery(cmd, flags, positionals.slice(1).join(' ').trim(), asJson)
-    process.stdout.write(`${text}\n`)
-    return 0
-  }
   return maintenance(cmd, { flags, positionals }, asJson)
 }
 
 /** Shared text/JSON query path. MCP cannot reach CLI maintenance commands. */
 async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags'], query: string, asJson: boolean, surface: 'cli' | 'tool' = 'cli'): Promise<string> {
-  const { settings, space, paths } = resolveSpaceTarget(flags)
+  const settings = loadStandaloneSettings()
+  const paths = resolveMemoryPaths(settings)
   const filters = dialogueFilters(flags)
+  const cwd = flagStr(flags, 'cwd') ?? process.cwd()
+  const noSync = flagBool(flags, 'no-sync')
 
   if (cmd === 'recall') {
     const memory = readMemoryText(paths)
     const tokens = estimateTokens(memory)
     const recentLimit = flagNum(flags, 'recent') ?? 3
     const allRecent = flagBool(flags, 'all-recent')
-    const noSync = flagBool(flags, 'no-sync')
-    const cwd = flagStr(flags, 'cwd') ?? process.cwd()
     const { libraryFiles, libraryEntries, libraryFileCount } = readLibraryIndex(paths, { cwd })
     let recentDialogues = [] as ReturnType<MemorySqliteStore['listRecentWindow']>
     if (!noSync) {
-      ensureSpaceLayout(paths)
+      ensureMemoryLayout(paths)
     }
     if (!noSync || fs.existsSync(paths.dbFile)) {
       const store = new MemorySqliteStore(paths.dbFile, { readOnly: noSync })
       try {
-        await maybeQuickSync(settings, space, paths.rootDir, store, noSync)
+        await maybeQuickSync(paths.rootDir, store, noSync)
         recentDialogues = store.listRecentWindow({
           ...filters,
           limit: recentLimit,
@@ -435,11 +380,9 @@ async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags']
       }
     }
     const payload = {
-      space: space.id,
-      label: space.label,
       memory,
       tokens,
-      limit: space.memoryTokenLimit,
+      limit: settings.memoryTokenLimit,
       rootDir: paths.rootDir,
       memoryFile: paths.memoryFile,
       libraryDir: paths.libraryDir,
@@ -453,7 +396,7 @@ async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags']
     const blocks = [formatLibraryRecallBlocks(libraryEntries, memory),
       formatRecentDialoguesWindow(recentDialogues, { scoped: !allRecent })].filter(Boolean)
     return [
-      `[Memory Space: ${space.label} (${space.id}) | ${tokens}/${space.memoryTokenLimit} tokens]`,
+      `[Memory: ${tokens}/${settings.memoryTokenLimit} tokens]`,
       `MEMORY.md: ${paths.memoryFile}`,
       formatLibraryLocation(paths.libraryDir, libraryEntries.length, libraryFileCount),
       `archive/: ${paths.archiveDir}`,
@@ -474,11 +417,9 @@ async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags']
     const offset = flagNum(flags, 'offset')
     const tail = flagNum(flags, 'tail')
     const maxChars = flagNum(flags, 'max-chars') ?? flagNum(flags, 'maxChars')
-    const noSync = flagBool(flags, 'no-sync')
-    const cwd = flagStr(flags, 'cwd') ?? process.cwd()
 
     if (!noSync) {
-      ensureSpaceLayout(paths)
+      ensureMemoryLayout(paths)
     }
     const store = (!noSync || fs.existsSync(paths.dbFile))
       ? new MemorySqliteStore(paths.dbFile, { readOnly: noSync })
@@ -488,12 +429,10 @@ async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags']
         // An indexed explicit key needs no scan of unrelated histories. A missing
         // key (or a discovery request) still gets a bounded refresh.
         const indexed = sourceKey && store.resolveDialogue(sourceKey).status === 'found'
-        if (!indexed) await maybeQuickSync(settings, space, paths.rootDir, store, noSync, harness)
+        if (!indexed) await maybeQuickSync(paths.rootDir, store, noSync, harness)
       }
       const result = executeLocalDeepRecall({
         ...filters, latest: flagBool(flags, 'latest'),
-        spaceId: space.id,
-        spaceLabel: space.label,
         paths,
         store,
         cwd,
@@ -511,7 +450,7 @@ async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags']
         const payload = {
           ...result,
           ...(memory !== undefined ? { memory } : {}),
-          nextStepHint: `Open matched sections under ${paths.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${space.id}\` to read verbatim turns.`,
+          nextStepHint: `Open matched sections under ${paths.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8\` to read verbatim turns.`,
         }
         return JSON.stringify(payload, null, 2)
       }
@@ -523,9 +462,10 @@ async function runQuery(cmd: 'recall' | 'deeprecall', flags: ParsedArgs['flags']
 }
 
 async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJson: boolean): Promise<number> {
-  const { settings, space, paths } = resolveSpaceTarget(flags)
+  const settings = loadStandaloneSettings()
+  const paths = resolveMemoryPaths(settings)
   if (cmd === 'write-brief') {
-    ensureSpaceLayout(paths)
+    ensureMemoryLayout(paths)
     const targetFlag = flagStr(flags, 'target')
     const target: BriefTarget = flagBool(flags, 'supervisor') || targetFlag === 'supervisor' ? 'supervisor' : 'memory'
     const label = briefFileLabel(target)
@@ -541,16 +481,16 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
       const normalized = content.replace(/\r\n/g, '\n')
       // Validate budget BEFORE taking snapshot.
       const tokens = estimateTokens(normalized)
-      if (tokens > space.memoryTokenLimit) {
+      if (tokens > settings.memoryTokenLimit) {
         throw new Error(
-          `${label} exceeds budget: ${tokens} / ${space.memoryTokenLimit} tokens. Condense ${label} or move details into memory/ or supervisor/ files.`,
+          `${label} exceeds budget: ${tokens} / ${settings.memoryTokenLimit} tokens. Condense ${label} or move details into memory/ or supervisor/ files.`,
         )
       }
       if (prev !== normalized) {
-        store.saveSnapshot(`before: ${reason}`, captureSpaceSnapshotFiles(paths))
+        store.saveSnapshot(`before: ${reason}`, captureSnapshotFiles(paths))
       }
-      const saved = writeBriefTextEnforced(paths, target, normalized, space.memoryTokenLimit)
-      process.stdout.write(`Saved ${label} (${saved.tokens} / ${space.memoryTokenLimit} tokens, ${saved.bytes} bytes) at ${targetPath}\n`)
+      const saved = writeBriefTextEnforced(paths, target, normalized, settings.memoryTokenLimit)
+      process.stdout.write(`Saved ${label} (${saved.tokens} / ${settings.memoryTokenLimit} tokens, ${saved.bytes} bytes) at ${targetPath}\n`)
       return 0
     } finally {
       store.close()
@@ -575,7 +515,7 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
       if (!sourceKey) throw new Error('Usage: vibe-memory dialogues read <sourceKey>')
       throw new Error(`Dialogue not found: ${sourceKey}`)
     }
-    if (!isReadOnlySub) ensureSpaceLayout(paths)
+    if (!isReadOnlySub) ensureMemoryLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile, { readOnly: isReadOnlySub })
     try {
       if (sub === 'picks') {
@@ -591,11 +531,9 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
           throw new Error(`Database requires a newer vibe-memory writer (min_writer_schema > current). Upgrade before syncing.`)
         }
         const harness = flagStr(flags, 'harness')
-        const summary = await syncSpaceDialogues({
+        const summary = await syncDialogues({
           ...(harness ? { harness } : {}),
-          settings,
-          space,
-          spaceDir: paths.rootDir,
+          rootDir: paths.rootDir,
           store,
         })
         const stats = store.stats()
@@ -721,7 +659,7 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
       process.stdout.write(`${JSON.stringify({ sourcesDir: paths.sourcesDir, sources: [] }, null, 2)}\n`)
       return 0
     }
-    if (sub !== 'list') ensureSpaceLayout(paths)
+    if (sub !== 'list') ensureMemoryLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile, { readOnly: sub === 'list' })
     try {
       if (sub === 'list') {
@@ -777,25 +715,20 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
   }
 
   if (cmd === 'rebuild') {
-    ensureSpaceLayout(paths)
+    ensureMemoryLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile)
     try {
-      const snap = store.saveSnapshot('before: rebuild from scratch', captureSpaceSnapshotFiles(paths))
-      rebuildSpaceFiles(paths, {
+      const snap = store.saveSnapshot('before: rebuild from scratch', captureSnapshotFiles(paths))
+      rebuildMemoryFiles(paths, {
         store,
-        guides: buildMaintainerGuides({
-          spaceId: space.id,
-          spaceLabel: space.label,
-          paths,
-          tokenLimit: space.memoryTokenLimit,
-        }),
+        guides: buildMaintainerGuides({ paths, tokenLimit: settings.memoryTokenLimit }),
       })
       const counts = store.resetAllReviewed()
       if (asJson) {
-        process.stdout.write(`${JSON.stringify({ space: space.id, rootDir: paths.rootDir, snapshotId: snap.id, ...counts }, null, 2)}\n`)
+        process.stdout.write(`${JSON.stringify({ rootDir: paths.rootDir, snapshotId: snap.id, ...counts }, null, 2)}\n`)
       } else {
         process.stdout.write(
-          `Rebuilt space [${space.id}] (${paths.rootDir}) to clean slate (backup snapshot #${snap.id}; ${counts.dialoguesReset} dialogues marked unreviewed).\n`,
+          `Rebuilt memory at ${paths.rootDir} (backup snapshot #${snap.id}; ${counts.dialoguesReset} dialogues marked unreviewed).\n`,
         )
       }
       return 0
@@ -810,7 +743,7 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
       if (asJson) process.stdout.write(`${JSON.stringify({ snapshots: [] }, null, 2)}\n`)
       return 0
     }
-    if (sub !== 'list') ensureSpaceLayout(paths)
+    if (sub !== 'list') ensureMemoryLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile, { readOnly: sub === 'list' })
     try {
       if (sub === 'list') {
@@ -831,8 +764,8 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
         if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Usage: vibe-memory snapshots rollback <id>')
         const snap = store.loadSnapshot(id)
         if (!snap) throw new Error(`Snapshot #${id} not found`)
-        store.saveSnapshot(`before: rollback to #${id}`, captureSpaceSnapshotFiles(paths))
-        restoreSpaceSnapshotFiles(paths, snap.files, snap.complete)
+        store.saveSnapshot(`before: rollback to #${id}`, captureSnapshotFiles(paths))
+        restoreSnapshotFiles(paths, snap.files, snap.complete)
         process.stdout.write(`${JSON.stringify({ restoredId: id, files: snap.meta.files })}\n`)
         return 0
       }

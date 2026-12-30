@@ -62,7 +62,6 @@ export function syncDshSessionsFromDisk(
   store: MemorySqliteStore,
   options?: {
     dshHome?: string
-    spaceCwdMatcher?: (cwd: string | undefined) => boolean
     signal?: AbortSignal
   },
 ): DshSyncResult {
@@ -120,10 +119,6 @@ export function syncDshSessionsFromDisk(
         continue
       }
       if (store.isSessionExcluded(sessionId)) {
-        skipped++
-        continue
-      }
-      if (options?.spaceCwdMatcher !== undefined && !options.spaceCwdMatcher(headerObj.cwd)) {
         skipped++
         continue
       }

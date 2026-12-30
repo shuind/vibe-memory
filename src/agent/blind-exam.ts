@@ -3,7 +3,7 @@ import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
-import { walkLibraryFiles, type SpacePaths } from '../storage/space-fs.ts'
+import { walkLibraryFiles, type MemoryPaths } from '../storage/space-fs.ts'
 import { ObserverAgent } from './observer-model.ts'
 import { decks, digest, normalize, paperFor, parseBallot, score, type Paper, type Ruling } from './judgment.ts'
 
@@ -27,7 +27,7 @@ const familyKey = (group: string) => `exam:source:${digest(group)}`
 const workKey = (work: string) => `exam:work:${digest(normalize(work))}`
 
 /** Bounded exam excerpts, not a simulation of the live observer's tool choices. */
-function supervisorMemory(paths: SpacePaths): string[] {
+function supervisorMemory(paths: MemoryPaths): string[] {
   const out: string[] = []
   const brief = fs.existsSync(paths.supervisorFile) ? fs.readFileSync(paths.supervisorFile, 'utf8').trim() : ''
   if (brief) out.push(brief.slice(0, 7000))
@@ -39,7 +39,7 @@ function supervisorMemory(paths: SpacePaths): string[] {
   return out
 }
 
-function pick(store: MemorySqliteStore, paths: SpacePaths, options: ExamOptions) {
+function pick(store: MemorySqliteStore, paths: MemoryPaths, options: ExamOptions) {
   const memory = supervisorMemory(paths)
   const { revision, replace } = options
   let after = memory
@@ -77,9 +77,9 @@ function pick(store: MemorySqliteStore, paths: SpacePaths, options: ExamOptions)
 }
 
 /** All readings are independent. No grades, replies, identifiers or other ballots go into a paper. */
-export async function blindExam(store: MemorySqliteStore, paths: SpacePaths, input: ExamOptions,
+export async function blindExam(store: MemorySqliteStore, paths: MemoryPaths, input: ExamOptions,
   predict: (paper: string) => Promise<string>) {
-  if (pending.has(store)) throw new Error('本空间已有盲测在进行。')
+  if (pending.has(store)) throw new Error('已有盲测在进行。')
   pending.add(store)
   try {
     const options = { ...input, revision: input.replace === undefined ? input.revision?.trim() : input.revision }
@@ -122,7 +122,7 @@ export function showExam(report: ExamReport) {
   ].join('\n')
 }
 
-export async function runBlindExam(ctx: Context, parent: Agent, store: MemorySqliteStore, paths: SpacePaths,
+export async function runBlindExam(ctx: Context, parent: Agent, store: MemorySqliteStore, paths: MemoryPaths,
   options: ExamOptions, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(240_000)])
   return blindExam(store, paths, options, async paper => {

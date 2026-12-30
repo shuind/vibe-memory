@@ -1,13 +1,10 @@
 /** Coordinates DSH native pure-dialogue sync + agent-registered external source scripts. */
-import type { MemorySettings, MemorySpaceConfig } from '../contracts/types.ts'
-import { resolveSpaceForCwd } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { syncDshSessions, type SessionQueryLike } from './dsh-dialogue.ts'
 import { syncDshSessionsFromDisk } from './dsh-disk.ts'
 import { runRegisteredSourceScript, type ScriptRunResult } from './script-runner.ts'
 
-export interface SpaceSyncSummary {
-  readonly spaceId: string
+export interface SyncSummary {
   readonly dshIngested: number
   readonly dshSkipped: number
   readonly externalResults: readonly ScriptRunResult[]
@@ -15,19 +12,17 @@ export interface SpaceSyncSummary {
   readonly errors: readonly string[]
 }
 
-export async function syncSpaceDialogues(options: {
-  settings: MemorySettings
-  space: MemorySpaceConfig
-  spaceDir: string
+export async function syncDialogues(options: {
+  rootDir: string
   store: MemorySqliteStore
   /** Omit for a full refresh; an explicit name selects exactly one source. */
   harness?: string
   sessionQuery?: SessionQueryLike
   signal?: AbortSignal
-}): Promise<SpaceSyncSummary> {
-  const { settings, space, spaceDir, store, harness, sessionQuery, signal } = options
+}): Promise<SyncSummary> {
+  const { rootDir, store, harness, sessionQuery, signal } = options
   if (store.readOnly) {
-    return { spaceId: space.id, dshIngested: 0, dshSkipped: 0, externalResults: [], totalIngested: 0, errors: [] }
+    return { dshIngested: 0, dshSkipped: 0, externalResults: [], totalIngested: 0, errors: [] }
   }
   const errors: string[] = []
   // Extractors run in parallel; SQLite batches are committed synchronously on the host.
@@ -40,7 +35,7 @@ export async function syncSpaceDialogues(options: {
       const index = next++
       const source = sources[index]!
       try {
-        externalResults[index] = await runRegisteredSourceScript(source, spaceDir, store, signal ? { signal } : {})
+        externalResults[index] = await runRegisteredSourceScript(source, rootDir, store, signal ? { signal } : {})
       } catch (error) {
         externalResults[index] = { source: source.name, skipped: 0, ingested: 0, error: String(error) }
       }
@@ -50,10 +45,7 @@ export async function syncSpaceDialogues(options: {
   let dshIngested = 0
   let dshSkipped = 0
   if (!signal?.aborted && (harness === undefined || harness === 'dsh')) {
-    const nativeOptions = {
-      spaceCwdMatcher: (cwd: string | undefined) => resolveSpaceForCwd(settings, cwd).id === space.id,
-      ...(signal ? { signal } : {}),
-    }
+    const nativeOptions = signal ? { signal } : undefined
     try {
       const res = sessionQuery ? await syncDshSessions(sessionQuery, store, nativeOptions)
         : syncDshSessionsFromDisk(store, nativeOptions)
@@ -72,7 +64,6 @@ export async function syncSpaceDialogues(options: {
 
   const externalIngested = externalResults.reduce((sum, r) => sum + r.ingested, 0)
   return {
-    spaceId: space.id,
     dshIngested,
     dshSkipped,
     externalResults,

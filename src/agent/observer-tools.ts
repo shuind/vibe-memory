@@ -4,10 +4,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-ptc-runtime'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 
-const readers = new Set(['read', 'inspect', 'glob', 'grep', 'read_image', 'recall', 'deeprecall', 'activate_tools'])
-const webReaders = new Set(['web_search', 'web_fetch'])
+const readers = new Set(['read', 'inspect', 'glob', 'grep', 'read_image', 'recall', 'deeprecall', 'activate_tools', 'web_search', 'web_fetch'])
 const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype', 'sandbox_permissions', 'justification'])
-const allowed = (name: string, web: boolean) => readers.has(name) || (web && webReaders.has(name))
+const allowed = (name: string) => readers.has(name)
 
 // Literal arguments only: no getters, interpolations, shorthand, spreads or computed keys.
 function data(node: AnyNode | null, depth = 0): boolean {
@@ -32,14 +31,14 @@ function method(node: AnyNode, receiver: string) {
 
 /** Accept a complete, closed set of read expressions, not a substring or a general program.
  * The original PTC binding still resolves the tool, enforces its policies and logs each subcall. */
-export function isReadProgram(code: string, web: boolean, functionBody = false): boolean {
+export function isReadProgram(code: string, functionBody = false): boolean {
   if (!code || code.length > 16_384) return false
   let count = 0
   function query(node: AnyNode | null): boolean {
     if (node?.type !== 'CallExpression' || node.optional || node.arguments.length !== 1) return false
     const name = method(node.callee, 'tools')
     const args = node.arguments[0]!
-    return !!name && allowed(name, web) && args.type === 'ObjectExpression' && data(args) && ++count <= 16
+    return !!name && allowed(name) && args.type === 'ObjectExpression' && data(args) && ++count <= 16
   }
   function result(node: AnyNode): boolean {
     if (node.type === 'MemberExpression' && !node.computed && !node.optional
@@ -71,18 +70,16 @@ export function sdkHint(agent: Agent): string {
     ? `${example}\n` : ''
 }
 
-export function restrictObserverTools(child: Context, allowWeb: () => boolean) {
+export function restrictObserverTools(child: Context) {
   function denial(exec: ToolExecution) {
     const args = exec.arguments
     if (!args || typeof args !== 'object' || 'sandbox_permissions' in args || 'justification' in args) return '旁观分叉不申请额外权限。'
-    // Recheck on every dispatch, including SDK subcalls of a previously accepted program.
-    const web = allowWeb()
-    if (allowed(exec.name, web)) return
+    if (allowed(exec.name)) return
     if (exec.name === 'run_code' && !exec.parent) {
       const runtime = child.get('ptcRuntime')
       if (runtime?.language === 'typescript' && 'code' in args && typeof args.code === 'string'
         && Object.keys(args).every(k => k === 'code' || k === 'description' || k === 'timeoutMs')
-        && isReadProgram(args.code, web, (runtime.programFormat ?? 'function-body') === 'function-body')) return
+        && isReadProgram(args.code, (runtime.programFormat ?? 'function-body') === 'function-body')) return
       return `旁观分叉仅允许只读检索。${example}`
     }
     return '旁观分叉仅允许只读检索。'

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import type { SpacePaths } from '../storage/space-fs.ts'
+import type { MemoryPaths } from '../storage/space-fs.ts'
 
 /** The same question for a live observer and a reader sitting an exam. */
 export const standpoint = [
@@ -30,7 +30,7 @@ export type Deck = z.infer<typeof deck>
 export type Sample = z.infer<typeof item>
 
 /** Local, intentionally not under library/ or archive/. No path or URL in a card is ever opened. */
-export function decks(paths: SpacePaths): Deck[] {
+export function decks(paths: MemoryPaths): Deck[] {
   const file = path.join(paths.metaDir, 'judgments.json')
   if (!fs.existsSync(file)) return []
   const stat = fs.lstatSync(file)

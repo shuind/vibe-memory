@@ -1,10 +1,10 @@
-/** Multi-space filesystem manager with hard MEMORY.md budget, mergeable AGENTS.md guide, and LRU export cache. */
+/** Memory library with hard MEMORY.md budget, mergeable AGENTS.md guide, and LRU export cache. */
 import { createHash } from 'node:crypto'
 import { isUtf8 } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { MemorySettings, MemorySpaceConfig, SnapshotFiles } from '../contracts/types.ts'
+import type { MemorySettings, SnapshotFiles } from '../contracts/types.ts'
 import { expandHome, resolveDefaultMemoriesRoot } from './shared-config.ts'
 import { estimateTokens } from './tokens.ts'
 
@@ -16,15 +16,14 @@ const DEFAULT_CUSTOM_SECTION = [
   '',
 ].join('\n')
 
-/** A fresh space starts empty: anything a bare model would already do is not worth writing down. */
+/** A fresh library starts empty: anything a bare model would already do is not worth writing down. */
 export const DEFAULT_SUPERVISOR_BRIEF = ''
 
 /** Two maintainers with separate working directories, guides, sessions and progress cursors. */
 export type MaintainerRole = 'memory' | 'supervisor'
 export const MAINTAINER_ROLES: readonly MaintainerRole[] = ['memory', 'supervisor']
 
-export interface SpacePaths {
-  readonly id: string
+export interface MemoryPaths {
   readonly rootDir: string
   readonly memoryDir: string
   readonly memoryFile: string
@@ -72,16 +71,12 @@ export class MemoryBudgetError extends Error {
 }
 
 export function resolveMemoriesRoot(settings: MemorySettings): string {
-  if (settings.rootDir && settings.rootDir.trim().length > 0) {
-    return path.resolve(expandHome(settings.rootDir.trim()))
-  }
-  return resolveDefaultMemoriesRoot()
+  const dir = settings.dir?.trim()
+  return dir ? path.resolve(expandHome(dir)) : resolveDefaultMemoriesRoot()
 }
 
-export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceConfig): SpacePaths {
-  const rootDir = space.path && space.path.trim().length > 0
-    ? path.resolve(expandHome(space.path.trim()))
-    : path.join(resolveMemoriesRoot(settings), space.id)
+export function resolveMemoryPaths(settings: MemorySettings): MemoryPaths {
+  const rootDir = resolveMemoriesRoot(settings)
   const memoryDir = path.join(rootDir, 'memory')
   const supervisorDir = path.join(rootDir, 'supervisor')
   const maintainerDir = path.join(rootDir, 'maintainer')
@@ -91,7 +86,6 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
   const memoryAgentsFile = path.join(memoryMaintainerDir, 'AGENTS.md')
   const memoryAgentsUpstreamFile = path.join(metaDir, 'AGENTS.memory.upstream.md')
   return {
-    id: space.id,
     rootDir,
     memoryDir,
     memoryFile: path.join(memoryDir, 'MEMORY.md'),
@@ -116,7 +110,7 @@ export function resolveSpacePaths(settings: MemorySettings, space: MemorySpaceCo
   }
 }
 
-export function maintainerLayout(paths: SpacePaths, role: MaintainerRole): {
+export function maintainerLayout(paths: MemoryPaths, role: MaintainerRole): {
   readonly dir: string
   readonly agentsFile: string
   readonly upstreamFile: string
@@ -256,7 +250,7 @@ function parseSavedManagedSha(raw: string | undefined): { sha?: string; version?
 }
 
 /**
- * Sync `<space>/AGENTS.md` with the latest plugin guide without ever losing user edits:
+ * Sync a maintainer's `AGENTS.md` with the latest plugin guide without ever losing user edits:
  * - Unmodified managed block + user edits outside markers -> deterministic instant merge (replaces only managed block).
  * - Legacy pre-marker `# Vibe Memory · ` file -> snapshots first, migrates cleanly into managed + custom layout.
  * - Inline edits inside the managed block (or custom markerless file) -> preserves user file and stages
@@ -265,7 +259,7 @@ function parseSavedManagedSha(raw: string | undefined): { sha?: string; version?
  *   and `v2:` encoding prevents already-shipped v0.2.2/v0.2.3 binaries from blindly overwriting a newer `AGENTS.md`.
  */
 export function syncAgentsGuideFile(
-  paths: SpacePaths,
+  paths: MemoryPaths,
   store: AgentsGuideSyncStore,
   managedBody: string,
   options?: { forceRefresh?: boolean; packageVersion?: string; role?: MaintainerRole },
@@ -288,8 +282,8 @@ export function syncAgentsGuideFile(
     }
   }
 
+  assertMemoryDirectory(paths)
   fs.mkdirSync(path.dirname(agentsFile), { recursive: true })
-  cleanupOrMigrateLegacyRootLayout(paths)
 
   if (!fs.existsSync(agentsFile)) {
     atomicWriteText(agentsFile, wrapManagedAgentsGuide(cleanBody))
@@ -340,7 +334,7 @@ export function syncAgentsGuideFile(
 
   // Markerless AGENTS.md: either legacy plugin v0.2.0/v0.2.1 template or completely hand-written.
   if (options?.forceRefresh === true) {
-    store.saveSnapshot?.('before: refresh AGENTS.md', captureSpaceSnapshotFiles(paths))
+    store.saveSnapshot?.('before: refresh AGENTS.md', captureSnapshotFiles(paths))
     atomicWriteText(agentsFile, wrapManagedAgentsGuide(cleanBody))
     persistManagedRecord()
     try { fs.rmSync(upstreamFile, { force: true }) } catch {}
@@ -351,7 +345,7 @@ export function syncAgentsGuideFile(
     && rawExisting.startsWith('# Vibe Memory · ')
     && rawExisting.includes('## 工具与命令')
   if (looksLikeLegacyTemplate) {
-    store.saveSnapshot?.('before: migrate legacy AGENTS.md to mergeable layout', captureSpaceSnapshotFiles(paths))
+    store.saveSnapshot?.('before: migrate legacy AGENTS.md to mergeable layout', captureSnapshotFiles(paths))
     atomicWriteText(agentsFile, wrapManagedAgentsGuide(cleanBody))
     persistManagedRecord()
     try { fs.rmSync(upstreamFile, { force: true }) } catch {}
@@ -365,56 +359,33 @@ export function syncAgentsGuideFile(
   return 'staged-upstream'
 }
 
-function cleanupOrMigrateLegacyRootLayout(paths: SpacePaths): void {
-  const migrateOrRemoveFile = (legacyFile: string, targetFile: string): void => {
-    if (!fs.existsSync(legacyFile)) return
-    try {
-      const legacyText = fs.readFileSync(legacyFile, 'utf8')
-      if (!fs.existsSync(targetFile) || (fs.readFileSync(targetFile, 'utf8').trim().length === 0 && legacyText.trim().length > 0)) {
-        fs.mkdirSync(path.dirname(targetFile), { recursive: true })
-        atomicWriteText(targetFile, legacyText)
-      }
-      fs.rmSync(legacyFile, { force: true })
-    } catch {}
+/** A configured directory is not permission to take over an unrelated archive or follow links. */
+function assertMemoryDirectory(paths: MemoryPaths): void {
+  if (paths.rootDir === path.parse(paths.rootDir).root) throw new Error('记忆库不能使用文件系统根目录。')
+  let occupied = false
+  for (const dir of [paths.rootDir, paths.memoryDir, paths.supervisorDir, paths.archiveDir, paths.maintainerDir,
+    paths.memoryMaintainerDir, paths.supervisorMaintainerDir, paths.metaDir, paths.sourcesDir, paths.exportCacheDir]) {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (!stat.isDirectory()) throw new Error(`无效的记忆库目录：${dir}`)
+    if (dir !== paths.rootDir) occupied = true
   }
+  if (occupied && !fs.existsSync(paths.dbFile) && !fs.existsSync(paths.memoryFile) && !fs.existsSync(paths.supervisorFile)
+    && !fs.existsSync(path.join(paths.maintainerDir, 'AGENTS.md'))) {
+    throw new Error(`目录中已存在同名文件夹，请指定独立的记忆库目录：${paths.rootDir}`)
+  }
+}
 
-  migrateOrRemoveFile(path.join(paths.rootDir, 'MEMORY.md'), paths.memoryFile)
-  migrateOrRemoveFile(path.join(paths.rootDir, 'SUPERVISOR.md'), paths.supervisorFile)
-  for (const legacyQuestions of [path.join(paths.rootDir, 'QUESTIONS.md'), path.join(paths.maintainerDir, 'QUESTIONS.md')]) {
-    migrateOrRemoveFile(legacyQuestions, paths.questionsFile)
-  }
-  // A guide in the space root or in maintainer/ would be inherited by both maintainers (Codex and
-  // Claude Code load parent AGENTS.md files). Park the old single-maintainer guide outside the tree.
-  for (const legacyGuide of [
-    path.join(paths.rootDir, 'MAINTAINER.md'),
-    path.join(paths.rootDir, 'AGENTS.md'),
-    path.join(paths.maintainerDir, 'AGENTS.md'),
-  ]) {
-    if (!fs.existsSync(legacyGuide)) continue
-    try {
-      atomicWriteText(path.join(paths.metaDir, 'AGENTS.legacy.md'), fs.readFileSync(legacyGuide, 'utf8'))
-      fs.rmSync(legacyGuide, { force: true })
-    } catch {}
-  }
-  for (const stale of ['MAINTAINER.upstream.md', 'AGENTS.upstream.md']) {
-    try { fs.rmSync(path.join(paths.metaDir, stale), { force: true }) } catch {}
-  }
-
-  const legacyLibraryDir = path.join(paths.rootDir, 'library')
-  if (fs.existsSync(legacyLibraryDir)) {
-    try {
-      for (const rel of walkLibraryFiles(legacyLibraryDir)) {
-        const src = path.join(legacyLibraryDir, rel)
-        const dst = path.join(paths.memoryDir, rel)
-        if (!fs.existsSync(dst)) {
-          fs.mkdirSync(path.dirname(dst), { recursive: true })
-          fs.renameSync(src, dst)
-        }
-      }
-      if (walkLibraryFiles(legacyLibraryDir).next().done === true) {
-        fs.rmSync(legacyLibraryDir, { recursive: true, force: true })
-      }
-    } catch {}
+/** A guide in maintainer/ would be inherited by both roles. Never touch files at the library root. */
+function separateMaintainerGuides(paths: MemoryPaths): void {
+  for (const [name, destination] of [
+    ['AGENTS.md', path.join(paths.metaDir, 'AGENTS.legacy.md')],
+    ['QUESTIONS.md', paths.questionsFile],
+  ] as const) {
+    const source = path.join(paths.maintainerDir, name)
+    if (fs.lstatSync(source, { throwIfNoEntry: false })?.isFile() && !fs.existsSync(destination)) {
+      fs.renameSync(source, destination)
+    }
   }
 }
 
@@ -423,10 +394,11 @@ export interface MaintainerGuides {
   readonly supervisor: string
 }
 
-export function ensureSpaceLayout(
-  paths: SpacePaths,
+export function ensureMemoryLayout(
+  paths: MemoryPaths,
   options?: { guides?: MaintainerGuides; forceRefreshGuide?: boolean; store?: AgentsGuideSyncStore },
 ): void {
+  assertMemoryDirectory(paths)
   fs.mkdirSync(paths.rootDir, { recursive: true })
   fs.mkdirSync(paths.memoryDir, { recursive: true })
   fs.mkdirSync(paths.supervisorDir, { recursive: true })
@@ -436,7 +408,7 @@ export function ensureSpaceLayout(
   fs.mkdirSync(paths.metaDir, { recursive: true })
   fs.mkdirSync(paths.sourcesDir, { recursive: true })
   fs.mkdirSync(paths.exportCacheDir, { recursive: true })
-  cleanupOrMigrateLegacyRootLayout(paths)
+  separateMaintainerGuides(paths)
   if (!fs.existsSync(paths.memoryFile)) {
     atomicWriteText(paths.memoryFile, '')
   }
@@ -473,7 +445,7 @@ export function atomicWriteText(filePath: string, content: string | Buffer): voi
   }
 }
 
-export function briefFilePath(paths: SpacePaths, target: BriefTarget = 'memory'): string {
+export function briefFilePath(paths: MemoryPaths, target: BriefTarget = 'memory'): string {
   return target === 'supervisor' ? paths.supervisorFile : paths.memoryFile
 }
 
@@ -481,22 +453,22 @@ export function briefFileLabel(target: BriefTarget = 'memory'): 'MEMORY.md' | 'S
   return target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'
 }
 
-export function readBriefText(paths: SpacePaths, target: BriefTarget = 'memory'): string {
+export function readBriefText(paths: MemoryPaths, target: BriefTarget = 'memory'): string {
   const file = briefFilePath(paths, target)
   if (!fs.existsSync(file)) return ''
   return fs.readFileSync(file, 'utf8')
 }
 
-export function readMemoryText(paths: SpacePaths): string {
+export function readMemoryText(paths: MemoryPaths): string {
   return readBriefText(paths, 'memory')
 }
 
-export function readSupervisorText(paths: SpacePaths): string {
+export function readSupervisorText(paths: MemoryPaths): string {
   return readBriefText(paths, 'supervisor')
 }
 
 export function writeBriefTextEnforced(
-  paths: SpacePaths,
+  paths: MemoryPaths,
   target: BriefTarget,
   content: string,
   tokenLimit: number,
@@ -509,13 +481,13 @@ export function writeBriefTextEnforced(
   if (tokens > tokenLimit) {
     throw new MemoryBudgetError(tokens, tokenLimit, bytes, label)
   }
-  ensureSpaceLayout(paths)
+  ensureMemoryLayout(paths)
   atomicWriteText(file, normalized)
   return { tokens, bytes, path: file, label }
 }
 
 export function writeMemoryTextEnforced(
-  paths: SpacePaths,
+  paths: MemoryPaths,
   content: string,
   tokenLimit: number,
 ): { tokens: number; bytes: number } {
@@ -524,13 +496,13 @@ export function writeMemoryTextEnforced(
 }
 
 /** Ensure a relative path resolves strictly inside the given root directory (no traversal). */
-export function resolveSafeSpacePath(rootDir: string, relPath: string): string {
+export function resolveSafeMemoryPath(rootDir: string, relPath: string): string {
   const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '')
   const resolved = path.resolve(rootDir, cleaned)
   const normalizedRoot = path.resolve(rootDir)
   const rel = path.relative(normalizedRoot, resolved)
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Path escapes memory space root: ${relPath}`)
+    throw new Error(`Path escapes memory root: ${relPath}`)
   }
   return resolved
 }
@@ -555,7 +527,7 @@ export function* walkLibraryFiles(dir: string, prefix = '', skipRootNames?: Read
 const SKIP_MEMORY_ROOT = new Set(['MEMORY.md'])
 
 /** Legacy path-only listing; workspace-aware recall uses the ranked catalog instead. */
-export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
+export function listLibraryFiles(paths: MemoryPaths, maxItems = 60): string[] {
   const results: string[] = []
   for (const rel of walkLibraryFiles(paths.memoryDir, '', SKIP_MEMORY_ROOT)) {
     if (results.length >= maxItems) break
@@ -569,7 +541,7 @@ const isManagedGuide = (rel: string): boolean => /^maintainer\/(?:memory|supervi
 const snapshotRoots = ['memory', 'supervisor', 'maintainer/memory', 'maintainer/supervisor', 'archive']
 
 /** Collect all user-facing memory files (memory/**, supervisor/**, maintainer/{memory,supervisor}/**, archive/**). */
-export function listSpaceContentFiles(paths: SpacePaths): string[] {
+export function listMemoryContentFiles(paths: MemoryPaths): string[] {
   const results: string[] = []
   const walk = (absDir: string, prefix: string): void => {
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -590,11 +562,11 @@ export function listSpaceContentFiles(paths: SpacePaths): string[] {
   return results.sort()
 }
 
-export function captureSpaceSnapshotFiles(paths: SpacePaths): SnapshotFiles {
+export function captureSnapshotFiles(paths: MemoryPaths): SnapshotFiles {
   const files: SnapshotFiles = {}
-  for (const rel of listSpaceContentFiles(paths)) {
+  for (const rel of listMemoryContentFiles(paths)) {
     // A failed read must abort the backup, never turn into a deletion on rollback.
-    const bytes = fs.readFileSync(resolveSafeSpacePath(paths.rootDir, rel))
+    const bytes = fs.readFileSync(resolveSafeMemoryPath(paths.rootDir, rel))
     files[rel] = isUtf8(bytes) ? bytes.toString() : { base64: bytes.toString('base64') }
   }
   return files
@@ -609,7 +581,7 @@ function normalizeSnapshotRelPath(rawRel: string): string | undefined {
   return undefined
 }
 
-export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: SnapshotFiles, complete = false): void {
+export function restoreSnapshotFiles(paths: MemoryPaths, files: SnapshotFiles, complete = false): void {
   const target = new Map<string, string | Buffer>()
   for (const [rawRel, content] of Object.entries(files)) {
     const mapped = normalizeSnapshotRelPath(rawRel)
@@ -624,43 +596,33 @@ export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: SnapshotFile
     }
     target.set(mapped, typeof content === 'string' ? content : Buffer.from(content.base64, 'base64'))
   }
-  ensureSpaceLayout(paths)
+  ensureMemoryLayout(paths)
   // Legacy snapshots silently skipped large/unreadable files. Absence proves nothing.
-  const existing = complete ? listSpaceContentFiles(paths) : []
+  const existing = complete ? listMemoryContentFiles(paths) : []
   // Writing the old spelling can replace the existing file on a case-insensitive volume.
   const keep = new Set([...target.keys()].map(rel => rel.toLowerCase()))
   for (const [rel, content] of target) {
-    atomicWriteText(resolveSafeSpacePath(paths.rootDir, rel), content)
+    atomicWriteText(resolveSafeMemoryPath(paths.rootDir, rel), content)
   }
   for (const rel of existing) {
     if (!keep.has(rel.toLowerCase()) && rel !== 'memory/MEMORY.md' && rel !== 'supervisor/SUPERVISOR.md' && !isManagedGuide(rel)) {
-      fs.rmSync(resolveSafeSpacePath(paths.rootDir, rel), { force: true })
+      fs.rmSync(resolveSafeMemoryPath(paths.rootDir, rel), { force: true })
     }
   }
 }
 
 /** Wipe all markdown memories in memory/, supervisor/, archive/, and QUESTIONS.md back to a clean slate for rebuilding. */
-export function rebuildSpaceFiles(
-  paths: SpacePaths,
+export function rebuildMemoryFiles(
+  paths: MemoryPaths,
   options?: { guides?: MaintainerGuides; store?: AgentsGuideSyncStore },
 ): void {
+  assertMemoryDirectory(paths)
   for (const dir of [paths.memoryDir, paths.supervisorDir, paths.archiveDir]) {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+    fs.rmSync(dir, { recursive: true, force: true })
   }
-  for (const extra of [
-    paths.questionsFile,
-    path.join(paths.maintainerDir, 'QUESTIONS.md'),
-    path.join(paths.maintainerDir, 'AGENTS.md'),
-    path.join(paths.rootDir, 'QUESTIONS.md'),
-    path.join(paths.rootDir, 'MEMORY.md'),
-    path.join(paths.rootDir, 'SUPERVISOR.md'),
-    path.join(paths.rootDir, 'AGENTS.md'),
-    path.join(paths.rootDir, 'MAINTAINER.md'),
-    path.join(paths.rootDir, 'library'),
-  ]) {
-    try { fs.rmSync(extra, { recursive: true, force: true }) } catch {}
-  }
-  ensureSpaceLayout(paths, {
+  fs.rmSync(paths.questionsFile, { force: true })
+  atomicWriteText(paths.memoryFile, '')
+  ensureMemoryLayout(paths, {
     ...(options?.guides !== undefined ? { guides: options.guides } : {}),
     ...(options?.store !== undefined ? { store: options.store } : {}),
     forceRefreshGuide: true,
@@ -669,7 +631,7 @@ export function rebuildSpaceFiles(
 
 /** Write a clean pure-dialogue text file into .meta/export-cache/ and prune oldest files over budget. */
 export function writeExportCacheFile(
-  paths: SpacePaths,
+  paths: MemoryPaths,
   fileBaseName: string,
   content: string,
   maxCacheBytes: number,
@@ -702,30 +664,4 @@ export function pruneExportCache(cacheDir: string, maxBytes: number, keepPath?: 
       total -= entry.size
     } catch {}
   }
-}
-
-/** Pick the memory space matching cwd by longest workspacePrefix, else defaultSpace. */
-export function resolveSpaceForCwd(settings: MemorySettings, cwd?: string): MemorySpaceConfig {
-  const normalizedCwd = cwd ? normalizePathForPrefix(cwd) : ''
-  let best: { space: MemorySpaceConfig; len: number } | undefined
-  if (normalizedCwd.length > 0) {
-    for (const space of settings.spaces) {
-      for (const prefix of space.workspacePrefixes) {
-        const normPrefix = normalizePathForPrefix(expandHome(prefix))
-        if (normPrefix.length === 0) continue
-        if (normalizedCwd === normPrefix || normalizedCwd.startsWith(`${normPrefix}/`)) {
-          if (best === undefined || normPrefix.length > best.len) {
-            best = { space, len: normPrefix.length }
-          }
-        }
-      }
-    }
-  }
-  if (best !== undefined) return best.space
-  return settings.spaces.find(s => s.id === settings.defaultSpace) ?? settings.spaces[0]!
-}
-
-function normalizePathForPrefix(p: string): string {
-  const resolved = path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '')
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }

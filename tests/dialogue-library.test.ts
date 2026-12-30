@@ -11,16 +11,13 @@ import {
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { MemoryRuntime } from '../src/runtime/manager.ts'
 import { DshMemoryRemote } from '../src/runtime/remote.ts'
-import { resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 
 function library(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-dialogues-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const space = settings.spaces[0]!
-  const other = { ...space, id: 'other' }
-  settings.spaces.push(other)
-  const paths = resolveSpacePaths(settings, space)
+  const settings = normalizeMemorySettings({ dir: rootDir })
+  const paths = resolveMemoryPaths(settings)
   const store = new MemorySqliteStore(paths.dbFile)
   const runtime = new MemoryRuntime({ getSettings: () => settings })
   const remote = new DshMemoryRemote(new Context(), { runtime })
@@ -29,11 +26,11 @@ function library(t: TestContext) {
     store.close()
     rmSync(rootDir, { recursive: true, force: true })
   })
-  return { remote, runtime, store, paths, spaceId: space.id, other: resolveSpacePaths(settings, other) }
+  return { remote, runtime, store, paths }
 }
 
-test('dialogue filters precede pagination; facets include the whole space and all model routes', async t => {
-  const { store, runtime, remote, spaceId } = library(t)
+test('dialogue filters precede pagination; facets include the whole library and all model routes', async t => {
+  const { store, runtime, remote } = library(t)
   const add = (id: string, updatedAt: number, model: string, body = 'needle', harness = 'dsh') => {
     store.upsertDialogue({ watermark: '1', doc: {
       sourceKey: `${harness}:${id}`, harness, sessionId: id, title: id, updatedAt,
@@ -50,7 +47,7 @@ test('dialogue filters precede pagination; facets include the whole space and al
   add('partial', 4, 'foo')
   store.markReviewed(['dsh:partial'], 10, [], 1)
   add('oldest', 1, 'another', 'needle', 'elsewhere')
-  const filters = { spaceId, harness: 'dsh', model: 'FOO', unreviewedOnly: true, limit: 1 }
+  const filters = { harness: 'dsh', model: 'FOO', unreviewedOnly: true, limit: 1 }
   const first = listDialoguesOutputSchema.parse(await remote.listDialogues(filters))
   assert.equal(first.items[0]?.sessionId, 'unmatched')
   assert.equal(first.hasMore, true)
@@ -69,21 +66,21 @@ test('dialogue filters precede pagination; facets include the whole space and al
   assert.equal(page.items[0]?.matchedTurn, 1)
   assert.deepEqual(page.items[0]?.lastModel, { model: 'bar', provider: 'local' })
   assert.deepEqual(await remote.listDialogues({ ...query, offset: 2 }), { items: [], hasMore: false, facets: first.facets })
-  assert.equal(runtime.listDialogues(spaceId, { limit: 1 })[0]?.sessionId, 'different-model')
+  assert.equal(runtime.listDialogues({ limit: 1 })[0]?.sessionId, 'different-model')
   assert.equal(store.searchDialogues('needle', { model: 'foo' })[0]?.sessionId, 'different-model') // substring outside UI
 })
 
 test('full 200-hit pages use lookahead, stable ties and live facets, without the old search cap', async t => {
-  const { store, runtime, remote, spaceId } = library(t)
+  const { store, runtime, remote } = library(t)
   const row = (n: number) => ({ watermark: '1', doc: {
     sourceKey: `dsh:${n}`, sessionId: String(n), harness: 'dsh', updatedAt: 1, title: 'alpha',
     turns: [{ role: 'user' as const, text: 'beta' }],
   } })
   store.upsertDialogues(Array.from({ length: 201 }, (_, i) => row(i)))
-  assert.equal(runtime.listDialogues(spaceId, { limit: 500 }).length, 201)
+  assert.equal(runtime.listDialogues({ limit: 500 }).length, 201)
   for (const query of ['', 'alpha beta']) {
-    const first = await remote.listDialogues({ spaceId, query, limit: 200 })
-    const last = await remote.listDialogues({ spaceId, query, limit: 200, offset: 200 })
+    const first = await remote.listDialogues({ query, limit: 200 })
+    const last = await remote.listDialogues({ query, limit: 200, offset: 200 })
     assert.equal(first.items.length, 200)
     assert.equal(first.hasMore, true)
     assert.equal(last.hasMore, false)
@@ -101,7 +98,7 @@ test('full 200-hit pages use lookahead, stable ties and live facets, without the
 })
 
 test('readDialogue pages preserve turn provenance and links without exporting or changing reviews', async t => {
-  const { paths, store, remote, spaceId, other } = library(t)
+  const { paths, store, remote } = library(t)
   const sourceKey = 'dsh:main'
   const source = 'codex:quote'
   const model = { model: 'foo', provider: 'offline' }
@@ -120,7 +117,7 @@ test('readDialogue pages preserve turn provenance and links without exporting or
   } })
   store.markReviewed([sourceKey], 10, [], 1)
   const before = store.getDialogue(sourceKey)!
-  const input = { spaceId, sourceKey, limit: 2 }
+  const input = { sourceKey, limit: 2 }
   const raw = await remote.readDialogue(input)
   assert.ok(!('turns' in raw.dialogue) && !('filePath' in raw))
   const first = readDialogueOutputSchema.parse(raw)
@@ -138,19 +135,26 @@ test('readDialogue pages preserve turn provenance and links without exporting or
   assert.deepEqual(store.getDialogue(sourceKey), before)
   assert.equal((await remote.readDialogue({ ...input, sourceKey: source })).related[0]?.direction, 'incoming')
   await assert.rejects(remote.readDialogue({ ...input, sourceKey: 'main' }), /not found/)
-  await assert.rejects(remote.readDialogue({ ...input, spaceId: 'unknown' }), /Unknown space/)
-  await assert.rejects(remote.readDialogue({ ...input, spaceId: other.id }), /not found/)
-  assert.deepEqual(await remote.listDialogues({ spaceId: other.id }), { items: [], facets: { harnesses: [], models: [] }, hasMore: false })
-  assert.equal(existsSync(other.rootDir), false)
   assert.equal(existsSync(paths.exportCacheDir), false)
   assert.equal(existsSync(paths.memoryFile), false)
+})
+
+test('browsing a missing dialogue database never initializes it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-empty-'))
+  const dir = join(root, 'empty')
+  const runtime = new MemoryRuntime({ getSettings: () => normalizeMemorySettings({ dir }) })
+  t.after(async () => { await runtime.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const remote = new DshMemoryRemote(new Context(), { runtime })
+  await assert.rejects(remote.readDialogue({ sourceKey: 'dsh:main' }), /not found/)
+  assert.deepEqual(await remote.listDialogues({}), { items: [], facets: { harnesses: [], models: [] }, hasMore: false })
+  assert.equal(existsSync(dir), false)
 })
 
 test('dialogue RPCs are registered and validate pagination before dispatch', () => {
   const methods = buildMemoryRemoteDescriptors().map(d => d.method)
   for (const name of ['listDialogues', 'readDialogue', 'exportDialogue']) assert.equal(methods.filter(m => m === name).length, 1)
-  const input = { spaceId: 'default', sourceKey: 'dsh:source' }
   for (const schema of [listDialoguesInputSchema, readDialogueInputSchema]) {
+    const input = schema === listDialoguesInputSchema ? {} : { sourceKey: 'dsh:source' }
     assert.ok(schema.safeParse(input).success)
     for (const invalid of [{ offset: -1 }, { offset: 1.5 }, { limit: 0 }, { limit: 201 }]) {
       assert.equal(schema.safeParse({ ...input, ...invalid }).success, false)

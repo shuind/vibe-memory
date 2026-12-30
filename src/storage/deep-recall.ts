@@ -3,8 +3,8 @@
  *
  * Used identically by DSH's foreground `deeprecall()` tool and the standalone `vibe-memory deeprecall` CLI:
  * - Read mode (`sourceKey`): directly decompress and return verbatim pure dialogue turns (supports prefix IDs, `offset`, `tail`, `maxChars`).
- * - Search mode (`query`): search curated `library/` + `archive/` sections first, then ranked cross-harness pure dialogues.
- * - List mode (neither): show `library/` L0/L1 overview + browsable cross-harness pure dialogues (`recent` or `longest`, optional `harness`).
+ * - Search mode (`query`): search curated `memory/` + `archive/` sections first, then ranked cross-harness pure dialogues.
+ * - List mode (neither): show `memory/` L0/L1 overview + browsable cross-harness pure dialogues (`recent` or `longest`, optional `harness`).
  */
 import type { DialogueFilters, DialogueLink, DialogueModel, StoredDialogueMeta } from '../contracts/types.ts'
 import { recentModelQuery } from './recall-query.ts'
@@ -16,7 +16,7 @@ import {
   type LibraryEntrySummary,
   type LibrarySearchHit,
 } from './library-index.ts'
-import type { SpacePaths } from './space-fs.ts'
+import type { MemoryPaths } from './space-fs.ts'
 import {
   formatDialogueSlice,
   formatDialogueModel,
@@ -49,9 +49,7 @@ export interface DeepRecallDialogueRead {
 
 export interface LocalDeepRecallInput extends DialogueFilters {
   readonly latest?: boolean
-  readonly spaceId: string
-  readonly spaceLabel: string
-  readonly paths: SpacePaths
+  readonly paths: MemoryPaths
   readonly store: MemorySqliteStore | undefined
   readonly cwd?: string
   readonly query?: string
@@ -68,8 +66,6 @@ export interface LocalDeepRecallResult {
   readonly latest?: boolean
   readonly model?: string
   readonly provider?: string
-  readonly space: string
-  readonly label: string
   readonly mode: 'read' | 'search' | 'list'
   readonly query: string | null
   readonly sourceKey: string | null
@@ -125,8 +121,6 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
   const offset = Math.max(0, Math.floor(input.offset ?? 0))
 
   const base = {
-    space: input.spaceId,
-    label: input.spaceLabel,
     query: query ?? null,
     sourceKey: sourceKey ?? null,
     harness: harness ?? null,
@@ -201,7 +195,7 @@ export function executeLocalDeepRecall(input: LocalDeepRecallInput): LocalDeepRe
 
   const skipLibrary = Boolean(model || provider)
 
-  // Mode 2: Ranked search over library/ + archive/ sections and cross-harness pure dialogues.
+  // Mode 2: Ranked search over memory/ + archive/ sections and cross-harness pure dialogues.
   if (query !== undefined) {
     const library = skipLibrary
       ? { libraryFiles: [] as string[], libraryEntries: [] as LibraryEntrySummary[], libraryFileCount: 0, libraryHits: [] as LibrarySearchHit[] }
@@ -314,9 +308,9 @@ export function formatLocalDeepRecall(
       if (result.latest) return `No matching recent dialogue${requested ? ` for ${requested}` : ''}. Check filters or refresh the index; older sources may lack model metadata.`
       const retryHint = surface === 'tool'
         ? `Try deeprecall({ query: "${requested}" }) to search or deeprecall({}) to list dialogues.`
-        : `Try \`vibe-memory deeprecall "${requested}" --space ${result.space}\` or \`vibe-memory deeprecall --space ${result.space}\`.`
+        : `Try \`vibe-memory deeprecall "${requested}"\` or \`vibe-memory deeprecall\`.`
       return [
-        `[Deep Recall · Dialogue Not Found · ${result.label} (${result.space})]`,
+        '[Deep Recall · Dialogue Not Found]',
         `No pure dialogue matched "${requested}".`,
         retryHint,
       ].join('\n')
@@ -326,9 +320,9 @@ export function formatLocalDeepRecall(
       const matches = read.matches ?? []
       const retryHint = surface === 'tool'
         ? `Pick one exact sourceKey and call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }).`
-        : `Pick one exact sourceKey and run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\`.`
+        : `Pick one exact sourceKey and run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8\`.`
       return [
-        `[Deep Recall · Ambiguous sourceKey "${read.requestedKey}" · ${result.label} (${result.space})]`,
+        `[Deep Recall · Ambiguous sourceKey "${read.requestedKey}"]`,
         `Matched ${matches.length} dialogues:`,
         ...matches.map(m => `- ${m.sourceKey} | [${dialogueLabel(m)}] ${m.title} (${m.turnCount} turns, ${formatLocalStamp(m.updatedAt)})`),
         '',
@@ -343,7 +337,7 @@ export function formatLocalDeepRecall(
       ? `${total} (showing #${Math.min(start + 1, total)}-#${Math.max(start + 1, end)}, offset=${start})`
       : '0'
     const header = [
-      `[Deep Recall · Dialogue · ${result.label} (${result.space})]`,
+      '[Deep Recall · Dialogue]',
       `sourceKey: ${read.sourceKey}`,
       `harness: ${read.harness}`,
       read.lastModel ? `lastModel: ${formatDialogueModel(read.lastModel)}` : '',
@@ -364,15 +358,15 @@ export function formatLocalDeepRecall(
         ? `Next: call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`
         : `Next: open matched files under ${result.rootDir} directly, or call deeprecall({ sourceKey: "<sourceKey>", tail: 8 }) (or pass offset) to read verbatim turns.`)
     : (hideLibrary
-        ? `Next: run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`
-        : `Next: open matched sections under ${result.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8 --space ${result.space}\` (or \`vibe-memory dialogues read <sourceKey> --space ${result.space}\`).`)
+        ? 'Next: run `vibe-memory deeprecall --source-key <sourceKey> --tail 8` (or `vibe-memory dialogues read <sourceKey>`).'
+        : `Next: open matched sections under ${result.rootDir} or run \`vibe-memory deeprecall --source-key <sourceKey> --tail 8\` (or \`vibe-memory dialogues read <sourceKey>\`).`)
 
   const filters = (['harness', 'model', 'provider'] as const).filter(k => result[k]).map(k => `${k}=${result[k]}`)
   if (result.mode === 'search') {
     const libraryHitsBlock = formatLibrarySearchHits(result.libraryHits)
     const filterSuffix = filters.length ? ` | ${filters.join(', ')}` : ''
     const lines = [
-      `[Deep Recall · Search · ${result.label} (${result.space})]`,
+      '[Deep Recall · Search]',
       `Query: ${result.query}${filterSuffix}`,
       ...(hideLibrary
         ? []
@@ -395,7 +389,7 @@ export function formatLocalDeepRecall(
   const libraryOverviewBlock = hideLibrary ? '' : formatLibraryRecallBlocks(result.libraryEntries)
   const filterParts = [`sort=${result.sort}`, ...filters]
   const lines = [
-    `[Deep Recall · Browse · ${result.label} (${result.space})]`,
+    '[Deep Recall · Browse]',
     `Filter: ${filterParts.join(', ')}`,
     ...(hideLibrary
       ? []

@@ -11,15 +11,13 @@ import {
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { MemoryRuntime } from '../src/runtime/manager.ts'
 import { DshMemoryRemote } from '../src/runtime/remote.ts'
-import { readSpaceBrief } from '../src/storage/documents.ts'
-import { resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { readMemoryBrief } from '../src/storage/documents.ts'
+import { resolveMemoryPaths } from '../src/storage/space-fs.ts'
 
 function browser(t: TestContext) {
   const rootDir = fs.mkdtempSync(join(tmpdir(), 'vibe-documents-'))
-  const settings = normalizeMemorySettings({
-    rootDir, spaces: [{ id: 'default' }, { id: 'work', path: join(rootDir, 'custom') }],
-  })
-  const paths = resolveSpacePaths(settings, settings.spaces[1]!)
+  const settings = normalizeMemorySettings({ dir: join(rootDir, 'custom') })
+  const paths = resolveMemoryPaths(settings)
   const runtime = new MemoryRuntime({ getSettings: () => settings })
   const remote = new DshMemoryRemote(new Context(), { runtime })
   t.after(async () => {
@@ -32,9 +30,9 @@ function browser(t: TestContext) {
     fs.writeFileSync(file, content)
     return file
   }
-  const read = (path: string) => remote.readDocument({ spaceId: 'work', path })
-  const list = () => remote.listDocuments({ spaceId: 'work' })
-  return { rootDir, paths, remote, write, read, list }
+  const read = (path: string) => remote.readDocument({ path })
+  const list = () => remote.listDocuments()
+  return { rootDir, paths, write, read, list }
 }
 
 test('document RPCs list nested Markdown and workspace tags, preserving raw text on demand', async t => {
@@ -55,23 +53,21 @@ test('document RPCs list nested Markdown and workspace tags, preserving raw text
   const { items } = listDocumentsOutputSchema.parse(await list())
   assert.deepEqual(items, docs.map(({ content, ...rest }) => ({ ...rest, sizeBytes: Buffer.byteLength(content) })))
   for (const { path, content } of docs) {
-    assert.ok(readDocumentInputSchema.safeParse({ spaceId: 'work', path }).success)
+    assert.ok(readDocumentInputSchema.safeParse({ path }).success)
     assert.deepEqual(readDocumentOutputSchema.parse(await read(path)), { path, content })
   }
-  assert.equal(readSpaceBrief(paths, 'memory'), 'excluded')
-  assert.equal(readSpaceBrief(paths, 'supervisor'), 'excluded')
+  assert.equal(readMemoryBrief(paths, 'memory'), 'excluded')
+  assert.equal(readMemoryBrief(paths, 'supervisor'), 'excluded')
   assert.equal(fs.existsSync(paths.metaDir), false)
 })
 
-test('no implicit layout writes, fallback space, or placeholder for missing QUESTIONS', async t => {
-  const { rootDir, paths, remote, read, list, write } = browser(t)
-  fs.mkdirSync(join(rootDir, 'default', 'memory'), { recursive: true })
-  fs.writeFileSync(join(rootDir, 'default', 'memory', 'secret.md'), 'other space')
+test('no implicit layout writes, sibling directory access, or placeholder for missing QUESTIONS', async t => {
+  const { rootDir, paths, read, list, write } = browser(t)
+  fs.mkdirSync(join(rootDir, 'sibling', 'memory'), { recursive: true })
+  fs.writeFileSync(join(rootDir, 'sibling', 'memory', 'secret.md'), 'outside')
   assert.deepEqual(await list(), { items: [] })
   assert.deepEqual(await read(QUESTIONS_PATH), { path: QUESTIONS_PATH, content: '' })
   await assert.rejects(read('memory/secret.md'), /not found/)
-  await assert.rejects(remote.listDocuments({ spaceId: 'unknown' }), /Unknown space/)
-  await assert.rejects(remote.readDocument({ spaceId: 'unknown', path: 'memory/secret.md' }), /Unknown space/)
   assert.equal(fs.existsSync(paths.rootDir), false)
   fs.unlinkSync(write(QUESTIONS_PATH, 'gone'))
   assert.deepEqual(await read(QUESTIONS_PATH), { path: QUESTIONS_PATH, content: '' })
@@ -90,26 +86,26 @@ test('invalid paths are rejected both by the wire schema and by direct remote ca
     'QUESTIONS.md', 'maintainer/memory/QUESTIONS.md', 'maintainer/supervisor/AGENTS.md', '.meta/notes.md',
   ]
   for (const path of invalid) {
-    assert.equal(readDocumentInputSchema.safeParse({ spaceId: 'work', path }).success, false, path)
+    assert.equal(readDocumentInputSchema.safeParse({ path }).success, false, path)
     await assert.rejects(read(path), /Invalid memory document path/, path)
   }
 })
 
-test('a junction replacing the whole space is rejected', async t => {
+test('a junction replacing the memory root is rejected', async t => {
   const { paths, rootDir, list, read } = browser(t)
   const outside = join(rootDir, 'other')
   fs.mkdirSync(join(outside, 'memory'), { recursive: true })
-  fs.writeFileSync(join(outside, 'memory', 'note.md'), 'other space')
+  fs.writeFileSync(join(outside, 'memory', 'note.md'), 'outside')
   fs.symlinkSync(outside, paths.rootDir, 'junction')
-  await assert.rejects(list(), /Invalid memory space/)
-  await assert.rejects(read('memory/note.md'), /Invalid memory space/)
+  await assert.rejects(list(), /Invalid memory directory/)
+  await assert.rejects(read('memory/note.md'), /Invalid memory directory/)
 })
 
-test('junctions in document trees and QUESTIONS path and hard-linked files never escape a space', async t => {
+test('junctions in document trees and QUESTIONS path and hard-linked files never escape the root', async t => {
   const { paths, rootDir, read, list, write } = browser(t)
   const outside = join(rootDir, 'other')
   fs.mkdirSync(outside)
-  for (const file of ['note.md', 'QUESTIONS.md', 'MEMORY.md']) fs.writeFileSync(join(outside, file), 'other space')
+  for (const file of ['note.md', 'QUESTIONS.md', 'MEMORY.md']) fs.writeFileSync(join(outside, file), 'outside')
   for (const dir of [paths.memoryDir, join(paths.archiveDir, 'link'), paths.supervisorMaintainerDir]) {
     fs.mkdirSync(dirname(dir), { recursive: true })
     fs.symlinkSync(outside, dir, 'junction')
@@ -120,7 +116,7 @@ test('junctions in document trees and QUESTIONS path and hard-linked files never
   for (const path of ['memory/note.md', 'archive/link/note.md', QUESTIONS_PATH, 'supervisor/hard.md']) {
     await assert.rejects(read(path), /Invalid memory document/)
   }
-  assert.throws(() => readSpaceBrief(paths, 'memory'), /Invalid memory document/)
+  assert.throws(() => readMemoryBrief(paths, 'memory'), /Invalid memory document/)
 })
 
 test('a document replaced with a link after listing is rechecked before reading', async t => {

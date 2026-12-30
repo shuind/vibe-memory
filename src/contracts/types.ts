@@ -1,5 +1,6 @@
 /** Core domain types for @shuind/dsh-memory. */
 import type { RunSummary, WakeModel } from './remote-schema.ts'
+import type { MaintainScheduleMode } from './schedule.ts'
 
 export type TabAdoption = 'tab' | 'tab-edited'
 
@@ -53,7 +54,7 @@ export interface DialogueFilters {
   until?: number
 }
 
-/** All indexed harnesses and model IDs in a space, independent of the current page or filters. */
+/** All indexed harnesses and model IDs, independent of the current page or filters. */
 export interface DialogueFacets {
   readonly harnesses: readonly string[]
   readonly models: readonly string[]
@@ -141,38 +142,33 @@ export interface WakeModelSettings {
   supervisorWakeModel?: WakeModel
 }
 
-export interface MemorySpaceConfig extends WakeModelSettings {
-  id: string
-  label: string
-  path?: string
-  workspacePrefixes: string[]
+export type MemoryInjectMode = 'off' | 'index'
+
+export interface MemorySettings extends WakeModelSettings {
+  enabled: boolean
+  /** The library itself. Omit to use VIBE_MEMORY_ROOT or the default directory. */
+  dir?: string
   memoryTokenLimit: number
   maintainerSessionId?: string
   maintainerPreset?: string
   maintainerProvider?: string
   maintainerModel?: string
   maintainerEffort?: string
-}
-
-export interface MemorySettings {
-  enabled: boolean
-  rootDir: string
-  defaultSpace: string
   autoMaintain: boolean
+  injectMode: MemoryInjectMode
   syncIntervalMinutes: number
   idleThresholdMinutes: number
   maintainIntervalMinutes: number
+  maintainSchedule: MaintainScheduleMode
+  maintainTimes: string[]
   maxExportCacheBytes: number
-  spaces: MemorySpaceConfig[]
 }
 
-export interface MemorySpaceStatus extends WakeModelSettings {
+export interface MemoryStatus extends WakeModelSettings {
   readonly nativeCount?: number
   readonly runningRoles?: readonly ('memory' | 'supervisor')[]
   readonly lastMemoryRun?: RunSummary
   readonly lastSupervisorRun?: RunSummary
-  readonly id: string
-  readonly label: string
   readonly dir: string
   readonly memoryPath: string
   readonly libraryDir: string
@@ -200,10 +196,11 @@ export interface MemorySpaceStatus extends WakeModelSettings {
 export interface MemorySettingsPatch extends WakeModelSettings {
   enabled?: boolean
   autoMaintain?: boolean
+  injectMode?: MemoryInjectMode
   syncIntervalMinutes?: number
   maintainIntervalMinutes?: number
+  maintainSchedule?: MaintainScheduleMode
+  maintainTimes?: string[]
   idleThresholdMinutes?: number
-  /** Target space for model and index settings (defaults to defaultSpace). */
-  spaceId?: string
   memoryTokenLimit?: number
 }

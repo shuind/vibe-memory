@@ -1,19 +1,19 @@
-/** Read-only Markdown browser. Never initialize a space or follow links from its tree. */
+/** Read-only Markdown browser. Never initialize the memory directory or follow links from its tree. */
 import { isUtf8 } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import { documentScope, QUESTIONS_PATH, type MemoryDocument } from '../contracts/remote-schema.ts'
 import { parseOptionalFrontmatter } from './library-index.ts'
-import { briefFileLabel, walkLibraryFiles, type BriefTarget, type SpacePaths } from './space-fs.ts'
+import { briefFileLabel, walkLibraryFiles, type BriefTarget, type MemoryPaths } from './space-fs.ts'
 
 const MAX_DOCUMENT_BYTES = 512 * 1024 // Same ceiling as the recall index.
 const FRONTMATTER_BYTES = 8192
 const MAX_DOCUMENTS_PER_SCOPE = 1024
 
-function spaceRoot(paths: SpacePaths): string | undefined {
+function memoryRoot(paths: MemoryPaths): string | undefined {
   const stat = fs.lstatSync(paths.rootDir, { throwIfNoEntry: false })
   if (!stat) return
-  if (!stat.isDirectory()) throw new Error('Invalid memory space directory')
+  if (!stat.isDirectory()) throw new Error('Invalid memory directory')
   return fs.realpathSync.native(paths.rootDir)
 }
 
@@ -55,21 +55,21 @@ function readMarkdown(root: string | undefined, relative: string, preview = fals
   }
 }
 
-export function readSpaceBrief(paths: SpacePaths, target: BriefTarget): string {
+export function readMemoryBrief(paths: MemoryPaths, target: BriefTarget): string {
   if (target !== 'memory' && target !== 'supervisor') throw new Error('Invalid brief target')
-  return readMarkdown(spaceRoot(paths), `${target}/${briefFileLabel(target)}`)?.content ?? ''
+  return readMarkdown(memoryRoot(paths), `${target}/${briefFileLabel(target)}`)?.content ?? ''
 }
 
-export function readSpaceDocument(paths: SpacePaths, relative: string): { path: string; content: string } {
+export function readMemoryDocument(paths: MemoryPaths, relative: string): { path: string; content: string } {
   const scope = documentScope(relative)
   if (!scope) throw new Error('Invalid memory document path')
-  const file = readMarkdown(spaceRoot(paths), relative)
+  const file = readMarkdown(memoryRoot(paths), relative)
   if (!file && scope !== 'questions') throw new Error('Memory document not found')
   return { path: relative, content: file?.content ?? '' }
 }
 
-export function listSpaceDocuments(paths: SpacePaths): MemoryDocument[] {
-  const root = spaceRoot(paths)
+export function listMemoryDocuments(paths: MemoryPaths): MemoryDocument[] {
+  const root = memoryRoot(paths)
   if (!root) return []
   const items: MemoryDocument[] = []
   const add = (relative: string): void => {

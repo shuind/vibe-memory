@@ -707,7 +707,7 @@ export class MemorySqliteStore {
     `).run(key, value)
   }
 
-  /** Claim a whole sealed batch, also across multiple plugin processes sharing a space. */
+  /** Claim a whole sealed batch, also across multiple plugin processes sharing this database. */
   commitExam(keys: string[], serialized: string): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -2155,7 +2155,7 @@ export class MemorySqliteStore {
     }))
   }
 
-  // --- Compressed space snapshots for one-click rollback ---
+  // --- Compressed memory snapshots for one-click rollback ---
 
   saveSnapshot(reason: string, files: SnapshotFiles, maxKeep = 50): SnapshotRecord {
     const names = Object.keys(files).sort()

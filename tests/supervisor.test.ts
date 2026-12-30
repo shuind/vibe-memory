@@ -6,9 +6,8 @@ import { test, type TestContext } from 'node:test'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { Supervisor } from '../src/runtime/supervisor.ts'
-import { supervisorInputSchema } from '../src/contracts/remote-schema.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
-import { resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 import { extractTextBlocks, SUPERVISOR_SOURCE } from '../src/sync/dsh-dialogue.ts'
 
@@ -19,11 +18,11 @@ const silent = { observation: '无需推进', action: { kind: 'none' } }
 
 function fixture(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'supervisor-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+  const settings = normalizeMemorySettings({ dir: rootDir })
+  const paths = resolveMemoryPaths(settings)
   const store = new MemorySqliteStore(join(rootDir, 'session.sqlite'))
   const responses: unknown[] = []
-  const calls: { prompt: any; signal: AbortSignal; web: () => boolean }[] = []
+  const calls: { prompt: any; signal: AbortSignal }[] = []
   const answers: unknown[] = []
   const nextStep: UserMessage[] = [], nextTurn: UserMessage[] = []
   const cancels: unknown[] = []
@@ -51,10 +50,10 @@ function fixture(t: TestContext) {
     changed: () => {}, subscribe(fn: () => void) { host.changed = fn; return () => { host.changed = () => {} } },
   }
   const watcher = new Supervisor({ parent: parent as never, paths, store, host, active: () => true,
-    fork: (prefix, web) => {
+    fork: prefix => {
       assert.equal(prefix, events)
-      return { dispose: async () => {}, setWeb: value => { web = value }, run: async (prompt, signal) => {
-        calls.push({ prompt: JSON.parse(prompt.split('\n').at(-1)!), signal, web: () => web })
+      return { dispose: async () => {}, run: async (prompt, signal) => {
+        calls.push({ prompt: JSON.parse(prompt.split('\n').at(-1)!), signal })
         const next = await responses.shift()
         if (next instanceof Error) throw next
         return JSON.stringify(next)
@@ -74,37 +73,6 @@ function fixture(t: TestContext) {
   const end = (reason: unknown = { kind: 'completed' }) => { parent.status = 'idle'; event('turn/end', { reason }) }
   return { watcher, auto, ask, run, step, event, end, host, blocked, responses, calls, view, nextStep, nextTurn, answers, cancels, store }
 }
-
-test('网页权限实时作用于在途观察并持久化，不重启分叉，也不给私聊联网', async t => {
-  const f = fixture(t)
-  const setWeb = (web: boolean) => f.watcher.act(supervisorInputSchema.parse({ sessionId, action: 'web', web }))
-  const observation = Promise.withResolvers<unknown>()
-  const reply = Promise.withResolvers<unknown>()
-  f.responses.push(observation.promise, reply.promise, silent)
-  f.watcher.act({ sessionId, action: 'refresh' }); await tick()
-  const first = f.calls[0]!
-  assert.equal(first.web(), false)
-  assert.equal(setWeb(true).web, true)
-  assert.equal(first.web(), true)
-  assert.equal(f.store.supervisorState(sessionId)?.web, true)
-  assert.equal(setWeb(false).web, false)
-  assert.equal(first.web(), false)
-  assert.equal(f.store.supervisorState(sessionId)?.web, false)
-  assert.equal(first.signal.aborted, false)
-  assert.equal(f.calls.length, 1)
-  observation.resolve(silent); await tick()
-  setWeb(true)
-  f.ask('私下说'); await tick()
-  assert.equal(f.calls[1]!.web(), false)
-  setWeb(false); setWeb(true)
-  assert.equal(f.calls[1]!.web(), false)
-  reply.resolve({ reply: '知道了' }); await tick()
-  assert.equal(f.view().history.at(-1)?.text, '知道了')
-  f.watcher.act({ sessionId, action: 'clear' })
-  assert.equal(f.store.supervisorState(sessionId)?.web, true)
-  f.watcher.act({ sessionId, action: 'refresh' }); await tick()
-  assert.equal(f.calls[2]!.web(), true)
-})
 
 for (const kind of ['stop', 'stop_send', 'steer']) {
   test(`工具步抽检按步去重、按时节流：${kind}`, async t => {

@@ -22,14 +22,16 @@ export class DshMemoryRemote extends TypertRemoteService {
     const s = this.runtime.getEffectiveSettings()
     return {
       settings: {
-        defaultSpace: s.defaultSpace,
         enabled: s.enabled,
         autoMaintain: s.autoMaintain,
+        injectMode: s.injectMode,
         syncIntervalMinutes: s.syncIntervalMinutes,
         maintainIntervalMinutes: s.maintainIntervalMinutes,
+        maintainSchedule: s.maintainSchedule,
+        maintainTimes: [...s.maintainTimes],
         idleThresholdMinutes: s.idleThresholdMinutes,
       },
-      spaces: this.runtime.listSpacesStatus(),
+      status: this.runtime.getStatus(),
     }
   }
 
@@ -50,45 +52,43 @@ export class DshMemoryRemote extends TypertRemoteService {
     return this.snapshotOverview()
   }
 
-  async readMemory(input: { spaceId: string }) {
-    const res = this.runtime.recall(undefined, input.spaceId)
+  async readMemory() {
+    const res = this.runtime.recall()
     return {
-      space: res.space,
       memory: res.memory,
       tokens: res.tokens,
       limit: res.limit,
     }
   }
 
-  async saveMemory(input: { spaceId: string; content: string }) {
-    return this.runtime.saveMemoryManual(input.spaceId, input.content)
+  async saveMemory(input: { content: string }) {
+    return this.runtime.saveMemoryManual(input.content)
   }
 
-  async readBrief(input: { spaceId: string; target: BriefTarget }) {
-    return this.runtime.readBrief(input.spaceId, input.target)
+  async readBrief(input: { target: BriefTarget }) {
+    return this.runtime.readBrief(input.target)
   }
 
-  async listDocuments(input: { spaceId: string }) {
-    return { items: this.runtime.listDocuments(input.spaceId) }
+  async listDocuments() {
+    return { items: this.runtime.listDocuments() }
   }
 
-  async readDocument(input: { spaceId: string; path: string }) {
-    return this.runtime.readDocument(input.spaceId, input.path)
+  async readDocument(input: { path: string }) {
+    return this.runtime.readDocument(input.path)
   }
 
-  async saveBrief(input: { spaceId: string; target: BriefTarget; content: string; expectedContent?: string }) {
-    return this.runtime.saveBrief(input.spaceId, input.target, input.content, input.expectedContent)
+  async saveBrief(input: { target: BriefTarget; content: string; expectedContent?: string }) {
+    return this.runtime.saveBrief(input.target, input.content, input.expectedContent)
   }
 
-  async syncSpace(input: { spaceId: string }) {
-    const { errors } = await this.runtime.syncSpace(input.spaceId)
+  async sync() {
+    const { errors } = await this.runtime.sync()
     return errors.length ? { ok: false, errors: errors.slice(0, 5).map(error => error.slice(0, 300)) } : { ok: true }
   }
 
-  async maintainNow(input: { spaceId: string }) {
-    const res = await this.runtime.maintainSpace(input.spaceId, { manual: true })
+  async maintainNow() {
+    const res = await this.runtime.maintain({ manual: true })
     return {
-      space: res.space,
       ran: res.ran,
       ...(res.sessionId !== undefined ? { sessionId: res.sessionId } : {}),
       ...(res.reply !== undefined ? { reply: res.reply } : {}),
@@ -96,48 +96,47 @@ export class DshMemoryRemote extends TypertRemoteService {
     }
   }
 
-  async studyNow(input: { spaceId: string; topic?: string }) {
+  async studyNow(input: { topic?: string }) {
     const trimmedTopic = input.topic?.trim()
-    const res = await this.runtime.studySpace(input.spaceId, {
+    const res = await this.runtime.study({
       manual: true,
       ...(trimmedTopic ? { topic: trimmedTopic } : {}),
     })
     return {
-      space: res.space,
       ran: res.ran,
       ...(res.sessionId !== undefined ? { sessionId: res.sessionId } : {}),
       ...(res.reply !== undefined ? { reply: res.reply } : {}),
     }
   }
 
-  async resetSession(input: { spaceId: string; role?: MaintainerRole }) {
-    await this.runtime.resetMaintainerSession(input.spaceId, input.role)
+  async resetSession(input: { role?: MaintainerRole }) {
+    await this.runtime.resetMaintainerSession(input.role)
     return { ok: true }
   }
 
-  async rollback(input: { spaceId: string; snapshotId: number }) {
-    const res = this.runtime.rollbackSnapshot(input.spaceId, input.snapshotId)
+  async rollback(input: { snapshotId: number }) {
+    const res = this.runtime.rollbackSnapshot(input.snapshotId)
     return { restoredId: res.restoredId, files: [...res.files] }
   }
 
-  async toggleSource(input: { spaceId: string; name: string; enabled: boolean }) {
-    return { ok: this.runtime.setSourceEnabled(input.spaceId, input.name, input.enabled) }
+  async toggleSource(input: { name: string; enabled: boolean }) {
+    return { ok: this.runtime.setSourceEnabled(input.name, input.enabled) }
   }
 
-  async removeSource(input: { spaceId: string; name: string }) {
-    return { ok: this.runtime.removeSource(input.spaceId, input.name) }
+  async removeSource(input: { name: string }) {
+    return { ok: this.runtime.removeSource(input.name) }
   }
 
-  async listDialogues({ spaceId, ...options }: ListDialoguesInput) {
-    return this.runtime.listDialoguePage(spaceId, options)
+  async listDialogues(options: ListDialoguesInput) {
+    return this.runtime.listDialoguePage(options)
   }
 
-  async readDialogue({ spaceId, sourceKey, ...options }: ReadDialogueInput) {
-    return this.runtime.readDialogue(spaceId, sourceKey, options)
+  async readDialogue({ sourceKey, ...options }: ReadDialogueInput) {
+    return this.runtime.readDialogue(sourceKey, options)
   }
 
-  async exportDialogue(input: { spaceId: string; sourceKey: string }) {
-    return this.runtime.exportDialogue(input.spaceId, input.sourceKey)
+  async exportDialogue(input: { sourceKey: string }) {
+    return this.runtime.exportDialogue(input.sourceKey)
   }
 
   async supervise(input: SupervisorInput): Promise<SupervisorView> {
@@ -156,7 +155,7 @@ const REMOTE_METHODS = [
   'saveBrief',
   'listDocuments',
   'readDocument',
-  'syncSpace',
+  'sync',
   'maintainNow',
   'studyNow',
   'resetSession',

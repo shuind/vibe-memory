@@ -5,7 +5,7 @@ import type { SupervisorView } from '../contracts/remote-schema.ts'
 import { adoptionLabel, quoteLabel } from '../storage/sqlite-store.ts'
 import { detectQuotedUserTurn } from '../storage/dialogue-provenance.ts'
 import { readLibraryIndex, readSupervisorIndex } from '../storage/library-index.ts'
-import { readSupervisorText, type SpacePaths } from '../storage/space-fs.ts'
+import { readSupervisorText, type MemoryPaths } from '../storage/space-fs.ts'
 import { projectDshEventsToDialogue, SUPERVISOR_LABEL } from '../sync/dsh-dialogue.ts'
 import { standpoint } from './judgment.ts'
 
@@ -65,14 +65,14 @@ const instructions = [
 ].join('\n')
 
 export async function observe(options: {
-  paths: SpacePaths; header: SessionHeader; events: readonly SessionEvent[]
+  paths: MemoryPaths; header: SessionHeader; events: readonly SessionEvent[]
   adoptions: ReadonlyMap<string, TabAdoption>
   annotateQuotes?: (turns: readonly DialogueTurn[], sourceKey: string, updatedAt: number) => DialogueTurn[]
   state: RelayState & Pick<SupervisorView, 'history' | 'replying'>
   pendingChat: readonly string[]; situation: unknown
-  note: string; feedback: string; web: boolean; generate: (prompt: string) => Promise<string>
+  note: string; feedback: string; generate: (prompt: string) => Promise<string>
 }) {
-  const { paths, header, events, note, feedback, web, generate } = options
+  const { paths, header, events, note, feedback, generate } = options
   // The model already has the raw prefix. Only the local comparison record needs a text projection.
   const projected = projectDshEventsToDialogue(header, events, undefined, options.adoptions)
   const turns = options.annotateQuotes
@@ -114,7 +114,7 @@ export async function observe(options: {
   const supervisorText = readSupervisorText(paths).trim()
   const prompt = [readOnly, purpose, relayState(options.state), chatMemory,
     'supervisorIndex 的 path 相对于 supervisorDir；memoryIndex 的 path 相对于 memoryDir。按需用 read、deeprecall 等只读查询。',
-    (web && !replying ? '只可检索公开参照。' : '不要联网或搜索网页。') + '不得外传私有原话、路径、代码、标识、记忆或凭据。',
+    '只可检索公开参照，不得外传私有原话、路径、代码、标识、记忆或凭据。',
     instructions,
     JSON.stringify({
       supervisor: supervisorText,

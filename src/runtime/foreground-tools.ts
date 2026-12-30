@@ -2,8 +2,8 @@
  * Foreground tools exposed to ordinary DSH sessions.
  *
  * Strictly TWO tools, ZERO system-prompt injection:
- * - `recall()`: active space index, project outline and recent dialogues after a bounded local refresh.
- * - `deeprecall(...)`: pure-local, zero-LLM first-hand retrieval & verbatim reading across library/, archive/, and cross-harness pure dialogues.
+ * - `recall()`: memory index, project outline and recent dialogues after a bounded local refresh.
+ * - `deeprecall(...)`: pure-local, zero-LLM first-hand retrieval & verbatim reading across memory/, archive/, and cross-harness pure dialogues.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -43,8 +43,6 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         type: 'object',
         additionalProperties: false,
         properties: {
-          space: { type: 'string', required: true },
-          label: { type: 'string', required: true },
           memory: { type: 'string', required: true },
           tokens: { type: 'number', required: true },
           limit: { type: 'number', required: true },
@@ -97,7 +95,7 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         return [{
           type: 'text',
           text: [
-            `[Memory Space: ${value.label} (${value.space}) | ${value.tokens}/${value.limit} tokens]`,
+            `[Memory: ${value.tokens}/${value.limit} tokens]`,
             `MEMORY.md: ${value.memoryFile}`,
             formatLibraryLocation(value.libraryDir, value.libraryEntries.length, value.libraryFileCount),
             `archive/: ${value.archiveDir}`,
@@ -171,7 +169,6 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         type: 'object',
         additionalProperties: false,
         properties: {
-          space: { type: 'string', required: true },
           mode: { type: 'string', required: true },
           text: { type: 'string', required: true },
           rootDir: { type: 'string', required: true },
@@ -216,7 +213,6 @@ export function buildForegroundMemoryTools(runtime: MemoryRuntime): ToolDefiniti
         ...(maxChars !== undefined ? { maxChars } : {}),
       })
       return {
-        space: res.space,
         mode: res.mode,
         text: res.text,
         rootDir: res.rootDir,

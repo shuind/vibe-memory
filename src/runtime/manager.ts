@@ -1,12 +1,11 @@
-/** Central MemoryRuntime orchestrating spaces, SQLite zstd stores, sync, recall, deeprecall, and background wake-ups. */
+/** Memory, dialogue sync, recall and scheduled maintenance for a single directory. */
 import type { Context } from '@deepseek-ai/cordis'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   MemorySettings,
   MemorySettingsPatch,
-  MemorySpaceConfig,
-  MemorySpaceStatus,
+  MemoryStatus,
 } from '../contracts/types.ts'
 import { buildMaintainerGuides, buildMemoryWakePrompt, buildSupervisorWakePrompt } from '../agent/prompt.ts'
 import { prepareResearch } from '../agent/research.ts'
@@ -16,14 +15,15 @@ import {
   runSummarySchema, type RunSummary, type SupervisorInput, type SupervisorView,
   type ListDialoguesInput, type ReadDialogueInput,
 } from '../contracts/remote-schema.ts'
-import { listSpaceDocuments, readSpaceBrief, readSpaceDocument } from '../storage/documents.ts'
+import { dueScheduledSlot, normalizeMaintainTimes } from '../contracts/schedule.ts'
+import { listMemoryDocuments, readMemoryBrief, readMemoryDocument } from '../storage/documents.ts'
 import { emptyView, Supervisor } from './supervisor.ts'
 import { createSupervisorHost } from './supervisor-host.ts'
 import {
   DshSessionMaintainer,
   acquireWorkerLock,
   defaultModel,
-  ensureSpaceWorkspaceRegistered,
+  ensureMaintainerWorkspaceRegistered,
   maintainerSessionKey,
   maintainerWorkspaceLabel,
   type MaintainerDriver,
@@ -38,24 +38,23 @@ import {
 } from '../storage/deep-recall.ts'
 import { readLibraryIndex } from '../storage/library-index.ts'
 import {
-  captureSpaceSnapshotFiles,
-  ensureSpaceLayout,
+  captureSnapshotFiles,
+  ensureMemoryLayout,
   MAINTAINER_ROLES,
   maintainerLayout,
-  rebuildSpaceFiles,
+  rebuildMemoryFiles,
   readMemoryText,
   readSupervisorText,
-  resolveSpaceForCwd,
-  resolveSpacePaths,
-  restoreSpaceSnapshotFiles,
+  resolveMemoryPaths,
+  restoreSnapshotFiles,
   writeBriefTextEnforced,
   writeExportCacheFile,
   type BriefTarget,
   type MaintainerRole,
-  type SpacePaths,
+  type MemoryPaths,
 } from '../storage/space-fs.ts'
-import { normalizeMemorySettings } from '../contracts/settings.ts'
-import { spaceSettingsPatch, writeSharedConfigPatch } from '../storage/shared-config.ts'
+import { MEMORY_SETTINGS_DEFAULTS, normalizeMemorySettings } from '../contracts/settings.ts'
+import { writeSharedConfigPatch } from '../storage/shared-config.ts'
 import {
   formatPureDialogueText,
   MemorySqliteStore,
@@ -65,11 +64,9 @@ import {
 import { estimateTokens } from '../storage/tokens.ts'
 import type { DialogueFilters } from '../contracts/types.ts'
 import { projectDshEventsToDialogue, syncSingleDshSession, type SessionQueryLike } from '../sync/dsh-dialogue.ts'
-import { syncSpaceDialogues, type SpaceSyncSummary } from '../sync/sync-service.ts'
+import { syncDialogues, type SyncSummary } from '../sync/sync-service.ts'
 
 export interface RecallResult {
-  readonly space: string
-  readonly label: string
   readonly memory: string
   readonly tokens: number
   readonly limit: number
@@ -92,7 +89,6 @@ export interface RecallResult {
 export interface DeepRecallOptions extends DialogueFilters {
   readonly latest?: boolean
   readonly cwd?: string
-  readonly spaceId?: string
   readonly query?: string
   readonly sourceKey?: string
   readonly harness?: string
@@ -110,10 +106,7 @@ export interface DeepRecallResult extends LocalDeepRecallResult {
   readonly text: string
 }
 
-type DialogueListOptions = Omit<ListDialoguesInput, 'spaceId'>
-
 export interface ExportDialogueResult {
-  readonly space: string
   readonly sourceKey: string
   readonly title: string
   readonly turnCount: number
@@ -123,14 +116,14 @@ export interface ExportDialogueResult {
 
 export type MaintainerFactory = (options: {
   role: MaintainerRole
-  space: MemorySpaceConfig
-  getSpace: () => MemorySpaceConfig
-  paths: SpacePaths
+  getSettings: () => MemorySettings
+  paths: MemoryPaths
   store: MemorySqliteStore
 }) => MaintainerDriver
 
 const KV_LAST_AUTO_MAINTAIN_AT = 'last_auto_maintain_at'
 const KV_LAST_AUTO_STUDY_AT = 'last_auto_study_at'
+const KV_SCHEDULE_UPDATED_AT = 'schedule_updated_at'
 const KV_MEMORY_INITIALIZED = 'memory_initialized'
 
 function lastRun(store: MemorySqliteStore, role: MaintainerRole): RunSummary | undefined {
@@ -141,14 +134,10 @@ function lastRun(store: MemorySqliteStore, role: MaintainerRole): RunSummary | u
 const DEFAULT_QUICK_SYNC_COOLDOWN_MS = 15_000
 const DEFAULT_QUICK_SYNC_TIMEOUT_MS = 2_500
 
-type SpaceFields = ReturnType<typeof spaceSettingsPatch>
-type GlobalFields = Omit<MemorySettingsPatch, 'spaceId' | keyof SpaceFields>
-
-interface SpaceHandle {
-  readonly id: string
-  readonly paths: SpacePaths
+interface MemoryHandle {
+  readonly paths: MemoryPaths
   readonly store: MemorySqliteStore
-  readonly getSpace: () => MemorySpaceConfig
+  inFlight?: Promise<SyncSummary>
   readonly drivers: Partial<Record<MaintainerRole, MaintainerDriver>>
   lastAutoMaintainAt: number
   lastRecall?: { at: number; caller: string | undefined }
@@ -161,17 +150,17 @@ export class MemoryRuntime {
   private readonly getSettings: () => MemorySettings
   private readonly getSessionQuery: () => SessionQueryLike | undefined
   private readonly createMaintainer: MaintainerFactory
-  private readonly handles = new Map<string, SpaceHandle>()
+  private handle: MemoryHandle | undefined
   private readonly observers = new Map<string, Supervisor>()
   private readonly sessionSyncTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly inFlightSyncs = new Map<string, Promise<SpaceSyncSummary>>()
   private timer: ReturnType<typeof setInterval> | undefined
   private schedulerWanted = false
   private schedulerBusy = false
+  private lastScheduledSyncAt = 0
+  private scheduleUpdatedAt = 0
   private disposed = false
   /** Settings changed from the settings page win over the host/shared layers for the rest of this process. */
-  private overrides: GlobalFields = {}
-  private readonly spaceOverrides = new Map<string, SpaceFields>()
+  private overrides: MemorySettingsPatch = {}
 
   constructor(options: {
     ctx?: Context
@@ -187,17 +176,12 @@ export class MemoryRuntime {
     const base = options.getSettings
     this.getSettings = () => {
       const settings = base()
-      if (!Object.keys(this.overrides).length && !this.spaceOverrides.size) return settings
-      return normalizeMemorySettings({
-        ...settings,
-        ...this.overrides,
-        spaces: settings.spaces.map(s => ({ ...s, ...this.spaceOverrides.get(s.id) })),
-      })
+      return Object.keys(this.overrides).length ? normalizeMemorySettings({ ...settings, ...this.overrides }) : settings
     }
     this.getSessionQuery = options.getSessionQuery ?? (() => {
       return this.ctx?.get('sessionQuery') as unknown as SessionQueryLike | undefined
     })
-    this.createMaintainer = options.createMaintainer ?? (({ role, space, getSpace, paths, store }) => {
+    this.createMaintainer = options.createMaintainer ?? (({ role, getSettings, paths, store }) => {
       const hostCtx = this.getHostCtx()
       if (hostCtx === undefined) {
         throw new Error('Cannot create DshSessionMaintainer without a Cordis Context')
@@ -205,21 +189,12 @@ export class MemoryRuntime {
       return new DshSessionMaintainer({
         ctx: hostCtx,
         role,
-        getSpace,
+        getSettings,
         paths,
         store,
-        syncNow: signal => this.syncSpace(space.id, signal),
+        syncNow: signal => this.sync(signal),
       })
     })
-  }
-
-  resolveSpaceConfig(spaceIdOrCwd?: { spaceId?: string; cwd?: string }): MemorySpaceConfig {
-    const settings = this.getSettings()
-    if (spaceIdOrCwd?.spaceId) {
-      const exact = settings.spaces.find(s => s.id === spaceIdOrCwd.spaceId)
-      if (exact !== undefined) return exact
-    }
-    return resolveSpaceForCwd(settings, spaceIdOrCwd?.cwd)
   }
 
   /** Settings as the runtime uses them right now (host, shared config, then settings-page changes). */
@@ -256,12 +231,7 @@ export class MemoryRuntime {
    */
   async updateSettings(patch: MemorySettingsPatch): Promise<MemorySettings> {
     const before = this.getSettings()
-    const scalars: GlobalFields = {}
-    const fields = spaceSettingsPatch(patch)
-    const target = patch.spaceId ?? before.defaultSpace
-    const perSpace = Object.keys(fields).length > 0
-    if (perSpace && !before.spaces.some(s => s.id === target)) throw new Error(`记忆空间不存在：${target}`)
-    for (const choice of [fields.memoryWakeModel, fields.supervisorWakeModel]) {
+    for (const choice of [patch.memoryWakeModel, patch.supervisorWakeModel]) {
       if (!choice || choice === 'session') continue
       const ctx = this.getHostCtx()
       const llm = ctx?.get('llm')
@@ -270,115 +240,110 @@ export class MemoryRuntime {
       await llm.resolveCallConfig({ provider: route.provider, model: route.model,
         ...(route.reasoningEffort ? { reasoningEffort: ReasoningEffortId(route.reasoningEffort) } : {}) })
     }
-    for (const key of ['enabled', 'autoMaintain', 'syncIntervalMinutes', 'maintainIntervalMinutes', 'idleThresholdMinutes'] as const) {
-      if (patch[key] !== undefined) (scalars as Record<string, unknown>)[key] = patch[key]
+    if (patch.maintainTimes !== undefined) patch = { ...patch, maintainTimes: normalizeMaintainTimes(patch.maintainTimes) }
+    const scheduleChanged = patch.maintainSchedule !== undefined || patch.maintainTimes !== undefined
+    writeSharedConfigPatch(patch, this.getSettings())
+    this.overrides = { ...this.overrides, ...patch }
+    if (scheduleChanged) {
+      // Prevent a just-saved past time inside the grace window from firing immediately.
+      this.scheduleUpdatedAt = Date.now()
+      try { this.handle?.store.setKv(KV_SCHEDULE_UPDATED_AT, String(this.scheduleUpdatedAt)) } catch { /* best-effort */ }
     }
-    if (perSpace) patch = { ...patch, spaceId: target }
-    try { writeSharedConfigPatch(patch, this.getSettings()) } catch (error) {
-      if (fields.memoryWakeModel || fields.supervisorWakeModel) throw error
-    }
-    this.overrides = { ...this.overrides, ...scalars }
-    if (perSpace) this.spaceOverrides.set(target, { ...this.spaceOverrides.get(target), ...fields })
     const after = this.getSettings()
-    const hostPatch: Record<string, unknown> = { ...scalars }
-    if (perSpace) hostPatch.spaces = after.spaces
-    if (Object.keys(hostPatch).length) {
+    if (Object.keys(patch).length) {
       const settingsService = this.ctx?.get('settings') as { update?: (ns: string, patch: object) => Promise<void> } | undefined
-      try { await settingsService?.update?.('dsh-memory-preferences', hostPatch) } catch { /* Shared config still carries it. */ }
+      try { await settingsService?.update?.('dsh-memory-preferences', patch) } catch { /* Shared config still carries it. */ }
     }
-    if (this.schedulerWanted && (before.syncIntervalMinutes !== after.syncIntervalMinutes || before.enabled !== after.enabled)) {
+    if (
+      this.schedulerWanted
+      && (
+        before.syncIntervalMinutes !== after.syncIntervalMinutes
+        || before.enabled !== after.enabled
+        || before.autoMaintain !== after.autoMaintain
+        || before.maintainSchedule !== after.maintainSchedule
+      )
+    ) {
       this.stopScheduler()
       this.startScheduler()
     }
     return after
   }
 
-  /** Browsing must neither fall back to another space nor initialize a store/layout. */
-  private documentSpace(spaceId: string) {
-    const settings = this.getSettings()
-    const space = settings.spaces.find(item => item.id === spaceId)
-    if (!space) throw new Error(`Unknown space: ${spaceId}`)
-    return { space, paths: resolveSpacePaths(settings, space) }
+  /** Check maintainer identity without creating the database during context injection. */
+  isMaintainerSessionId(sessionId: string): boolean {
+    if (!sessionId) return false
+    const handle = this.handle
+    return !!handle && MAINTAINER_ROLES.some(role => this.maintainerSessionId(handle, role) === sessionId)
   }
 
-  listDocuments(spaceId: string) {
-    return listSpaceDocuments(this.documentSpace(spaceId).paths)
+  /** Browsing must not initialize the database or create any directories. */
+  listDocuments() {
+    return listMemoryDocuments(resolveMemoryPaths(this.getSettings()))
   }
 
-  readDocument(spaceId: string, path: string) {
-    return readSpaceDocument(this.documentSpace(spaceId).paths, path)
+  readDocument(path: string) {
+    return readMemoryDocument(resolveMemoryPaths(this.getSettings()), path)
   }
 
   /** Read either brief (MEMORY.md or SUPERVISOR.md) with its token budget. */
-  readBrief(spaceId: string, target: BriefTarget): { space: string; target: BriefTarget; content: string; tokens: number; limit: number } {
-    const { paths, space } = this.documentSpace(spaceId)
-    const content = readSpaceBrief(paths, target)
-    return { space: space.id, target, content, tokens: estimateTokens(content), limit: space.memoryTokenLimit }
+  readBrief(target: BriefTarget) {
+    const settings = this.getSettings()
+    const content = readMemoryBrief(resolveMemoryPaths(settings), target)
+    return { target, content, tokens: estimateTokens(content), limit: settings.memoryTokenLimit }
   }
 
   /** Never snapshot or replace a tree in the middle of a plugin-initiated maintenance turn. */
-  private editFiles<T>(spaceId: string, edit: (handle: SpaceHandle, space: MemorySpaceConfig) => T): T {
-    const { handle, space } = this.getHandle(spaceId)
-    if (space.id !== spaceId) throw new Error(`Unknown space: ${spaceId}`)
+  private editFiles<T>(edit: (handle: MemoryHandle, settings: MemorySettings) => T): T {
+    const { handle, settings } = this.getHandle()
     const lock = acquireWorkerLock(handle.paths)
-    if (!lock) throw new Error('本空间已有维护任务在运行，请稍后再试。')
-    try { return edit(handle, space) } finally { lock.close() }
+    if (!lock) throw new Error('记忆库已有维护任务在运行，请稍后再试。')
+    try { return edit(handle, settings) } finally { lock.close() }
   }
 
   /** Save either brief from the settings page, with a rollback snapshot first. */
-  saveBrief(spaceId: string, target: BriefTarget, content: string, expectedContent?: string): { tokens: number; limit: number; bytes: number } {
-    return this.editFiles(spaceId, (handle, space) => {
-      const current = readSpaceBrief(handle.paths, target)
+  saveBrief(target: BriefTarget, content: string, expectedContent?: string): { tokens: number; limit: number; bytes: number } {
+    return this.editFiles((handle, settings) => {
+      const current = readMemoryBrief(handle.paths, target)
       if (expectedContent !== undefined && current !== expectedContent) throw new Error('brief-conflict')
-      handle.store.saveSnapshot(`before: manual edit ${target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'}`, captureSpaceSnapshotFiles(handle.paths))
-      const res = writeBriefTextEnforced(handle.paths, target, content, space.memoryTokenLimit)
-      return { tokens: res.tokens, limit: space.memoryTokenLimit, bytes: res.bytes }
+      handle.store.saveSnapshot(`before: manual edit ${target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'}`, captureSnapshotFiles(handle.paths))
+      const res = writeBriefTextEnforced(handle.paths, target, content, settings.memoryTokenLimit)
+      return { tokens: res.tokens, limit: settings.memoryTokenLimit, bytes: res.bytes }
     })
   }
 
-  private getHandle(spaceId?: string, cwd?: string): { handle: SpaceHandle; space: MemorySpaceConfig; settings: MemorySettings } {
+  private getHandle(): { handle: MemoryHandle; settings: MemorySettings } {
     const settings = this.getSettings()
-    const space = this.resolveSpaceConfig({
-      ...(spaceId !== undefined ? { spaceId } : {}),
-      ...(cwd !== undefined ? { cwd } : {}),
-    })
-    const paths = resolveSpacePaths(settings, space)
-    const existing = this.handles.get(space.id)
-    if (existing !== undefined && existing.paths.rootDir === paths.rootDir) {
-      return { handle: existing, space, settings }
-    }
-    if (existing !== undefined) {
+    const paths = resolveMemoryPaths(settings)
+    const existing = this.handle
+    if (existing && existing.paths.rootDir === paths.rootDir) return { handle: existing, settings }
+    if (existing) {
+      if (existing.inFlight || Object.values(existing.drivers).some(driver => driver.isRunning())) {
+        throw new Error('同步或维护尚未完成，请稍后再更改记忆库目录。')
+      }
       for (const [id, watcher] of this.observers) if (watcher.belongsTo(existing.store)) this.stopObserver(id)
       for (const driver of Object.values(existing.drivers)) void driver.dispose().catch(() => {})
       existing.store.close()
-      this.handles.delete(space.id)
+      this.handle = undefined
     }
 
-    ensureSpaceLayout(paths)
+    ensureMemoryLayout(paths)
     const store = new MemorySqliteStore(paths.dbFile)
-    const getSpace = (): MemorySpaceConfig => {
-      const s = this.getSettings()
-      return s.spaces.find(item => item.id === space.id) ?? space
-    }
-    const handle: SpaceHandle = {
-      id: space.id,
+    const handle: MemoryHandle = {
       paths,
       store,
-      getSpace,
       drivers: {},
       lastAutoMaintainAt: 0,
     }
-    this.handles.set(space.id, handle)
-    return { handle, space, settings }
+    this.handle = handle
+    return { handle, settings }
   }
 
-  private getDriver(handle: SpaceHandle, role: MaintainerRole): MaintainerDriver {
+  private getDriver(handle: MemoryHandle, role: MaintainerRole): MaintainerDriver {
     const existing = handle.drivers[role]
     if (existing !== undefined) return existing
     const created = this.createMaintainer({
       role,
-      space: handle.getSpace(),
-      getSpace: handle.getSpace,
+      getSettings: this.getSettings,
       paths: handle.paths,
       store: handle.store,
     })
@@ -387,14 +352,15 @@ export class MemoryRuntime {
   }
 
   /** Session id of one maintainer, whether or not its driver is loaded. */
-  private maintainerSessionId(handle: SpaceHandle, role: MaintainerRole): string | undefined {
+  private maintainerSessionId(handle: MemoryHandle, role: MaintainerRole): string | undefined {
     const loaded = handle.drivers[role]
     if (loaded !== undefined) return loaded.getSessionId()
-    if (role === 'memory' && handle.getSpace().maintainerSessionId) return handle.getSpace().maintainerSessionId
+    const pinned = role === 'memory' ? this.getSettings().maintainerSessionId : undefined
+    if (pinned) return pinned
     return handle.store.getKv(maintainerSessionKey(role)) || undefined
   }
 
-  private maintainerSourceKeys(handle: SpaceHandle): string[] {
+  private maintainerSourceKeys(handle: MemoryHandle): string[] {
     return MAINTAINER_ROLES.flatMap(role => {
       const id = this.maintainerSessionId(handle, role)
       return id ? [`dsh:${id}`] : []
@@ -432,37 +398,29 @@ export class MemoryRuntime {
       throw new Error('请在已激活的会话中开启监督者。')
     }
     const { header } = agent.session
-    const { handle, space, settings } = this.getHandle(undefined, header.cwd)
+    const { handle } = this.getHandle()
     if (action !== 'start' && !handle.store.supervisorEnabled(sessionId)) {
       if (action === 'read' || action === 'draft') return emptyView()
       throw new Error('请先开启当前会话的监督者。')
     }
-    const isMaintainer = settings.spaces.some(s => {
-      const known = this.handles.get(s.id)
-      if (s.maintainerSessionId === sessionId) return true
-      if (known !== undefined && MAINTAINER_ROLES.some(role => this.maintainerSessionId(known, role) === sessionId)) return true
-      if (!header.cwd) return false
-      const cwd = normalizeComparePath(header.cwd)
-      const spacePaths = resolveSpacePaths(settings, s)
-      const maintainerRoot = normalizeComparePath(spacePaths.maintainerDir)
-      return cwd === normalizeComparePath(spacePaths.rootDir) || cwd === maintainerRoot || cwd.startsWith(`${maintainerRoot}/`)
-    })
+    const cwd = header.cwd ? normalizeComparePath(header.cwd) : ''
+    const maintainerRoot = normalizeComparePath(handle.paths.maintainerDir)
+    const isMaintainer = this.isMaintainerSessionId(sessionId) || cwd === normalizeComparePath(handle.paths.rootDir)
+      || cwd === maintainerRoot || cwd.startsWith(`${maintainerRoot}/`)
     if (isMaintainer || header.origin === 'subagent' || handle.store.isSessionExcluded(sessionId)) {
       throw new Error('不旁观维护会话、子会话或已排除的会话。')
     }
     const active = () => {
-      if (this.disposed || this.handles.get(space.id) !== handle) return false
+      if (this.disposed || this.handle !== handle) return false
       const config = this.getSettings()
-      const target = resolveSpaceForCwd(config, header.cwd)
-      return config.enabled && target.id === space.id
-        && resolveSpacePaths(config, target).rootDir === handle.paths.rootDir
+      return config.enabled && resolveMemoryPaths(config).rootDir === handle.paths.rootDir
         && !handle.store.isSessionExcluded(sessionId)
         && ctx.get('agents')?.get(sessionId as SessionId) === agent
     }
     const watcher = new Supervisor({
-      parent: agent, paths: handle.paths, store: handle.store, active, web: input.web,
+      parent: agent, paths: handle.paths, store: handle.store, active,
       host: createSupervisorHost(ctx, agent),
-      fork: (events, web) => new ObserverAgent(ctx, agent, active, events, web),
+      fork: events => new ObserverAgent(ctx, agent, active, events),
     })
     this.observers.set(sessionId, watcher)
     return watcher.act(input)
@@ -474,10 +432,9 @@ export class MemoryRuntime {
    */
   recall(
     cwd?: string,
-    spaceId?: string,
     options?: { recentLimit?: number; allRecent?: boolean; excludeSessionId?: string },
   ): RecallResult {
-    const { handle, space } = this.getHandle(spaceId, cwd)
+    const { handle, settings } = this.getHandle()
     const memory = readMemoryText(handle.paths)
     const excludeSourceKey = options?.excludeSessionId ? `dsh:${options.excludeSessionId}` : undefined
     const allRecent = options?.allRecent === true
@@ -491,11 +448,9 @@ export class MemoryRuntime {
         })
     const { libraryEntries, libraryFiles, libraryFileCount } = readLibraryIndex(handle.paths, hasCwd ? { cwd } : {})
     return {
-      space: space.id,
-      label: space.label,
       memory,
       tokens: estimateTokens(memory),
-      limit: space.memoryTokenLimit,
+      limit: settings.memoryTokenLimit,
       rootDir: handle.paths.rootDir,
       memoryFile: handle.paths.memoryFile,
       libraryDir: handle.paths.libraryDir,
@@ -508,13 +463,12 @@ export class MemoryRuntime {
   }
 
   /** Join a running import even during cooldown. A caller's deadline never cancels a shared import. */
-  async syncSpaceIfStale(
-    spaceId?: string,
-    options?: { cwd?: string; callerSessionId?: string; cooldownMs?: number; timeoutMs?: number; signal?: AbortSignal },
+  async syncIfStale(
+    options?: { callerSessionId?: string; cooldownMs?: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<boolean> {
     if (this.disposed || options?.signal?.aborted) return false
-    const { handle, space } = this.getHandle(spaceId, options?.cwd)
-    const running = this.inFlightSyncs.get(space.id)
+    const { handle } = this.getHandle()
+    const running = handle.inFlight
     const caller = options?.callerSessionId
     const last = handle.lastRecall
     if (!running && last && last.caller === caller
@@ -522,7 +476,7 @@ export class MemoryRuntime {
     const deadline = AbortSignal.timeout(options?.timeoutMs ?? DEFAULT_QUICK_SYNC_TIMEOUT_MS)
     const signal = options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline
     try {
-      const result = await raceWithAbort(running ?? this.syncSpace(space.id), signal)
+      const result = await raceWithAbort(running ?? this.sync(), signal)
       if (result.errors.length) return false
       handle.lastRecall = { caller, at: Date.now() }
       return true
@@ -535,17 +489,16 @@ export class MemoryRuntime {
   /** Refresh the recent window before reading it, within the foreground wait budget. */
   async recallFresh(options?: {
     cwd?: string
-    spaceId?: string
     recentLimit?: number
     excludeSessionId?: string
     signal?: AbortSignal
   }): Promise<RecallResult> {
-    await this.syncSpaceIfStale(options?.spaceId, {
+    await this.syncIfStale({
       ...options,
       ...(options?.excludeSessionId !== undefined ? { callerSessionId: options.excludeSessionId } : {}),
     })
     options?.signal?.throwIfAborted()
-    return this.recall(options?.cwd, options?.spaceId, {
+    return this.recall(options?.cwd, {
       ...(options?.recentLimit !== undefined ? { recentLimit: options.recentLimit } : {}),
       ...(options?.excludeSessionId !== undefined ? { excludeSessionId: options.excludeSessionId } : {}),
     })
@@ -555,17 +508,16 @@ export class MemoryRuntime {
   scheduleSessionSync(agent: Agent, debounceMs = 2_000): void {
     if (this.disposed) return
     const header = (agent as unknown as {
-      session?: { header?: { cwd?: unknown; origin?: unknown } }
+      session?: { header?: { origin?: unknown } }
     }).session?.header
     if (header?.origin === 'subagent') return
     const sessionId = String(agent.id)
-    const cwd = typeof header?.cwd === 'string' && header.cwd.length > 0 ? header.cwd : undefined
     const existing = this.sessionSyncTimers.get(sessionId)
     if (existing !== undefined) clearTimeout(existing)
     const t = setTimeout(() => {
       this.sessionSyncTimers.delete(sessionId)
       if (this.disposed) return
-      void this.syncDshSessionNow(sessionId, cwd).catch(() => {})
+      void this.syncDshSessionNow(sessionId).catch(() => {})
     }, Math.max(0, debounceMs))
     if (typeof (t as { unref?: () => void }).unref === 'function') {
       (t as { unref: () => void }).unref()
@@ -573,13 +525,11 @@ export class MemoryRuntime {
     this.sessionSyncTimers.set(sessionId, t)
   }
 
-  async syncDshSessionNow(sessionId: string, cwd?: string): Promise<boolean> {
+  async syncDshSessionNow(sessionId: string): Promise<boolean> {
     const sessionQuery = this.getSessionQuery()
     if (sessionQuery === undefined) return false
-    const { handle, space, settings } = this.getHandle(undefined, cwd)
-    const res = await syncSingleDshSession(sessionQuery, handle.store, sessionId as SessionId, {
-      spaceCwdMatcher: c => resolveSpaceForCwd(settings, c).id === space.id,
-    })
+    const { handle } = this.getHandle()
+    const res = await syncSingleDshSession(sessionQuery, handle.store, sessionId as SessionId)
     return res.ingested
   }
 
@@ -591,9 +541,9 @@ export class MemoryRuntime {
    * Waits briefly for incremental sync, without waking a maintainer or creating snapshots.
    */
   async deepRecall(options: DeepRecallOptions = {}): Promise<DeepRecallResult> {
-    if (!options.noSync) await this.syncSpaceIfStale(options.spaceId, options)
+    if (!options.noSync) await this.syncIfStale(options)
     options.signal?.throwIfAborted()
-    const { handle, space } = this.getHandle(options.spaceId, options.cwd)
+    const { handle } = this.getHandle()
 
     const result = executeLocalDeepRecall({
       ...(options.latest !== undefined ? { latest: options.latest } : {}),
@@ -603,8 +553,6 @@ export class MemoryRuntime {
       ...(options.until !== undefined ? { until: options.until } : {}),
       excludeSourceKeys: [...(options.excludeSourceKeys ?? []), ...(options.callerSessionId
         ? [`dsh:${options.callerSessionId}`, `dsh-supervisor:${options.callerSessionId}`] : [])],
-      spaceId: space.id,
-      spaceLabel: space.label,
       paths: handle.paths,
       store: handle.store,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
@@ -627,41 +575,33 @@ export class MemoryRuntime {
     }
   }
 
-  async syncSpace(spaceId?: string, signal?: AbortSignal): Promise<SpaceSyncSummary> {
-    const { handle, space, settings } = this.getHandle(spaceId)
-    const existing = this.inFlightSyncs.get(space.id)
-    if (existing !== undefined) {
-      if (signal === undefined) return existing
-      return raceWithAbort(existing, signal)
-    }
+  async sync(signal?: AbortSignal): Promise<SyncSummary> {
+    const { handle } = this.getHandle()
+    if (handle.inFlight) return signal ? raceWithAbort(handle.inFlight, signal) : handle.inFlight
 
     const sessionQuery = this.getSessionQuery()
-    const run = syncSpaceDialogues({
-      settings,
-      space,
-      spaceDir: handle.paths.rootDir,
+    const run = syncDialogues({
+      rootDir: handle.paths.rootDir,
       store: handle.store,
       ...(sessionQuery !== undefined ? { sessionQuery } : {}),
       ...(signal !== undefined ? { signal } : {}),
     }).finally(() => {
-      if (this.inFlightSyncs.get(space.id) === run) {
-        this.inFlightSyncs.delete(space.id)
-      }
+      if (handle.inFlight === run) delete handle.inFlight
     })
-    this.inFlightSyncs.set(space.id, run)
+    handle.inFlight = run
     return run
   }
 
-  lastExam(spaceId: string) {
-    const value = this.getHandle(spaceId).handle.store.getKv('exam:last')
+  lastExam() {
+    const value = this.getHandle().handle.store.getKv('exam:last')
     if (!value?.startsWith('{')) return '还没有完成的作品盲测。'
     return showExam(JSON.parse(value) as ExamReport)
   }
 
   /** Keep just the latest dispatched result per role, including scheduled runs. */
-  private async runMaintainer(handle: SpaceHandle, role: MaintainerRole, input: Parameters<MaintainerDriver['runTurn']>[0], syncedCount?: number) {
+  private async runMaintainer(handle: MemoryHandle, role: MaintainerRole, input: Parameters<MaintainerDriver['runTurn']>[0], syncedCount?: number) {
     const save = (result: Partial<RunSummary>) => {
-      if (this.handles.get(handle.id) !== handle) return
+      if (this.handle !== handle) return
       try {
         handle.store.setKv(`lastRun:${role}`, JSON.stringify({ at: Date.now(), syncedCount, ...result }))
       } catch (err) {
@@ -678,17 +618,26 @@ export class MemoryRuntime {
     }
   }
 
+  private isAutoMaintenanceDue(handle: MemoryHandle, role: MaintainerRole, settings: MemorySettings, now = Date.now()): boolean {
+    const last = role === 'memory'
+      ? Math.max(handle.lastAutoMaintainAt, Number(handle.store.getKv(KV_LAST_AUTO_MAINTAIN_AT)) || 0)
+      : (Number(handle.store.getKv(KV_LAST_AUTO_STUDY_AT)) || 0)
+    if (settings.maintainSchedule === 'times') {
+      const baseline = Math.max(last, this.scheduleUpdatedAt, Number(handle.store.getKv(KV_SCHEDULE_UPDATED_AT)) || 0)
+      return dueScheduledSlot(now, settings.maintainTimes, baseline) !== null
+    }
+    return now - last >= settings.maintainIntervalMinutes * 60_000
+  }
+
   /** Memory maintenance can advance only the reviewed prefix of dialogues eligible at dispatch. */
-  async maintainSpace(
-    spaceId?: string,
-    options?: { manual?: boolean; signal?: AbortSignal; synced?: SpaceSyncSummary },
-  ): Promise<{ space: string; ran: boolean; sessionId?: string; reply?: string; sync: SpaceSyncSummary }> {
-    const { handle, space, settings } = this.getHandle(spaceId)
-    const sync = options?.synced ?? await this.syncSpace(space.id, options?.signal)
+  async maintain(
+    options?: { manual?: boolean; signal?: AbortSignal; synced?: SyncSummary },
+  ): Promise<{ ran: boolean; sessionId?: string; reply?: string; sync: SyncSummary }> {
+    const { handle, settings } = this.getHandle()
+    const sync = options?.synced ?? await this.sync(options?.signal)
     const manual = options?.manual === true
-    if (!manual) {
-      const last = Math.max(handle.lastAutoMaintainAt, Number(handle.store.getKv(KV_LAST_AUTO_MAINTAIN_AT)) || 0)
-      if (Date.now() - last < settings.maintainIntervalMinutes * 60_000) return { space: space.id, ran: false, sync }
+    if (!manual && !this.isAutoMaintenanceDue(handle, 'memory', settings)) {
+      return { ran: false, sync }
     }
 
     const allUnreviewed = handle.store.listDialogues({ onlyUnreviewed: true, limit: 200 })
@@ -698,7 +647,7 @@ export class MemoryRuntime {
     const idleCutoff = Date.now() - settings.idleThresholdMinutes * 60_000
     const eligible = allUnreviewed.filter(d => !maintainerKeys.has(d.sourceKey) && (manual || d.updatedAt <= idleCutoff))
     if (!manual && eligible.length === 0) {
-      return { space: space.id, ran: false, sync }
+      return { ran: false, sync }
     }
 
     const now = Date.now()
@@ -714,7 +663,7 @@ export class MemoryRuntime {
     const prompt = buildMemoryWakePrompt({
       unreviewed: eligible,
       currentTokens: estimateTokens(currentMemory),
-      tokenLimit: space.memoryTokenLimit,
+      tokenLimit: settings.memoryTokenLimit,
       manual,
       hasPendingGuideUpstream: fs.existsSync(handle.paths.memoryAgentsUpstreamFile),
     })
@@ -727,11 +676,11 @@ export class MemoryRuntime {
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     }, sync.totalIngested)
     if (res.skipped === true) {
-      return { space: space.id, ran: false, sync }
+      return { ran: false, sync }
     }
     handle.lastAutoMaintainAt = Date.now()
     handle.store.setKv(KV_LAST_AUTO_MAINTAIN_AT, String(handle.lastAutoMaintainAt))
-    return { space: space.id, ran: true, sessionId: res.sessionId, reply: res.reply, sync }
+    return { ran: true, sessionId: res.sessionId, reply: res.reply, sync }
   }
 
   /**
@@ -739,15 +688,13 @@ export class MemoryRuntime {
    * `observer_cases.reviewed_at`, the QUESTIONS.md rotation and `research_changes`; it never consumes
    * `dialogues.reviewed_at`. Background wakes only research; supervisor/ is settled face to face.
    */
-  async studySpace(
-    spaceId?: string,
+  async study(
     options?: { manual?: boolean; signal?: AbortSignal; topic?: string; exam?: { parent: Agent; domain?: string } },
-  ): Promise<{ space: string; ran: boolean; sessionId?: string; reply?: string }> {
-    const { handle, space, settings } = this.getHandle(spaceId)
+  ): Promise<{ ran: boolean; sessionId?: string; reply?: string }> {
+    const { handle, settings } = this.getHandle()
     const manual = options?.manual === true
-    if (!manual) {
-      const lastTry = Number(handle.store.getKv(KV_LAST_AUTO_STUDY_AT) ?? 0) || 0
-      if (Date.now() - lastTry < settings.maintainIntervalMinutes * 60_000) return { space: space.id, ran: false }
+    if (!manual && !this.isAutoMaintenanceDue(handle, 'supervisor', settings)) {
+      return { ran: false }
     }
     let report = ''
     let display = ''
@@ -763,7 +710,7 @@ export class MemoryRuntime {
       manual, topic: options?.topic, exclude: this.maintainerSourceKeys(handle),
     })
     const material = report + research.text
-    if (!manual && !material.trim()) return { space: space.id, ran: false }
+    if (!manual && !material.trim()) return { ran: false }
     // Persist the attempt up front so an empty or failed reply never re-wakes on every sync tick.
     if (!manual) handle.store.setKv(KV_LAST_AUTO_STUDY_AT, String(Date.now()))
     const prompt = buildSupervisorWakePrompt({
@@ -777,28 +724,28 @@ export class MemoryRuntime {
       ...(manual ? {} : { skipIfQueued: true }),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     })
-    if (res.skipped === true) return { space: space.id, ran: false }
-    if (res.reply.trim() && !options?.signal?.aborted && this.handles.get(space.id) === handle) research.acknowledge()
-    return { space: space.id, ran: true, sessionId: res.sessionId, reply: display + res.reply }
+    if (res.skipped === true) return { ran: false }
+    if (res.reply.trim() && !options?.signal?.aborted && this.handle === handle) research.acknowledge()
+    return { ran: true, sessionId: res.sessionId, reply: display + res.reply }
   }
 
-  saveMemoryManual(spaceId: string, content: string): { tokens: number; limit: number; bytes: number } {
-    return this.saveBrief(spaceId, 'memory', content)
+  saveMemoryManual(content: string): { tokens: number; limit: number; bytes: number } {
+    return this.saveBrief('memory', content)
   }
 
-  rollbackSnapshot(spaceId: string, snapshotId: number): { restoredId: number; files: readonly string[] } {
-    return this.editFiles(spaceId, handle => {
+  rollbackSnapshot(snapshotId: number): { restoredId: number; files: readonly string[] } {
+    return this.editFiles(handle => {
       const snap = handle.store.loadSnapshot(snapshotId)
-      if (snap === undefined) throw new Error(`Snapshot #${snapshotId} not found in space "${spaceId}"`)
-      handle.store.saveSnapshot(`before: rollback to #${snapshotId}`, captureSpaceSnapshotFiles(handle.paths))
-      restoreSpaceSnapshotFiles(handle.paths, snap.files, snap.complete)
+      if (snap === undefined) throw new Error(`Snapshot #${snapshotId} not found`)
+      handle.store.saveSnapshot(`before: rollback to #${snapshotId}`, captureSnapshotFiles(handle.paths))
+      restoreSnapshotFiles(handle.paths, snap.files, snap.complete)
       return { restoredId: snapshotId, files: snap.meta.files }
     })
   }
 
   /** Reset one maintainer's session (or both). memory/, supervisor/, archive/ and the dialogue store are untouched. */
-  async resetMaintainerSession(spaceId: string, role?: MaintainerRole): Promise<void> {
-    const { handle } = this.getHandle(spaceId)
+  async resetMaintainerSession(role?: MaintainerRole): Promise<void> {
+    const { handle } = this.getHandle()
     for (const r of role ? [role] : MAINTAINER_ROLES) {
       const driver = handle.drivers[r]
       if (driver !== undefined) await driver.resetSession()
@@ -808,48 +755,44 @@ export class MemoryRuntime {
     if (!role) handle.store.setKv('maintainer_session_id', '')
   }
 
-  async rebuildSpace(spaceId?: string): Promise<{
-    space: string
+  async rebuild(): Promise<{
     snapshotId: number
     dialoguesReset: number
     observationsReset: number
   }> {
-    const { handle, space } = this.getHandle(spaceId)
-    const snap = handle.store.saveSnapshot('before: rebuild from scratch', captureSpaceSnapshotFiles(handle.paths))
-    await this.resetMaintainerSession(space.id)
-    rebuildSpaceFiles(handle.paths, {
+    const { handle, settings } = this.getHandle()
+    const snap = handle.store.saveSnapshot('before: rebuild from scratch', captureSnapshotFiles(handle.paths))
+    await this.resetMaintainerSession()
+    rebuildMemoryFiles(handle.paths, {
       store: handle.store,
       guides: buildMaintainerGuides({
-        spaceId: space.id,
-        spaceLabel: space.label,
         paths: handle.paths,
-        tokenLimit: space.memoryTokenLimit,
+        tokenLimit: settings.memoryTokenLimit,
       }),
     })
     const counts = handle.store.resetAllReviewed()
     handle.lastAutoMaintainAt = 0
     return {
-      space: space.id,
       snapshotId: snap.id,
       dialoguesReset: counts.dialoguesReset,
       observationsReset: counts.observationsReset,
     }
   }
 
-  setSourceEnabled(spaceId: string, name: string, enabled: boolean): boolean {
-    const { handle } = this.getHandle(spaceId)
+  setSourceEnabled(name: string, enabled: boolean): boolean {
+    const { handle } = this.getHandle()
     return handle.store.setSourceEnabled(name, enabled)
   }
 
-  removeSource(spaceId: string, name: string): boolean {
-    const { handle } = this.getHandle(spaceId)
+  removeSource(name: string): boolean {
+    const { handle } = this.getHandle()
     return handle.store.removeSource(name)
   }
 
-  /** Reuse an open store, but never create or migrate a space just to browse it. */
-  private withDialogueStore<T>(spaceId: string, read: (store?: MemorySqliteStore) => T): T {
-    const { dbFile } = this.documentSpace(spaceId).paths
-    const existing = this.handles.get(spaceId)?.store
+  /** Reuse the open store, but never create or migrate a database just to browse it. */
+  private withDialogueStore<T>(read: (store?: MemorySqliteStore) => T): T {
+    const { dbFile } = resolveMemoryPaths(this.getSettings())
+    const existing = this.handle?.store
     if (existing?.dbPath === dbFile) return read(existing)
     if (!fs.existsSync(dbFile)) return read()
     const store = new MemorySqliteStore(dbFile, { readOnly: true })
@@ -860,7 +803,7 @@ export class MemoryRuntime {
     }
   }
 
-  private dialogueHits(store: MemorySqliteStore | undefined, options: DialogueListOptions): DialogueSearchHit[] {
+  private dialogueHits(store: MemorySqliteStore | undefined, options: ListDialoguesInput): DialogueSearchHit[] {
     return store?.searchDialogues(options.query ?? '', {
       ...(options.harness ? { harness: options.harness } : {}),
       ...(options.model ? { model: options.model, exactModel: true } : {}),
@@ -871,12 +814,12 @@ export class MemoryRuntime {
   }
 
   /** Keep the original array result and avoid a facet scan for direct runtime callers. */
-  listDialogues(spaceId: string, options: DialogueListOptions = {}): DialogueSearchHit[] {
-    return this.withDialogueStore(spaceId, store => this.dialogueHits(store, options))
+  listDialogues(options: ListDialoguesInput = {}): DialogueSearchHit[] {
+    return this.withDialogueStore(store => this.dialogueHits(store, options))
   }
 
-  listDialoguePage(spaceId: string, options: DialogueListOptions = {}) {
-    return this.withDialogueStore(spaceId, store => {
+  listDialoguePage(options: ListDialoguesInput = {}) {
+    return this.withDialogueStore(store => {
       const limit = Math.max(1, Math.min(options.limit ?? 50, 200))
       const hits = this.dialogueHits(store, { ...options, limit: limit + 1 })
       return {
@@ -887,10 +830,10 @@ export class MemoryRuntime {
     })
   }
 
-  readDialogue(spaceId: string, sourceKey: string, options: Pick<ReadDialogueInput, 'offset' | 'limit'> = {}) {
-    return this.withDialogueStore(spaceId, store => {
+  readDialogue(sourceKey: string, options: Pick<ReadDialogueInput, 'offset' | 'limit'> = {}) {
+    return this.withDialogueStore(store => {
       const doc = store?.getDialogue(sourceKey)
-      if (!store || !doc) throw new Error(`Dialogue "${sourceKey}" not found in space "${spaceId}"`)
+      if (!store || !doc) throw new Error(`Dialogue "${sourceKey}" not found`)
       const { turns, ...dialogue } = doc
       const offset = Math.max(0, options.offset ?? 0)
       const limit = Math.max(1, Math.min(options.limit ?? 50, 200))
@@ -904,11 +847,11 @@ export class MemoryRuntime {
     })
   }
 
-  exportDialogue(spaceId: string, sourceKey: string): ExportDialogueResult {
-    const { handle, space, settings } = this.getHandle(spaceId)
+  exportDialogue(sourceKey: string): ExportDialogueResult {
+    const { handle, settings } = this.getHandle()
     const dlg = handle.store.getDialogue(sourceKey)
     if (dlg === undefined) {
-      throw new Error(`Dialogue "${sourceKey}" not found in space "${space.id}"`)
+      throw new Error(`Dialogue "${sourceKey}" not found`)
     }
     const text = formatPureDialogueText({
       title: dlg.title,
@@ -921,7 +864,6 @@ export class MemoryRuntime {
     const baseName = `${dlg.harness}-${dlg.title.slice(0, 32)}-${dateStamp}`
     const filePath = writeExportCacheFile(handle.paths, baseName, text, settings.maxExportCacheBytes)
     return {
-      space: space.id,
       sourceKey: dlg.sourceKey,
       title: dlg.title,
       turnCount: dlg.turnCount,
@@ -930,8 +872,8 @@ export class MemoryRuntime {
     }
   }
 
-  async exportLiveDshSession(sessionId: string, cwd?: string): Promise<ExportDialogueResult> {
-    const { handle, space, settings } = this.getHandle(undefined, cwd)
+  async exportLiveDshSession(sessionId: string): Promise<ExportDialogueResult> {
+    const { handle, settings } = this.getHandle()
     const sessionQuery = this.getSessionQuery()
     if (sessionQuery === undefined) {
       throw new Error('DSH sessionQuery service is unavailable')
@@ -955,7 +897,6 @@ export class MemoryRuntime {
     const baseName = `${(doc.title ?? doc.sessionId).slice(0, 40)}-对话原文-${dateStamp}`
     const filePath = writeExportCacheFile(handle.paths, baseName, text, settings.maxExportCacheBytes)
     return {
-      space: space.id,
       sourceKey: doc.sourceKey,
       title: doc.title ?? doc.sessionId,
       turnCount: doc.turns.length,
@@ -964,8 +905,8 @@ export class MemoryRuntime {
     }
   }
 
-  getSpaceStatus(spaceId?: string, cwd?: string): MemorySpaceStatus {
-    const { handle, space } = this.getHandle(spaceId, cwd)
+  getStatus(): MemoryStatus {
+    const { handle, settings } = this.getHandle()
     const memory = readMemoryText(handle.paths)
     const stats = handle.store.stats()
     const maintainerSessionId = this.maintainerSessionId(handle, 'memory')
@@ -974,16 +915,14 @@ export class MemoryRuntime {
     const lastMemoryRun = lastRun(handle.store, 'memory')
     const lastSupervisorRun = lastRun(handle.store, 'supervisor')
     return {
-      id: space.id,
-      label: space.label,
       dir: handle.paths.rootDir,
       memoryPath: handle.paths.memoryFile,
       libraryDir: handle.paths.libraryDir,
       archiveDir: handle.paths.archiveDir,
       memoryTokens: estimateTokens(memory),
-      memoryTokenLimit: space.memoryTokenLimit,
-      memoryWakeModel: space.memoryWakeModel ?? 'session',
-      supervisorWakeModel: space.supervisorWakeModel ?? 'session',
+      memoryTokenLimit: settings.memoryTokenLimit,
+      memoryWakeModel: settings.memoryWakeModel ?? 'session',
+      supervisorWakeModel: settings.supervisorWakeModel ?? 'session',
       memoryBytes: Buffer.byteLength(memory, 'utf8'),
       dialogueCount: stats.dialogueCount,
       nativeCount: stats.nativeCount,
@@ -1006,28 +945,15 @@ export class MemoryRuntime {
     }
   }
 
-  listSpacesStatus(): MemorySpaceStatus[] {
-    const settings = this.getSettings()
-    return settings.spaces.map(s => this.getSpaceStatus(s.id))
-  }
-
   /** Ensure both maintainer directories and their mergeable AGENTS.md exist, and register both in DSH's sidebar. */
   async ensureWorkspacesRegistered(): Promise<void> {
-    const settings = this.getSettings()
-    for (const space of settings.spaces) {
-      const { handle } = this.getHandle(space.id)
-      ensureSpaceLayout(handle.paths, {
-        store: handle.store,
-        guides: buildMaintainerGuides({
-          spaceId: space.id,
-          spaceLabel: space.label,
-          paths: handle.paths,
-          tokenLimit: space.memoryTokenLimit,
-        }),
-      })
-      for (const role of MAINTAINER_ROLES) {
-        await ensureSpaceWorkspaceRegistered(this.getWorkspaceCtx(), maintainerLayout(handle.paths, role).dir, maintainerWorkspaceLabel(space.label, role))
-      }
+    const { handle, settings } = this.getHandle()
+    ensureMemoryLayout(handle.paths, {
+      store: handle.store,
+      guides: buildMaintainerGuides({ paths: handle.paths, tokenLimit: settings.memoryTokenLimit }),
+    })
+    for (const role of MAINTAINER_ROLES) {
+      await ensureMaintainerWorkspaceRegistered(this.getWorkspaceCtx(), maintainerLayout(handle.paths, role).dir, maintainerWorkspaceLabel(role))
     }
   }
 
@@ -1046,20 +972,18 @@ export class MemoryRuntime {
       : ''
 
     const settings = this.getSettings()
-    for (const space of settings.spaces) {
-      const paths = resolveSpacePaths(settings, space)
-      const existingHandle = this.handles.get(space.id)
-      for (const role of MAINTAINER_ROLES) {
-        const matchedByCwd = agentCwd.length > 0 && agentCwd === normalizeComparePath(maintainerLayout(paths, role).dir)
-        const savedId = (role === 'memory' ? space.maintainerSessionId : undefined)
-          || existingHandle?.store.getKv(maintainerSessionKey(role))
-          || undefined
-        if (!matchedByCwd && savedId !== agentId) continue
-        const { handle } = this.getHandle(space.id)
-        this.getDriver(handle, role).adoptAgent?.(agent)
-        void this.syncSpace(space.id).catch(() => {})
-        return true
-      }
+    const paths = resolveMemoryPaths(settings)
+    const existingHandle = this.handle?.paths.rootDir === paths.rootDir ? this.handle : undefined
+    for (const role of MAINTAINER_ROLES) {
+      const matchedByCwd = agentCwd.length > 0 && agentCwd === normalizeComparePath(maintainerLayout(paths, role).dir)
+      const savedId = (role === 'memory' ? settings.maintainerSessionId : undefined)
+        || existingHandle?.store.getKv(maintainerSessionKey(role))
+        || undefined
+      if (!matchedByCwd && savedId !== agentId) continue
+      const { handle } = this.getHandle()
+      this.getDriver(handle, role).adoptAgent?.(agent)
+      void this.sync().catch(() => {})
+      return true
     }
     return false
   }
@@ -1073,34 +997,54 @@ export class MemoryRuntime {
       if (!settings.enabled) return
       this.schedulerBusy = true
       try {
-        for (const space of settings.spaces) {
-          if (this.disposed) break
-          const synced = await this.syncSpace(space.id).catch(() => undefined)
-          if (!settings.autoMaintain || !synced || this.disposed) continue
-          const { handle } = this.getHandle(space.id)
-          // Never auto-wake an uninitialized blank memory space before the user starts it.
-          const initialized = readMemoryText(handle.paths).trim().length > 0
-            || handle.store.listSources().length > 0
-            || handle.store.getKv(KV_MEMORY_INITIALIZED) === '1'
-          if (!initialized) continue
-          if (Object.values(handle.drivers).some(d => d.isRunning())) continue
-          await this.maintainSpace(space.id, { manual: false, synced }).catch(error => {
-            this.ctx?.logger?.warn(`dsh-memory [${space.id}] 后台记忆维护失败：${String(error)}`)
-          })
-          if (this.disposed) break
-          // At most one study a day unless the supervisor produced new comparisons to look at.
-          await this.studySpace(space.id, { manual: false }).catch(error => {
-            this.ctx?.logger?.warn(`dsh-memory [${space.id}] 后台监督研究失败：${String(error)}`)
-          })
+        const now = Date.now()
+        const syncIntervalMs = Math.max(60_000, settings.syncIntervalMinutes * 60_000)
+        const syncDue = settings.maintainSchedule !== 'times'
+          || this.lastScheduledSyncAt === 0
+          || now - this.lastScheduledSyncAt >= syncIntervalMs
+        if (syncDue) this.lastScheduledSyncAt = now
+        if (!syncDue) {
+          if (!settings.autoMaintain) return
+          const dbExists = this.handle !== undefined || fs.existsSync(resolveMemoryPaths(settings).dbFile)
+          if (!dbExists) return
+          const { handle } = this.getHandle()
+          if (!this.isAutoMaintenanceDue(handle, 'memory', settings, now) && !this.isAutoMaintenanceDue(handle, 'supervisor', settings, now)) {
+            return
+          }
         }
+        const synced = await this.sync().catch(() => undefined)
+        if (!settings.autoMaintain || !synced || this.disposed) return
+        const { handle } = this.getHandle()
+        // Never auto-wake an uninitialized empty library before the user starts it.
+        const initialized = readMemoryText(handle.paths).trim().length > 0
+          || handle.store.listSources().length > 0
+          || handle.store.getKv(KV_MEMORY_INITIALIZED) === '1'
+        if (!initialized) return
+        if (Object.values(handle.drivers).some(d => d.isRunning())) return
+        await this.maintain({ manual: false, synced }).catch(error => {
+          this.ctx?.logger?.warn(`dsh-memory 后台记忆维护失败：${String(error)}`)
+        })
+        if (this.disposed) return
+        // At most one study a day unless the supervisor produced new comparisons to look at.
+        await this.study({ manual: false }).catch(error => {
+          this.ctx?.logger?.warn(`dsh-memory 后台监督研究失败：${String(error)}`)
+        })
       } finally {
         this.schedulerBusy = false
       }
     }
 
-    const intervalMs = Math.max(60_000, this.getSettings().syncIntervalMinutes * 60_000)
+    let initial: MemorySettings = MEMORY_SETTINGS_DEFAULTS
+    try {
+      initial = this.getSettings()
+    } catch (error) {
+      this.ctx?.logger?.warn(`dsh-memory 读取配置失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    const syncMs = Math.max(60_000, initial.syncIntervalMinutes * 60_000)
+    // Check once a minute when scheduled by clock times so missed windows never depend on syncIntervalMinutes.
+    const intervalMs = initial.autoMaintain && initial.maintainSchedule === 'times' ? 60_000 : syncMs
     this.timer = setInterval(() => {
-      void tick()
+      void tick().catch(error => this.ctx?.logger?.warn(`dsh-memory 调度失败：${String(error)}`))
     }, intervalMs)
     if (typeof (this.timer as { unref?: () => void }).unref === 'function') {
       (this.timer as { unref: () => void }).unref()
@@ -1119,19 +1063,15 @@ export class MemoryRuntime {
     const stopping = [...this.observers.values()].map(w => w.stop())
     this.observers.clear()
     await Promise.allSettled(stopping)
-    if (this.timer !== undefined) {
-      clearInterval(this.timer)
-      this.timer = undefined
-    }
+    this.stopScheduler()
     for (const t of this.sessionSyncTimers.values()) clearTimeout(t)
     this.sessionSyncTimers.clear()
-    const entries = [...this.handles.values()]
-    this.handles.clear()
-    for (const h of entries) {
-      for (const driver of Object.values(h.drivers)) {
-        try { await driver.dispose() } catch {}
-      }
-      try { h.store.close() } catch {}
+    const handle = this.handle
+    this.handle = undefined
+    if (handle) {
+      await Promise.allSettled(Object.values(handle.drivers).map(driver => driver.dispose()))
+      if (handle.inFlight) await handle.inFlight.catch(() => {})
+      handle.store.close()
     }
   }
 }

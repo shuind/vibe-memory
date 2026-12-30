@@ -1,130 +1,94 @@
 /** Configuration schema and defaults for @shuind/dsh-memory. */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type { MemorySettings, MemorySpaceConfig } from './types.ts'
+import type { MemoryInjectMode, MemorySettings } from './types.ts'
 import { wakeModelSchema, type WakeModel } from './remote-schema.ts'
+import {
+  DEFAULT_MAINTAIN_SCHEDULE,
+  DEFAULT_MAINTAIN_TIMES,
+  normalizeMaintainSchedule,
+  normalizeMaintainTimes,
+  type MaintainScheduleMode,
+} from './schedule.ts'
 
 export const MEMORY_SETTINGS_NAMESPACE = 'dsh-memory' as const
 
-export const DEFAULT_SPACE_CONFIG: MemorySpaceConfig = {
-  id: 'default',
-  label: '默认',
-  workspacePrefixes: [],
-  memoryTokenLimit: 300,
-}
-
 export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
   enabled: true,
-  rootDir: '',
-  defaultSpace: 'default',
+  memoryTokenLimit: 300,
   autoMaintain: true,
+  injectMode: 'off',
   syncIntervalMinutes: 5,
   idleThresholdMinutes: 20,
   maintainIntervalMinutes: 720,
+  maintainSchedule: DEFAULT_MAINTAIN_SCHEDULE,
+  maintainTimes: [...DEFAULT_MAINTAIN_TIMES],
   maxExportCacheBytes: 20 * 1024 * 1024,
-  spaces: [DEFAULT_SPACE_CONFIG],
 }
 
 const wakeModelSetting = z.union([z.const('session'), z.const('default'), z.object({
   provider: z.string().required(), model: z.string().required(), reasoningEffort: z.string(),
 })]) as z<WakeModel>
 
-export const MEMORY_SPACE_SCHEMA: z<MemorySpaceConfig> = z.object({
-  id: z.string().default('default'),
-  label: z.string().default('默认'),
-  path: z.string().default(''),
-  workspacePrefixes: z.array(z.string()).default([]),
-  memoryTokenLimit: z.number().min(100).max(16000).default(300),
-  maintainerSessionId: z.string().default(''),
-  maintainerPreset: z.string().default(''),
-  maintainerProvider: z.string().default(''),
-  maintainerModel: z.string().default(''),
-  maintainerEffort: z.string().default(''),
+const fields = {
+  enabled: z.boolean().default(true),
+  dir: z.string(),
+  memoryTokenLimit: z.number().min(100).max(16000).default(MEMORY_SETTINGS_DEFAULTS.memoryTokenLimit),
+  maintainerSessionId: z.string(),
+  maintainerPreset: z.string(),
+  maintainerProvider: z.string(),
+  maintainerModel: z.string(),
+  maintainerEffort: z.string(),
   memoryWakeModel: wakeModelSetting,
   supervisorWakeModel: wakeModelSetting,
-})
-
-export const MEMORY_SETTINGS_SCHEMA: z<MemorySettings> = z.object({
-  enabled: z.boolean().default(true),
-  rootDir: z.string().default(''),
-  defaultSpace: z.string().default('default'),
   autoMaintain: z.boolean().default(true),
+  injectMode: z.union([z.const('off'), z.const('index')]).default('off') as z<MemoryInjectMode>,
   syncIntervalMinutes: z.number().min(1).max(1440).default(5),
   idleThresholdMinutes: z.number().min(1).max(1440).default(20),
   maintainIntervalMinutes: z.number().min(5).max(10080).default(MEMORY_SETTINGS_DEFAULTS.maintainIntervalMinutes),
+  maintainSchedule: z.union([z.const('interval'), z.const('times')]).default(DEFAULT_MAINTAIN_SCHEDULE) as z<MaintainScheduleMode>,
+  maintainTimes: z.array(z.string()).default([...DEFAULT_MAINTAIN_TIMES]),
   maxExportCacheBytes: z.number().min(1024 * 1024).max(512 * 1024 * 1024).default(20 * 1024 * 1024),
-  spaces: z.array(MEMORY_SPACE_SCHEMA).default([DEFAULT_SPACE_CONFIG]),
-})
+}
 
-export function normalizeMemorySettings(raw?: unknown): MemorySettings {
-  const obj = (raw !== null && typeof raw === 'object' ? raw : {}) as Partial<MemorySettings>
-  const merged = {
-    ...MEMORY_SETTINGS_DEFAULTS,
-    ...obj,
+export const MEMORY_SETTINGS_SCHEMA: z<MemorySettings> = z.object(fields)
+
+/** Reject an unrecognized config rather than silently opening a different library. */
+export function assertMemoryConfig(raw: unknown): asserts raw is Partial<MemorySettings> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Vibe Memory 配置必须是一个 JSON 对象。')
   }
-  const rawSpaces = Array.isArray(merged.spaces) && merged.spaces.length > 0
-    ? merged.spaces
-    : [DEFAULT_SPACE_CONFIG]
-  const seen = new Set<string>()
-  const spaces: MemorySpaceConfig[] = []
-  for (const item of rawSpaces) {
-    const id = sanitizeSpaceId(item?.id)
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    spaces.push({
-      id,
-      label: typeof item?.label === 'string' && item.label.trim().length > 0 ? item.label.trim() : id,
-      ...(typeof item?.path === 'string' && item.path.trim().length > 0 ? { path: item.path.trim() } : {}),
-      workspacePrefixes: Array.isArray(item?.workspacePrefixes)
-        ? (item.workspacePrefixes as unknown[])
-            .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-            .map(p => p.trim())
-        : [],
-      memoryTokenLimit: clampInt(item?.memoryTokenLimit, 100, 16000, 300),
-      ...(item?.memoryWakeModel !== undefined ? { memoryWakeModel: wakeModelSchema.parse(item.memoryWakeModel) } : {}),
-      ...(item?.supervisorWakeModel !== undefined ? { supervisorWakeModel: wakeModelSchema.parse(item.supervisorWakeModel) } : {}),
-      ...(typeof item?.maintainerSessionId === 'string' && item.maintainerSessionId.trim().length > 0
-        ? { maintainerSessionId: item.maintainerSessionId.trim() }
-        : {}),
-      ...(typeof item?.maintainerPreset === 'string' && item.maintainerPreset.trim().length > 0
-        ? { maintainerPreset: item.maintainerPreset.trim() }
-        : {}),
-      ...(typeof item?.maintainerProvider === 'string' && item.maintainerProvider.trim().length > 0
-        ? { maintainerProvider: item.maintainerProvider.trim() }
-        : {}),
-      ...(typeof item?.maintainerModel === 'string' && item.maintainerModel.trim().length > 0
-        ? { maintainerModel: item.maintainerModel.trim() }
-        : {}),
-      ...(typeof item?.maintainerEffort === 'string' && item.maintainerEffort.trim().length > 0
-        ? { maintainerEffort: item.maintainerEffort.trim() }
-        : {}),
-    })
+  for (const key of Object.keys(raw)) {
+    if (!Object.hasOwn(fields, key)) throw new Error(`Vibe Memory 配置中存在未知字段：${key}`)
   }
-  if (spaces.length === 0) spaces.push(DEFAULT_SPACE_CONFIG)
-  const defaultSpace = spaces.some(s => s.id === merged.defaultSpace)
-    ? merged.defaultSpace
-    : spaces[0]!.id
-  return {
-    enabled: typeof merged.enabled === 'boolean' ? merged.enabled : true,
-    rootDir: typeof merged.rootDir === 'string' ? merged.rootDir.trim() : '',
-    defaultSpace,
-    autoMaintain: typeof merged.autoMaintain === 'boolean' ? merged.autoMaintain : true,
-    syncIntervalMinutes: clampInt(merged.syncIntervalMinutes, 1, 1440, 5),
-    idleThresholdMinutes: clampInt(merged.idleThresholdMinutes, 1, 1440, 20),
-    maintainIntervalMinutes: clampInt(merged.maintainIntervalMinutes, 5, 10080, MEMORY_SETTINGS_DEFAULTS.maintainIntervalMinutes),
-    maxExportCacheBytes: clampInt(merged.maxExportCacheBytes, 1024 * 1024, 512 * 1024 * 1024, 20 * 1024 * 1024),
-    spaces,
+  if ('dir' in raw && raw.dir !== undefined && (typeof raw.dir !== 'string' || !raw.dir.trim())) {
+    throw new Error('Vibe Memory 配置中的 dir 必须为非空目录路径，使用默认目录请省略该字段。')
   }
 }
 
-export function sanitizeSpaceId(raw: unknown): string {
-  if (typeof raw !== 'string') return ''
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48)
+export function normalizeMemorySettings(raw?: unknown): MemorySettings {
+  const merged = raw ?? {}
+  assertMemoryConfig(merged)
+  const result: MemorySettings = {
+    enabled: typeof merged.enabled === 'boolean' ? merged.enabled : true,
+    memoryTokenLimit: clampInt(merged.memoryTokenLimit, 100, 16000, MEMORY_SETTINGS_DEFAULTS.memoryTokenLimit),
+    autoMaintain: typeof merged.autoMaintain === 'boolean' ? merged.autoMaintain : true,
+    injectMode: merged.injectMode === 'index' ? 'index' : 'off',
+    syncIntervalMinutes: clampInt(merged.syncIntervalMinutes, 1, 1440, 5),
+    idleThresholdMinutes: clampInt(merged.idleThresholdMinutes, 1, 1440, 20),
+    maintainIntervalMinutes: clampInt(merged.maintainIntervalMinutes, 5, 10080, MEMORY_SETTINGS_DEFAULTS.maintainIntervalMinutes),
+    maintainSchedule: normalizeMaintainSchedule(merged.maintainSchedule),
+    maintainTimes: normalizeMaintainTimes(merged.maintainTimes),
+    maxExportCacheBytes: clampInt(merged.maxExportCacheBytes, 1024 * 1024, 512 * 1024 * 1024, 20 * 1024 * 1024),
+  }
+  for (const key of ['dir', 'maintainerSessionId', 'maintainerPreset', 'maintainerProvider', 'maintainerModel', 'maintainerEffort'] as const) {
+    const value = merged[key]
+    if (typeof value === 'string' && value.trim()) result[key] = value.trim()
+  }
+  for (const key of ['memoryWakeModel', 'supervisorWakeModel'] as const) {
+    if (merged[key] !== undefined) result[key] = wakeModelSchema.parse(merged[key])
+  }
+  return result
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {

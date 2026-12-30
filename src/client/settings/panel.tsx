@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText, unwrap, type MemoryTabProps, type Overview, type SpaceStatus, type UpdateSettingsInput } from '../api.ts'
+import { errorText, unwrap, type MemoryTabProps, type Overview, type UpdateSettingsInput } from '../api.ts'
 import { formatter, type Translate } from '../locales.ts'
 import { styles } from '../styles.ts'
-import { fmtBytes, type PageProps } from './shared.tsx'
+import type { PageProps } from './shared.tsx'
 import { Maintenance } from './maintenance.tsx'
 import { Workbench, MEMORY_PATH } from './workbench.tsx'
 import { Dialogues } from './dialogues.tsx'
@@ -11,10 +11,6 @@ import { Sources } from './sources.tsx'
 const tabs = ['tabMaintenance', 'tabWorkbench', 'tabLibrary', 'tabSources'] as const
 type Tab = typeof tabs[number]
 type Toast = { kind: 'info' | 'error'; text: string }
-
-function defaultSpace(overview?: Overview) {
-  return overview?.spaces.find(s => s.id === (overview.settings.defaultSpace ?? 'default')) ?? overview?.spaces[0]
-}
 
 function useOverview(bridge: MemoryTabProps['bridge'], poll = false) {
   const [overview, setOverview] = useState<Overview>()
@@ -45,7 +41,12 @@ function useOverview(bridge: MemoryTabProps['bridge'], poll = false) {
 }
 
 function Background({ settings, t }: { settings: Overview['settings']; t: Translate }) {
-  return <span className="dsh-mem-pill dsh-mem-inline">
+  const detail = !settings.enabled || !settings.autoMaintain
+    ? undefined
+    : settings.maintainSchedule === 'times'
+      ? `${t('scheduleModeTimes')} · ${(settings.maintainTimes ?? ['03:00']).join(', ')}`
+      : `${t('maintainInterval')} · ${settings.maintainIntervalMinutes}`
+  return <span className="dsh-mem-pill dsh-mem-inline" title={detail}>
     <span className="dsh-mem-dot" data-state={settings.enabled && settings.autoMaintain ? 'ok' : 'idle'} />
     {t(!settings.enabled ? 'pausedBackground' : settings.autoMaintain ? 'autoOn' : 'autoOff')}
   </span>
@@ -53,16 +54,15 @@ function Background({ settings, t }: { settings: Overview['settings']; t: Transl
 
 export function MemoryBundleCard({ bridge, t }: MemoryTabProps) {
   const { overview, refresh, error } = useOverview(bridge)
-  const space = defaultSpace(overview)
   return <section className="dsh-mem-root">
     <style>{styles}</style>
     <div className="dsh-mem-row">
       <div className="dsh-mem-inline">
-        {overview && space ? <>
-          <strong title={space.dir}>{space.label}</strong>
-          <span className="dsh-mem-pill">{formatter(t)('summaryCount', { n: space.dialogueCount })}</span>
+        {overview ? <>
+          <strong title={overview.status.dir}>{t('memoryLibrary')}</strong>
+          <span className="dsh-mem-pill">{formatter(t)('summaryCount', { n: overview.status.dialogueCount })}</span>
           <Background settings={overview.settings} t={t} />
-        </> : t(overview ? 'noSpace' : error ? 'bundleSummary' : 'loading')}
+        </> : t(error ? 'bundleSummary' : 'loading')}
       </div>
       <button type="button" className="dsh-mem-btn" onClick={() => void refresh()}>{t('refresh')}</button>
     </div>
@@ -70,49 +70,25 @@ export function MemoryBundleCard({ bridge, t }: MemoryTabProps) {
   </section>
 }
 
-function Header({ page, spaces, select, tab, go, dirty, sync }: {
-  page: PageProps; spaces: SpaceStatus[]; select: (id: string) => void; tab: Tab
-  go: (tab: Tab) => void; dirty: boolean; sync: () => void
+function Topbar({ page, tab, dirty, sync, go }: {
+  page: PageProps; tab: Tab; dirty: boolean; sync: () => void; go: (next: Tab) => void
 }) {
-  const { t, tf, space, settings, busy, copyText } = page
-  return <header className="dsh-mem-head">
-    <div className="dsh-mem-row">
-      <label className="dsh-mem-inline dsh-mem-title">{t('spaceLabel')}
-        <select className="dsh-mem-select" value={space.id} aria-label={t('spaceLabel')} onChange={e => select(e.target.value)}>
-          {spaces.map(s => <option key={s.id} value={s.id}>{s.label === s.id ? s.id : `${s.label} (${s.id})`}</option>)}
-        </select>
-      </label>
-      <div className="dsh-mem-dirline" style={{ flex: '1 1 160px' }} title={space.dir}>
-        <span className="dsh-mem-mono">{space.dir}</span>
-        <button type="button" className="dsh-mem-btn dsh-mem-btn-ghost" onClick={() => void copyText(space.dir)}>{t('copyPath')}</button>
-      </div>
-      <button type="button" className="dsh-mem-btn" disabled={busy('sync')} onClick={sync}>{t(busy('sync') ? 'loading' : 'syncNow')}</button>
-    </div>
-    <div className="dsh-mem-inline">
-      <span className="dsh-mem-pill">{t(settings.enabled ? 'syncOn' : 'syncOff')}</span>
-      <span className="dsh-mem-pill">{tf('summaryCount', { n: space.dialogueCount })}</span>
-      <span className="dsh-mem-pill" data-tone={space.unreviewedCount ? 'warn' : undefined} title={t('metricUnreviewedHint')}>{tf('pendingCount', { n: space.unreviewedCount })}</span>
-      <span className="dsh-mem-pill" title={t('metricPicksHint')}>{tf('leadsCount', { n: space.pendingPicksCount })}</span>
-      <Background settings={settings} t={t} />
-      <span className="dsh-mem-faint" title={`DB ${fmtBytes(space.dbBytes)}`}>zstd {fmtBytes(space.totalCompressedBytes)}</span>
-    </div>
-    <nav className="dsh-mem-seg dsh-mem-nav" aria-label={t('spaceNav')}>
+  const { t, status, busy } = page
+  return <header className="dsh-mem-topbar">
+    <nav className="dsh-mem-nav" aria-label={t('memoryNav')}>
       {tabs.map(key => <button type="button" key={key} aria-pressed={tab === key} onClick={() => go(key)}>
-        {t(key)}{key === 'tabLibrary' && <span>{space.dialogueCount}</span>}
+        {t(key)}{key === 'tabLibrary' && <span className="dsh-mem-pill">{status.dialogueCount}</span>}
         {key === 'tabWorkbench' && dirty && <span className="dsh-mem-modified" title={t('unsaved')} />}
       </button>)}
     </nav>
+    <button type="button" className="dsh-mem-btn" disabled={busy('sync')} onClick={sync}>{t(busy('sync') ? 'loading' : 'syncNow')}</button>
   </header>
 }
 
 export function MemorySettingsTab({ bridge, t, openSession }: MemoryTabProps) {
   const { overview, refresh, error } = useOverview(bridge, true)
-  const [selectedId, select] = useState<string>()
-  const space = overview?.spaces.find(s => s.id === selectedId) ?? defaultSpace(overview)
-  const currentSpace = useRef(space?.id)
-  currentSpace.current = space?.id
-  const taskKey = (action: string) => JSON.stringify([space?.id, action])
   const [tab, setTab] = useState<Tab>('tabMaintenance')
+  const [unreadVisit, setUnreadVisit] = useState(0)
   const [file, setFile] = useState(MEMORY_PATH)
   const [dirty, setDirty] = useState(false)
   const [discard, setDiscard] = useState<() => void>()
@@ -128,18 +104,24 @@ export function MemorySettingsTab({ bridge, t, openSession }: MemoryTabProps) {
     return () => clearTimeout(timer)
   }, [toast])
   function notify(text: string, kind: Toast['kind'] = 'info') {
-    if (currentSpace.current === space?.id) setToast({ text, kind })
+    setToast({ text, kind })
   }
   function leave(action: () => void) {
-    if (pending.has(taskKey('saveBrief'))) return
+    if (pendingRef.current.has('saveBrief')) return
     if (dirty) setDiscard(() => action)
     else action()
   }
   function go(next: Tab) {
-    if (tab !== next) leave(() => setTab(next))
+    if (tab !== next) leave(() => { setUnreadVisit(0); setTab(next) })
   }
-  async function run(name: string, action: () => Promise<void>) {
-    const key = taskKey(name)
+  function showUnread() {
+    // Re-entering from an open reader must clear its filters, page and history too.
+    leave(() => { setUnreadVisit(n => n + 1); setTab('tabLibrary') })
+  }
+  function openFile(path: string) {
+    leave(() => { setFile(path); setTab('tabWorkbench') })
+  }
+  async function run(key: string, action: () => Promise<void>) {
     if (pendingRef.current.has(key)) return
     pendingRef.current.add(key)
     setPending(new Set(pendingRef.current))
@@ -160,9 +142,9 @@ export function MemorySettingsTab({ bridge, t, openSession }: MemoryTabProps) {
     catch { notify(t('copyProblem'), 'error') }
   }
   const tf = formatter(t)
-  const page: PageProps | undefined = overview && space ? {
-    bridge, t, tf, space, settings: overview.settings, run, notify, refresh, update, copyText,
-    busy: key => key === 'settings' ? saving > 0 : pending.has(taskKey(key)),
+  const page: PageProps | undefined = overview ? {
+    ...overview, bridge, t, tf, run, notify, refresh, update, copyText,
+    busy: key => key === 'settings' ? saving > 0 : pending.has(key),
     ...(openSession && { openSession }),
   } : undefined
   return <section className="dsh-mem-root">
@@ -177,13 +159,11 @@ export function MemorySettingsTab({ bridge, t, openSession }: MemoryTabProps) {
       )}
     {error && <div role="alert" className="dsh-mem-inline dsh-mem-error-text">{error}
       <button type="button" className="dsh-mem-btn" onClick={() => void refresh()}>{t('retry')}</button></div>}
-    {!page || !overview || !space ? !error && t(overview ? 'noSpace' : 'loading') : <>
-      <Header page={page} spaces={overview.spaces} tab={tab} dirty={dirty} go={go}
-        select={id => leave(() => { setFile(MEMORY_PATH); select(id); setToast(undefined) })}
+    {!page ? !error && t('loading') : <>
+      <Topbar page={page} tab={tab} dirty={dirty} go={go}
         sync={() => void run('sync', async () => {
-          const result = unwrap(await bridge.api().syncSpace({ spaceId: space.id }))
+          const result = unwrap(await bridge.api().sync())
           await refresh()
-          if (currentSpace.current !== space.id) return
           bump(n => n + 1)
           if (result.ok) notify(t('synced'))
           else notify(tf('syncIssues', { error: result.errors?.join(' · ') || t('sourceFailure') }), 'error')
@@ -195,10 +175,10 @@ export function MemorySettingsTab({ bridge, t, openSession }: MemoryTabProps) {
           <button type="button" className="dsh-mem-btn" data-confirm="true" onClick={() => { setDirty(false); discard(); setDiscard(undefined) }}>{t('discard')}</button>
         </div>
       </div>}
-      <div className="dsh-mem-page" key={space.id} inert={!!discard}>
-        {tab === 'tabMaintenance' && <Maintenance {...page} openFile={path => { setFile(path); go('tabWorkbench') }} />}
+      <div className="dsh-mem-page" inert={!!discard}>
+        {tab === 'tabMaintenance' && <Maintenance {...page} openFile={openFile} showUnread={showUnread} />}
         {tab === 'tabWorkbench' && <Workbench {...page} file={file} setDirty={setDirty} leave={leave} select={setFile} />}
-        {tab === 'tabLibrary' && <Dialogues {...page} revision={revision} />}
+        {tab === 'tabLibrary' && <Dialogues key={unreadVisit} {...page} revision={revision} initialUnread={unreadVisit > 0} />}
         {tab === 'tabSources' && <Sources {...page} />}
       </div>
     </>}

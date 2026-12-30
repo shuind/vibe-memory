@@ -54,9 +54,7 @@ export const runSummarySchema = z.object({
 })
 export type RunSummary = z.infer<typeof runSummarySchema>
 
-export const spaceStatusSchema = z.object({
-  id: z.string(),
-  label: z.string(),
+export const memoryStatusSchema = z.object({
   dir: z.string(),
   memoryPath: z.string(),
   libraryDir: z.string(),
@@ -86,28 +84,35 @@ export const spaceStatusSchema = z.object({
   snapshots: z.array(snapshotRecordSchema),
 })
 
+export const maintainScheduleSchema = z.enum(['interval', 'times'])
+export const maintainTimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+export const memoryInjectModeSchema = z.enum(['off', 'index'])
+
 export const memorySettingsViewSchema = z.object({
-  defaultSpace: z.string().optional(),
   enabled: z.boolean(),
   autoMaintain: z.boolean(),
+  injectMode: memoryInjectModeSchema.optional(),
   syncIntervalMinutes: z.number(),
   maintainIntervalMinutes: z.number(),
+  maintainSchedule: maintainScheduleSchema.optional(),
+  maintainTimes: z.array(maintainTimeSchema).optional(),
   idleThresholdMinutes: z.number(),
 })
 
 export const overviewSchema = z.object({
   settings: memorySettingsViewSchema,
-  spaces: z.array(spaceStatusSchema),
+  status: memoryStatusSchema,
 })
 
-export const updateSettingsInputSchema = z.object({
+export const updateSettingsInputSchema = z.strictObject({
   enabled: z.boolean().optional(),
   autoMaintain: z.boolean().optional(),
+  injectMode: memoryInjectModeSchema.optional(),
   syncIntervalMinutes: z.number().int().min(1).max(1440).optional(),
   maintainIntervalMinutes: z.number().int().min(5).max(10080).optional(),
+  maintainSchedule: maintainScheduleSchema.optional(),
+  maintainTimes: z.array(maintainTimeSchema).min(1).max(6).optional(),
   idleThresholdMinutes: z.number().int().min(1).max(1440).optional(),
-  /** Target space for the index budget and maintainer model choices. */
-  spaceId: z.string().min(1).max(64).optional(),
   memoryTokenLimit: z.number().int().min(100).max(16000).optional(),
   memoryWakeModel: wakeModelSchema.optional(),
   supervisorWakeModel: wakeModelSchema.optional(),
@@ -116,13 +121,11 @@ export const updateSettingsInputSchema = z.object({
 export const briefTargetSchema = z.enum(['memory', 'supervisor'])
 export const maintainerRoleSchema = z.enum(['memory', 'supervisor'])
 
-export const readBriefInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const readBriefInputSchema = z.strictObject({
   target: briefTargetSchema,
 })
 
 export const readBriefOutputSchema = z.object({
-  space: z.string(),
   target: briefTargetSchema,
   content: z.string(),
   tokens: z.number(),
@@ -151,49 +154,38 @@ export function documentScope(path: string): MemoryDocument['scope'] | undefined
 }
 
 export const listDocumentsOutputSchema = z.object({ items: z.array(memoryDocumentSchema) })
-export const readDocumentInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const readDocumentInputSchema = z.strictObject({
   path: z.string().refine(path => documentScope(path) !== undefined),
-}).strict()
+})
 export const readDocumentOutputSchema = z.object({ path: z.string(), content: z.string() })
 
-export const saveBriefInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const saveBriefInputSchema = z.strictObject({
   target: briefTargetSchema,
   content: z.string().max(500_000),
   expectedContent: z.string().max(524_288).optional(),
 })
 
-export const studyInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const studyInputSchema = z.strictObject({
   topic: z.string().max(500).optional(),
 })
 
 export const studyOutputSchema = z.object({
-  space: z.string(),
   ran: z.boolean(),
   sessionId: z.string().optional(),
   reply: z.string().optional(),
 })
 
-export const resetSessionInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const resetSessionInputSchema = z.strictObject({
   role: maintainerRoleSchema.optional(),
 })
 
-export const spaceIdInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
-})
-
 export const memoryReadOutputSchema = z.object({
-  space: z.string(),
   memory: z.string(),
   tokens: z.number(),
   limit: z.number(),
 })
 
-export const memorySaveInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const memorySaveInputSchema = z.strictObject({
   content: z.string().max(500_000),
 })
 
@@ -204,15 +196,13 @@ export const memorySaveOutputSchema = z.object({
 })
 
 export const maintainOutputSchema = z.object({
-  space: z.string(),
   ran: z.boolean(),
   sessionId: z.string().optional(),
   reply: z.string().optional(),
   syncedCount: z.number(),
 })
 
-export const rollbackInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const rollbackInputSchema = z.strictObject({
   snapshotId: z.number().int().positive(),
 })
 
@@ -221,14 +211,12 @@ export const rollbackOutputSchema = z.object({
   files: z.array(z.string()),
 })
 
-export const toggleSourceInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const toggleSourceInputSchema = z.strictObject({
   name: z.string().min(1).max(128),
   enabled: z.boolean(),
 })
 
-export const removeSourceInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const removeSourceInputSchema = z.strictObject({
   name: z.string().min(1).max(128),
 })
 
@@ -236,14 +224,14 @@ export const okOutputSchema = z.object({
   ok: z.boolean(),
 })
 
-export const syncSpaceOutputSchema = okOutputSchema.extend({ errors: z.array(z.string()).optional() })
+export const syncOutputSchema = okOutputSchema.extend({ errors: z.array(z.string()).optional() })
 
 const dialoguePagination = {
   offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(200).optional(),
 }
 
-export const listDialoguesInputSchema = spaceIdInputSchema.extend({
+export const listDialoguesInputSchema = z.strictObject({
   harness: z.string().optional(),
   model: z.string().optional(),
   unreviewedOnly: z.boolean().optional(),
@@ -288,8 +276,7 @@ export type DialogueHit = z.infer<typeof dialogueHitSchema>
 export type ListDialoguesInput = z.infer<typeof listDialoguesInputSchema>
 export type ListDialoguesOutput = z.infer<typeof listDialoguesOutputSchema>
 
-export const exportDialogueInputSchema = z.object({
-  spaceId: z.string().min(1).max(64),
+export const exportDialogueInputSchema = z.strictObject({
   sourceKey: z.string().min(1).max(512),
 })
 
@@ -339,7 +326,6 @@ export type ReadDialogueInput = z.infer<typeof readDialogueInputSchema>
 export type ReadDialogueOutput = z.infer<typeof readDialogueOutputSchema>
 
 export const exportDialogueOutputSchema = z.object({
-  space: z.string(),
   sourceKey: z.string(),
   title: z.string(),
   turnCount: z.number(),
@@ -349,13 +335,12 @@ export const exportDialogueOutputSchema = z.object({
 
 export const SUPERVISOR_TEXT_LIMIT = 4000
 
-export const supervisorInputSchema = z.object({
+export const supervisorInputSchema = z.strictObject({
   sessionId: z.string().min(1).max(512),
-  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'web', 'tab', 'draft', 'send', 'clear', 'resume']),
+  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'tab', 'draft', 'send', 'clear', 'resume']),
   drafting: z.boolean().optional(),
   suggestionAt: z.number().int().positive().optional(),
   auto: z.boolean().optional(),
-  web: z.boolean().optional(),
   text: z.string().max(SUPERVISOR_TEXT_LIMIT).optional(),
 })
 
@@ -372,7 +357,6 @@ export const supervisorViewSchema = z.object({
   sent: z.number().int().nonnegative(),
   replying: z.boolean(),
   canAsk: z.boolean(),
-  web: z.boolean(),
   research: z.string(),
   activity: z.string(),
   observation: z.string(),
@@ -419,14 +403,14 @@ export function buildMemoryRemoteDescriptors(): readonly InvocationDescriptor[] 
     descriptor('modelCatalog', undefined, z.unknown(), modelCatalogSchema),
     descriptor('modelEfforts', 'input', modelRouteSchema, modelEffortsSchema),
     descriptor('updateSettings', 'input', updateSettingsInputSchema, overviewSchema),
-    descriptor('readMemory', 'input', spaceIdInputSchema, memoryReadOutputSchema),
+    descriptor('readMemory', undefined, z.unknown(), memoryReadOutputSchema),
     descriptor('saveMemory', 'input', memorySaveInputSchema, memorySaveOutputSchema),
     descriptor('readBrief', 'input', readBriefInputSchema, readBriefOutputSchema),
     descriptor('saveBrief', 'input', saveBriefInputSchema, memorySaveOutputSchema),
-    descriptor('listDocuments', 'input', spaceIdInputSchema, listDocumentsOutputSchema),
+    descriptor('listDocuments', undefined, z.unknown(), listDocumentsOutputSchema),
     descriptor('readDocument', 'input', readDocumentInputSchema, readDocumentOutputSchema),
-    descriptor('syncSpace', 'input', spaceIdInputSchema, syncSpaceOutputSchema),
-    descriptor('maintainNow', 'input', spaceIdInputSchema, maintainOutputSchema),
+    descriptor('sync', undefined, z.unknown(), syncOutputSchema),
+    descriptor('maintainNow', undefined, z.unknown(), maintainOutputSchema),
     descriptor('studyNow', 'input', studyInputSchema, studyOutputSchema),
     descriptor('resetSession', 'input', resetSessionInputSchema, okOutputSchema),
     descriptor('rollback', 'input', rollbackInputSchema, rollbackOutputSchema),

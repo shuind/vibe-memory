@@ -14,6 +14,7 @@ import type { MemorySettings } from '../contracts/types.ts'
 import { mergeWithSharedConfig } from '../storage/shared-config.ts'
 import { registerMemoryCommand } from '../runtime/commands.ts'
 import { registerForegroundMemoryTools } from '../runtime/foreground-tools.ts'
+import { registerMemoryContextInjection } from '../runtime/memory-context.ts'
 import { MemoryRuntime } from '../runtime/manager.ts'
 import { DshMemoryRemote } from '../runtime/remote.ts'
 import type { SessionQueryLike } from '../sync/dsh-dialogue.ts'
@@ -89,6 +90,8 @@ export function apply(ctx: Context): void {
 
     injectOpt.call(ctx, ['commands'], subCtx => registerMemoryCommand(subCtx, runtime))
 
+    injectOpt.call(ctx, ['systemPrompt'], subCtx => registerMemoryContextInjection(subCtx, runtime))
+
     injectOpt.call(ctx, ['workspaceRegistry'], subCtx => {
       workspaceCtx = subCtx
       void runtime.ensureWorkspacesRegistered().catch(() => {})
@@ -144,9 +147,10 @@ export function apply(ctx: Context): void {
   } else {
     // Direct test/minimal-host fallback when ctx.inject is absent.
     const disposeCommand = registerMemoryCommand(ctx, runtime)
+    const disposeContext = registerMemoryContextInjection(ctx, runtime)
     void runtime.ensureWorkspacesRegistered().catch(() => {})
     const effectFallback = (ctx as unknown as { effect?: (fn: () => () => void | Promise<void>, label?: string) => void }).effect
-    effectFallback?.(() => () => { disposeCommand() }, 'dsh-memory: fallback command')
+    effectFallback?.(() => () => { disposeContext(); disposeCommand() }, 'dsh-memory: fallback command')
   }
 
   runtime.startScheduler()

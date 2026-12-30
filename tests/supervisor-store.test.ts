@@ -19,7 +19,7 @@ import { buildSupervisorWakePrompt } from '../src/agent/prompt.ts'
 import { prepareResearch } from '../src/agent/research.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { executeLocalDeepRecall, formatLocalDeepRecall } from '../src/storage/deep-recall.ts'
-import { captureSpaceSnapshotFiles, ensureSpaceLayout, resolveSpacePaths, restoreSpaceSnapshotFiles } from '../src/storage/space-fs.ts'
+import { captureSnapshotFiles, ensureMemoryLayout, resolveMemoryPaths, restoreSnapshotFiles } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 import { projectDshEventsToDialogue, SUPERVISOR_SOURCE } from '../src/sync/dsh-dialogue.ts'
 
@@ -32,9 +32,9 @@ const user = { kind: 'user', text: '  先把两版原件摆在一起\n再判断�
 
 function fixture(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-supervisor-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const paths = resolveSpacePaths(settings, settings.spaces[0]!)
-  ensureSpaceLayout(paths)
+  const settings = normalizeMemorySettings({ dir: rootDir })
+  const paths = resolveMemoryPaths(settings)
+  ensureMemoryLayout(paths)
   const handles: { close(): void }[] = []
   const open = (readOnly = false) => {
     const store = new MemorySqliteStore(paths.dbFile, { readOnly })
@@ -60,11 +60,11 @@ test('complete rollback restores both maintainers, large and binary files; legac
   const bytes = Buffer.from([0, 255, 254, 253])
   writeFileSync(notes, 'memory notes'); writeFileSync(other, 'supervisor notes')
   writeFileSync(large, contents); writeFileSync(binary, bytes); writeFileSync(paths.memoryFile, 'brief')
-  const snap = store.saveSnapshot('full', captureSpaceSnapshotFiles(paths))
+  const snap = store.saveSnapshot('full', captureSnapshotFiles(paths))
   const full = open(true).loadSnapshot(snap.id)!
   assert.equal(full.complete, true)
   writeFileSync(extra, 'new'); writeFileSync(notes, 'overwritten'); writeFileSync(large, 'changed')
-  restoreSpaceSnapshotFiles(paths, full.files, full.complete)
+  restoreSnapshotFiles(paths, full.files, full.complete)
   assert.equal(readFileSync(notes, 'utf8'), 'memory notes')
   assert.equal(readFileSync(other, 'utf8'), 'supervisor notes')
   assert.equal(readFileSync(large, 'utf8'), contents)
@@ -79,12 +79,12 @@ test('complete rollback restores both maintainers, large and binary files; legac
   assert.throws(() => store.loadSnapshot(snap.id), /incomplete/)
   const partial = store.loadSnapshot(Number(result.lastInsertRowid))!
   assert.equal(partial.complete, false)
-  restoreSpaceSnapshotFiles(paths, partial.files, partial.complete)
+  restoreSnapshotFiles(paths, partial.files, partial.complete)
   assert.equal(readFileSync(paths.questionsFile, 'utf8'), 'old')
   assert.equal(readFileSync(join(paths.memoryDir, 'item.md'), 'utf8'), 'migrated')
   assert.equal(readFileSync(paths.memoryFile, 'utf8'), 'brief')
   assert.equal(readFileSync(large, 'utf8'), contents)
-  assert.throws(() => restoreSpaceSnapshotFiles(paths, { 'memory/../.meta/other': '' }, true), /Invalid/)
+  assert.throws(() => restoreSnapshotFiles(paths, { 'memory/../.meta/other': '' }, true), /Invalid/)
   assert.equal(readFileSync(notes, 'utf8'), 'memory notes')
 })
 
@@ -167,7 +167,7 @@ test('deeprecall gets only human side input; DSH lookup, re-sync, relay attribut
   assert.deepEqual(store.listRecentWindow().map(d => d.sourceKey), [mainKey])
   assert.deepEqual(store.observerCases(), [])
   assert.equal(store.getKv('exam:last'), undefined)
-  const input = { store: open(true), paths, spaceId: 'default', spaceLabel: 'default' }
+  const input = { store: open(true), paths }
   const hits = (query: string) => executeLocalDeepRecall({ ...input, query }).dialogueHits
   assert.equal(hits('两版原件')[0]?.sourceKey, key)
   assert.equal(hits('两版原件')[0]?.sessionId, id)

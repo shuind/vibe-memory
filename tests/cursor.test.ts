@@ -9,7 +9,7 @@ import { prepareResearch } from '../src/agent/research.ts'
 import { runCli } from '../src/cli/index.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import type { DialogueTurn } from '../src/contracts/types.ts'
-import { resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 
 const key = 'dsh:example'
@@ -20,8 +20,8 @@ const turns: DialogueTurn[] = [
 
 function fixture(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-cursor-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+  const settings = normalizeMemorySettings({ dir: rootDir })
+  const paths = resolveMemoryPaths(settings)
   const handles: Array<{ close(): void }> = []
   const open = (readOnly = false) => {
     const store = new MemorySqliteStore(paths.dbFile, { readOnly })

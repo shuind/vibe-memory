@@ -165,8 +165,7 @@ export function SupervisorPanel(props: SupervisorProps) {
 
 function SessionPanel(props: SupervisorProps) {
   const { t, run } = props
-  const { view, failure, pending, sending, auto, web, status, key } = useStatus(props)
-  const [startWeb, setStartWeb] = useState(false)
+  const { view, failure, pending, sending, auto, status, key } = useStatus(props)
   const [confirm, setConfirm] = useState(false)
   const body = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
@@ -188,16 +187,13 @@ function SessionPanel(props: SupervisorProps) {
         <span title={t('autoHint')}><Switch checked={auto} label={t('auto')}
           onChange={auto => void run('auto', { auto })} /></span>
         <small className="sv-pill">{t('sent')} {view.sent}</small>
-        <span className="sv-spacer" />
-        <span title={t('svWebHint')}><Switch checked={web ?? view.web} label={t('web')}
-          onChange={web => void run('web', { web })} /></span>
       </div>
       <div className="sv-row sv-toolbar">
         <strong>{t('timeline')}</strong>
         <span className="sv-spacer" />
         <button type="button" onClick={() => void run('refresh')}>{t('checkNow')}</button>
         <button type="button" aria-expanded={confirm} onClick={() => setConfirm(!confirm)}>{t('clearLog')}</button>
-        <button type="button" className="sv-stop" onClick={() => { setConfirm(false); setStartWeb(false); void run('stop') }}>{t('stop')}</button>
+        <button type="button" className="sv-stop" onClick={() => { setConfirm(false); void run('stop') }}>{t('stop')}</button>
       </div>
       {confirm && <div className="sv-row sv-alert" role="alert">
         {t('confirmClear')}
@@ -213,9 +209,8 @@ function SessionPanel(props: SupervisorProps) {
       {view && !view.enabled && <div className="sv-intro">
         <div className="sv-row"><strong>{t('supervisor')}</strong><small className="sv-pill">{t('scope')}</small></div>
         <ul><li>{t('terms')}</li><li>{t('svTools')}</li><li>{t('svRecords')}</li></ul>
-        <Switch checked={startWeb} label={t('web')} disabled={pending === 'start'} onChange={setStartWeb} />
         <button type="button" className="sv-primary" disabled={pending === 'start'}
-          onClick={() => void run('start', { web: startWeb })}>{t('start')}</button>
+          onClick={() => void run('start')}>{t('start')}</button>
       </div>}
       {view?.enabled && <div role="log" aria-label={t('timeline')}>
         {!timeline.length && !sending && <small>{view.busy ? status : t('waiting')}</small>}
@@ -265,7 +260,7 @@ const launcherStyles = `
 .dsh-mem-sv-launch { display: inline-flex; align-items: center; gap: 5px; padding: 5px 7px; font: inherit; font-size: 12px; line-height: 18px; border-radius: 8px; border: 0; cursor: pointer; color: var(--dsw-alias-label-secondary); background: transparent; white-space: nowrap; }
 .dsh-mem-sv-launch:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .dsh-mem-sv-launch[data-enabled=true] { color: var(--dsw-alias-state-success-primary); }
-.dsh-mem-sv-launch:is([data-status=decision],[data-status=paused]) { color: var(--dsw-alias-state-warning-primary, #b87400); background: color-mix(in srgb, currentColor 11%, transparent); font-weight: 600; }
+.dsh-mem-sv-launch:is([data-status=decision],[data-status=paused]) { color: var(--dsw-alias-state-warn-primary, #b87400); background: color-mix(in srgb, currentColor 11%, transparent); font-weight: 600; }
 .dsh-mem-sv-launch[data-status=failed] { color: var(--dsw-alias-state-error-primary); }
 @container (max-width: 430px) {
   .dsh-mem-sv-launch:not([data-status=decision]) span { display: none; }
@@ -276,7 +271,7 @@ const launcherStyles = `
 const styles = `
 .dsh-mem-sv {
   --sv-good: var(--dsw-alias-state-success-primary, #16835c);
-  --sv-warn: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #b87400));
+  --sv-warn: var(--dsw-alias-state-warn-primary, #b87400);
   --sv-bad: var(--dsw-alias-state-error-primary, #cc3f45);
   --sv-muted: var(--dsw-alias-label-secondary);
   display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; container-type: inline-size;

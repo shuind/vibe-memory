@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { foldQuotedUserText, quoteLabel } from '../storage/dialogue-provenance.ts'
-import { walkLibraryFiles, type SpacePaths } from '../storage/space-fs.ts'
+import { walkLibraryFiles, type MemoryPaths } from '../storage/space-fs.ts'
 import { SUPERVISOR_HARNESS, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { imitationMaterial, replyEvidence } from './prompt.ts'
 
@@ -10,7 +10,7 @@ const LAST_STUDY = 'research_last_study'
 const DAY = 86_400_000
 
 /** Working hypotheses are deliberately not indexed by recall or mixed with the brief. */
-function topics(paths: SpacePaths) {
+function topics(paths: MemoryPaths) {
   const candidates = [paths.questionsFile, path.join(paths.maintainerDir, 'QUESTIONS.md'), path.join(paths.rootDir, 'QUESTIONS.md')]
   const file = candidates.find(f => fs.existsSync(f))
   if (file === undefined) return []
@@ -25,7 +25,7 @@ function topics(paths: SpacePaths) {
 }
 
 /** Last change of each non-empty supervisor document, so comparisons can be read against the version they tested. */
-function supervisorVersions(paths: SpacePaths) {
+function supervisorVersions(paths: MemoryPaths) {
   const out: Array<{ path: string; modifiedAt: number }> = []
   for (const rel of walkLibraryFiles(paths.supervisorDir)) {
     if (!/\.(md|markdown|txt)$/i.test(rel)) continue
@@ -38,7 +38,7 @@ function supervisorVersions(paths: SpacePaths) {
   return out
 }
 
-export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, options: {
+export function prepareResearch(paths: MemoryPaths, store: MemorySqliteStore, options: {
   manual: boolean; topic?: string | undefined; exclude?: readonly string[] | undefined
 }) {
   const startedAt = Date.now()

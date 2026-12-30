@@ -1,8 +1,8 @@
 /**
  * Session-backed maintainer drivers.
  *
- * Each maintainer IS a real persisted DSH Session: the memory maintainer runs in `<space>/maintainer/memory`
- * and the supervisor maintainer in `<space>/maintainer/supervisor`, each loading only its own AGENTS.md.
+ * Each maintainer IS a real persisted DSH Session: the memory maintainer runs in `<root>/maintainer/memory`
+ * and the supervisor maintainer in `<root>/maintainer/supervisor`, each loading only its own AGENTS.md.
  * Background wakes and the sidebar chat are the same session, with the full host tool set, so the user can
  * open it any time, read what it did and keep talking. Any other harness opened in the same directory is an
  * equally valid maintainer.
@@ -20,17 +20,17 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
-import type { MemorySpaceConfig } from '../contracts/types.ts'
-import type { MaintainerRole, SpacePaths } from '../storage/space-fs.ts'
-import { captureSpaceSnapshotFiles, ensureSpaceLayout, maintainerLayout } from '../storage/space-fs.ts'
+import type { MemorySettings } from '../contracts/types.ts'
+import type { MaintainerRole, MemoryPaths } from '../storage/space-fs.ts'
+import { captureSnapshotFiles, ensureMemoryLayout, maintainerLayout } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 import { buildMaintainerTools, scopeSupervisorStudy } from './maintainer-tools.ts'
 import { buildMaintainerGuides, WAKE_HEADS } from './prompt.ts'
 
 export const maintainerSessionKey = (role: MaintainerRole): string => `maintainer_session_id:${role}`
-export const maintainerWorkspaceLabel = (spaceLabel: string, role: MaintainerRole): string =>
-  `${spaceLabel} (${role === 'supervisor' ? '监督维护' : '记忆维护'})`
+export const maintainerWorkspaceLabel = (role: MaintainerRole): string =>
+  role === 'supervisor' ? '监督维护' : '记忆维护'
 
 export interface MaintainerTurnRequest {
   readonly prompt: string
@@ -49,7 +49,6 @@ export interface MaintainerTurnResponse {
 }
 
 export interface MaintainerDriver {
-  readonly spaceId: string
   readonly role?: MaintainerRole
   getSessionId(): string | undefined
   isRunning(): boolean
@@ -60,7 +59,7 @@ export interface MaintainerDriver {
 }
 
 /** SQLite releases the file lock on crash. No heartbeat or stale PID cleanup, and normal dialogue sync stays writable. */
-export function acquireWorkerLock(paths: SpacePaths): DatabaseSync | undefined {
+export function acquireWorkerLock(paths: MemoryPaths): DatabaseSync | undefined {
   fs.mkdirSync(paths.metaDir, { recursive: true })
   const db = new DatabaseSync(path.join(paths.metaDir, 'maintain.lock'))
   try {
@@ -75,11 +74,10 @@ export function acquireWorkerLock(paths: SpacePaths): DatabaseSync | undefined {
 
 /** Driver backed by a real persisted DSH Session (`ctx.agents.create` / `resume`). */
 export class DshSessionMaintainer implements MaintainerDriver {
-  readonly spaceId: string
   readonly role: MaintainerRole
   private readonly ctx: Context
-  private readonly getSpace: () => MemorySpaceConfig
-  private readonly paths: SpacePaths
+  private readonly getSettings: () => MemorySettings
+  private readonly paths: MemoryPaths
   private readonly store: MemorySqliteStore
   private readonly syncNow: ((signal?: AbortSignal) => Promise<unknown>) | undefined
   private handle: AgentHandle | undefined
@@ -89,18 +87,17 @@ export class DshSessionMaintainer implements MaintainerDriver {
   constructor(options: {
     ctx: Context
     role?: MaintainerRole
-    getSpace: () => MemorySpaceConfig
-    paths: SpacePaths
+    getSettings: () => MemorySettings
+    paths: MemoryPaths
     store: MemorySqliteStore
     syncNow?: (signal?: AbortSignal) => Promise<unknown>
   }) {
     this.ctx = options.ctx
     this.role = options.role ?? 'memory'
-    this.getSpace = options.getSpace
+    this.getSettings = options.getSettings
     this.paths = options.paths
     this.store = options.store
     this.syncNow = options.syncNow
-    this.spaceId = options.paths.id
   }
 
   private get sessionKey(): string {
@@ -112,9 +109,9 @@ export class DshSessionMaintainer implements MaintainerDriver {
   }
 
   getSessionId(): string | undefined {
-    const space = this.getSpace()
-    // A configured maintainer session id predates the split and pins the memory maintainer.
-    if (this.role === 'memory' && space.maintainerSessionId) return space.maintainerSessionId
+    const { maintainerSessionId } = this.getSettings()
+    // The configured session ID pins only the memory maintainer.
+    if (this.role === 'memory' && maintainerSessionId) return maintainerSessionId
     return this.store.getKv(this.sessionKey) || undefined
   }
 
@@ -124,18 +121,12 @@ export class DshSessionMaintainer implements MaintainerDriver {
 
   private ensureGuide(): void {
     if (fs.existsSync(this.layout.agentsFile)) {
-      ensureSpaceLayout(this.paths)
+      ensureMemoryLayout(this.paths)
       return
     }
-    const space = this.getSpace()
-    ensureSpaceLayout(this.paths, {
+    ensureMemoryLayout(this.paths, {
       store: this.store,
-      guides: buildMaintainerGuides({
-        spaceId: space.id,
-        spaceLabel: space.label,
-        paths: this.paths,
-        tokenLimit: space.memoryTokenLimit,
-      }),
+      guides: buildMaintainerGuides({ paths: this.paths, tokenLimit: this.getSettings().memoryTokenLimit }),
     })
   }
 
@@ -151,7 +142,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
     const lock = this.running ? undefined : acquireWorkerLock(this.paths)
     if (!lock) {
       if (request.skipIfQueued) return { sessionId: this.getSessionId() ?? '', reply: '', skipped: true }
-      throw new Error('本空间已有维护任务在运行，请稍后再试。')
+      throw new Error('已有维护任务在运行，请稍后再试。')
     }
     this.running = true
     let endStudy: (() => void) | undefined
@@ -161,8 +152,8 @@ export class DshSessionMaintainer implements MaintainerDriver {
       const sessionId = String(agent.id)
       if (agent.inbox.nextTurn.length) await discardFailedAutoWake(agent, this.role)
       request.signal?.throwIfAborted()
-      const space = this.getSpace()
-      const choice = this.role === 'memory' ? space.memoryWakeModel : space.supervisorWakeModel
+      const settings = this.getSettings()
+      const choice = this.role === 'memory' ? settings.memoryWakeModel : settings.supervisorWakeModel
       const pinned = choice !== undefined && choice !== 'session'
       // Never interrupt the user chatting with this maintainer in the sidebar.
       if (request.skipIfQueued || this.role === 'supervisor' || pinned) {
@@ -175,13 +166,13 @@ export class DshSessionMaintainer implements MaintainerDriver {
       // global DSH selection or touch the other maintainer's session.
       const current = agent.model.current()
       if (pinned || !current) {
-        const selection = maintainerModel(this.ctx, space, this.role)
+        const selection = maintainerModel(this.ctx, settings, this.role)
         if (!selection) throw missingModel()
         if (current?.provider !== selection.provider || current.model !== selection.model
           || current.reasoningEffort !== selection.reasoningEffort) agent.model.select(selection)
       }
       if (request.snapshotReason) {
-        this.store.saveSnapshot(request.snapshotReason, captureSpaceSnapshotFiles(this.paths))
+        this.store.saveSnapshot(request.snapshotReason, captureSnapshotFiles(this.paths))
       }
       this.reviewLimits = request.reviewLimits
       const startSeq = agent.session.seq
@@ -238,7 +229,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
       throw new Error('DSH agents service is unavailable; cannot start maintainer session.')
     }
 
-    const space = this.getSpace()
+    const settings = this.getSettings()
     const savedId = this.getSessionId()?.trim()
 
     // 1. Reuse an already-live agent scoped to this maintainer's directory (e.g. open in the sidebar).
@@ -255,7 +246,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
 
     // Like DSH's session controller, supply a fallback on both create and resume.
     // AgentModel.current() prefers the session's pending selection or last request.
-    const agentOptions = maintainerModel(this.ctx, space, this.role)
+    const agentOptions = maintainerModel(this.ctx, settings, this.role)
     const setup = (agentCtx: Context): void => {
       this.attachMaintainerCapabilities(agentCtx)
     }
@@ -283,16 +274,16 @@ export class DshSessionMaintainer implements MaintainerDriver {
     // A restored session can carry its own selection, but a fresh one cannot.
     if (!agentOptions) throw missingModel()
     // Make this maintainer's directory visible in DSH's sidebar so opening it natively loads its own AGENTS.md.
-    await ensureSpaceWorkspaceRegistered(this.ctx, this.layout.dir, maintainerWorkspaceLabel(space.label, this.role))
+    await ensureMaintainerWorkspaceRegistered(this.ctx, this.layout.dir, maintainerWorkspaceLabel(this.role))
 
     // 3. Create a brand-new persisted DSH Session scoped to this maintainer's directory.
-    const freshId = `${this.role}-${this.spaceId}-${randomUUID()}` as SessionId
+    const freshId = `${this.role}-${randomUUID()}` as SessionId
     this.store.setKv(this.sessionKey, String(freshId))
     const handle = await agents.create({
       sessionId: freshId,
       meta: {
         cwd: this.layout.dir,
-        ...(space.maintainerPreset !== undefined ? { agentPreset: space.maintainerPreset } : {}),
+        ...(settings.maintainerPreset !== undefined ? { agentPreset: settings.maintainerPreset } : {}),
       },
       agentOptions,
       ...(signal !== undefined ? { signal } : {}),
@@ -321,7 +312,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
           role: this.role,
           paths: this.paths,
           store: this.store,
-          getTokenLimit: () => this.getSpace().memoryTokenLimit,
+          getTokenLimit: () => this.getSettings().memoryTokenLimit,
           getReviewLimits: () => this.reviewLimits,
           ...(this.syncNow !== undefined ? { syncNow: this.syncNow } : {}),
         })) {
@@ -336,10 +327,10 @@ export class DshSessionMaintainer implements MaintainerDriver {
   }
 }
 
-export async function ensureSpaceWorkspaceRegistered(
+export async function ensureMaintainerWorkspaceRegistered(
   ctx: Context | undefined,
   dir: string,
-  label: string,
+  title: string,
 ): Promise<void> {
   if (ctx === undefined) return
   const registry = (ctx as unknown as {
@@ -347,7 +338,7 @@ export async function ensureSpaceWorkspaceRegistered(
   }).get?.('workspaceRegistry')
   if (registry === undefined || typeof registry.create !== 'function') return
   try {
-    await registry.create(dir, `记忆 · ${label}`)
+    await registry.create(dir, title)
   } catch {
     // Non-fatal: workspace registration is optional on headless/test hosts.
   }
@@ -360,15 +351,15 @@ export function defaultModel(ctx: Context): ModelSelection | undefined {
   return defaults?.provider?.trim() && defaults.model?.trim() ? defaults : undefined
 }
 
-function maintainerModel(ctx: Context, space: MemorySpaceConfig, role: MaintainerRole): ModelSelection | undefined {
-  const choice = role === 'memory' ? space.memoryWakeModel : space.supervisorWakeModel
+function maintainerModel(ctx: Context, settings: MemorySettings, role: MaintainerRole): ModelSelection | undefined {
+  const choice = role === 'memory' ? settings.memoryWakeModel : settings.supervisorWakeModel
   if (choice === 'default') return defaultModel(ctx)
   if (typeof choice === 'object') return {
     provider: choice.provider, model: choice.model,
     ...(choice.reasoningEffort ? { reasoningEffort: ReasoningEffortId(choice.reasoningEffort) } : {}),
   }
   // Keep provider/model atomic: never send work to a hybrid of two unrelated routes.
-  const { maintainerProvider: provider, maintainerModel: model, maintainerEffort } = space
+  const { maintainerProvider: provider, maintainerModel: model, maintainerEffort } = settings
   if (provider || model) {
     if (!provider || !model) return undefined
     return { provider, model, ...(maintainerEffort ? { reasoningEffort: ReasoningEffortId(maintainerEffort) } : {}) }

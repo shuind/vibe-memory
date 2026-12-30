@@ -8,7 +8,6 @@ interface State {
   pending?: Action
   sending?: string
   auto?: boolean
-  web?: boolean
 }
 const empty: State = {}
 
@@ -34,7 +33,6 @@ export function supervisorChannels(supervise: (input: SupervisorInput) => Promis
         if (id <= applied || input.action === 'read' || input.action === 'draft') continue
         next.pending = input.action
         if (input.action === 'auto' && input.auto !== undefined) next.auto = input.auto
-        if (input.action === 'web' && input.web !== undefined) next.web = input.web
         if (input.action === 'ask' && input.text) {
           next.sending = next.sending ? `${next.sending}\n${input.text}` : input.text
         }

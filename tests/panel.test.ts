@@ -25,7 +25,7 @@ loader.deregister()
 
 function view(): SupervisorView {
   return {
-    enabled: true, auto: true, busy: true, standby: false, sent: 1, web: false,
+    enabled: true, auto: true, busy: true, standby: false, sent: 1,
     quotaPause: null, retryAt: 0, replying: true, canAsk: false, waitingForUser: '', drafting: false,
     research: '', activity: '', observation: '', suggestion: '', error: '', updatedAt: 0, timeline: [], history: [],
   }
@@ -50,7 +50,7 @@ test('draft, auto and multiple human messages bypass in-flight RPCs; stale repli
   const pending = Promise.withResolvers<SupervisorView>()
   const channels = supervisorChannels(async input => {
     requests.push(input)
-    if (input.action === 'ask' || input.auto === true || input.web === true) return pending.promise
+    if (input.action === 'ask' || input.auto === true) return pending.promise
     return { ...view(), auto: input.auto ?? false }
   })
   const header = channels('a'), editor = channels('a'), sidebar = channels('a')
@@ -72,13 +72,9 @@ test('draft, auto and multiple human messages bypass in-flight RPCs; stale repli
   assert.deepEqual(requests.map(r => r.action), ['read', 'ask', 'ask', 'auto', 'draft', 'draft', 'auto'])
   assert.deepEqual(requests.slice(3).map(r => r.drafting), [true, false, true, true])
   await off
-  const grant = sidebar.run('web', { web: true })
-  assert.equal(header.hooks.supervisor.getSnapshot().web, true)
-  await sidebar.run('web', { web: false })
-  pending.resolve({ ...view(), web: true })
-  await Promise.all([first, second, on, grant])
+  pending.resolve(view())
+  await Promise.all([first, second, on])
   assert.equal(header.hooks.supervisor.getSnapshot().view?.auto, false)
-  assert.equal(header.hooks.supervisor.getSnapshot().view?.web, false)
   assert.equal(sidebar.hooks.supervisor.getSnapshot().sending, undefined)
   assert.equal(channels('b').hooks.supervisor.getSnapshot().view, undefined)
 })
@@ -120,8 +116,10 @@ test('maintenance model selectors save independent routes and discard the previo
   const root = createRoot(document.querySelector('main')!)
   t.after(async () => { await act(async () => root.unmount()); window.close(); restore() })
   const saved: unknown[] = []
-  const space = { id: 'default', label: 'Default', memoryTokenLimit: 300, totalCompressedBytes: 0, dbBytes: 0 }
-  const overview = { settings: { enabled: true, autoMaintain: false, syncIntervalMinutes: 5, maintainIntervalMinutes: 720, idleThresholdMinutes: 20 }, spaces: [space] }
+  const overview = {
+    settings: { enabled: true, autoMaintain: false, syncIntervalMinutes: 5, maintainIntervalMinutes: 720, idleThresholdMinutes: 20 },
+    status: { dir: 'C:\\data\\memory', memoryTokenLimit: 300, totalCompressedBytes: 0, dbBytes: 0 },
+  }
   const ok = (value: unknown) => ({ ok: true, value })
   const api = {
     overview: async () => ok(overview),
@@ -130,9 +128,10 @@ test('maintenance model selectors save independent routes and discard the previo
       { id: 'first', name: 'First' }, { id: 'second', name: 'Second' },
     ] }] }),
     modelEfforts: async ({ model }: { model: string }) => ok(model === 'first' ? [{ id: 'high', name: 'High' }] : []),
-    updateSettings: async (input: object) => { saved.push(input); Object.assign(space, input); return ok(overview) },
+    updateSettings: async (input: object) => { saved.push(input); Object.assign(overview.status, input); return ok(overview) },
   }
   await act(async () => root.render(h(MemorySettingsTab, { t: (s: string) => s, bridge: { ready: Promise.resolve(), api: () => api } })))
+  assert.equal(document.querySelector('header select'), null)
   const select = async (label: string, value: string) => act(async () => {
     const el = document.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!
     el.value = value
@@ -144,29 +143,39 @@ test('maintenance model selectors save independent routes and discard the previo
   await select('roleSupervisor', '["offline","second"]')
   assert.equal(document.querySelector('select[aria-label="roleSupervisor · modelEffort"]'), null)
   assert.deepEqual(saved, [
-    { spaceId: 'default', memoryWakeModel: 'default' },
-    { spaceId: 'default', supervisorWakeModel: { provider: 'offline', model: 'first' } },
-    { spaceId: 'default', supervisorWakeModel: { provider: 'offline', model: 'first', reasoningEffort: 'high' } },
-    { spaceId: 'default', supervisorWakeModel: { provider: 'offline', model: 'second' } },
+    { memoryWakeModel: 'default' },
+    { supervisorWakeModel: { provider: 'offline', model: 'first' } },
+    { supervisorWakeModel: { provider: 'offline', model: 'first', reasoningEffort: 'high' } },
+    { supervisorWakeModel: { provider: 'offline', model: 'second' } },
   ])
 })
 
-async function settingsPage(t: TestContext, handlers: object, bundle = false) {
+async function settingsPage(t: TestContext, handlers: object, bundle = false, statusOverrides: object = {}) {
   const { window } = new JSDOM('<main></main>', { pretendToBeVisual: true })
   const { document } = window
   const restore = globals({ window, document, IS_REACT_ACT_ENVIRONMENT: true })
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.querySelector('main')!)
   t.after(async () => { await act(async () => root.unmount()); window.close(); restore() })
-  const space = {
-    id: 'work', label: 'Studio', memoryTokenLimit: 300, totalCompressedBytes: 100, dbBytes: 100,
-    dialogueCount: 81, unreviewedCount: 14, pendingPicksCount: 2, maintainerSessionId: '12345678-exact',
+  const status = {
+    dir: 'C:\\data\\memory',
+    memoryMaintainerDir: 'C:\\data\\memory\\maintainer\\memory',
+    supervisorMaintainerDir: 'C:\\data\\memory\\maintainer\\supervisor',
+    memoryTokenLimit: 300, totalCompressedBytes: 100, dbBytes: 100,
+    dialogueCount: 81, unreviewedCount: 14, pendingPicksCount: 2,
+    maintainerSessionId: '12345678-exact', supervisorMaintainerSessionId: 'session-a1b2c3d4-exact',
     sources: [{ name: 'external', enabled: true, sessionCount: 3, lastDurationMs: 53, lastError: 'not installed' }],
     snapshots: [{ id: 1, files: ['archive/example.md'], reason: 'test', compressedBytes: 123 }],
+    ...statusOverrides,
   }
   const overview = {
-    settings: { defaultSpace: 'work', enabled: true, autoMaintain: false, syncIntervalMinutes: 5, maintainIntervalMinutes: 720, idleThresholdMinutes: 20 },
-    spaces: [{ ...space, id: 'default', label: 'Default' }, space],
+    settings: {
+      enabled: true, autoMaintain: false,
+      syncIntervalMinutes: 5, maintainIntervalMinutes: 720,
+      maintainSchedule: 'interval' as const, maintainTimes: ['03:00'],
+      idleThresholdMinutes: 20,
+    },
+    status,
   }
   const saved: Record<string, unknown>[] = []
   const jumps: string[] = []
@@ -175,7 +184,9 @@ async function settingsPage(t: TestContext, handlers: object, bundle = false) {
     modelCatalog: async () => ({ ok: true, value: { providers: [] } }),
     updateSettings: async (input: Record<string, unknown>) => {
       saved.push(input)
-      Object.assign(input.spaceId ? space : overview.settings, input)
+      for (const [key, value] of Object.entries(input)) {
+        Object.assign(key in status ? status : overview.settings, { [key]: value })
+      }
       return { ok: true, value: overview }
     },
     ...handlers,
@@ -197,12 +208,145 @@ async function settingsPage(t: TestContext, handlers: object, bundle = false) {
   return { document, window, click, button, saved, input, jumps }
 }
 
-test('bundle card uses the configured default and dictionaries agree', async t => {
+test('bundle card shows the library path, count and background state, and dictionaries agree', async t => {
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
   assert.equal(formatter(key => en[key])('turnRange', { a: 1, b: 8, n: 32 }), 'Turns 1–8 of 32')
   const { document } = await settingsPage(t, {}, true)
-  assert.equal(document.querySelector('strong')?.textContent, 'Studio')
+  assert.equal(document.querySelector('strong')?.textContent, zh.memoryLibrary)
+  assert.equal(document.querySelector('strong')?.title, 'C:\\data\\memory')
   assert.equal(document.querySelector('.dsh-mem-pill')?.textContent, '81 场对话')
+  assert.equal(document.querySelector('.dsh-mem-pill.dsh-mem-inline')?.textContent, zh.autoOff)
+})
+
+test('maintenance shows distinct short IDs but opens the full sessions; only the library tab counts dialogues', async t => {
+  const { document, jumps, click, button } = await settingsPage(t, {})
+  assert.deepEqual([...document.querySelectorAll('.dsh-mem-session')].map(el => el.textContent), ['#12345678 ↗', '#a1b2c3d4 ↗'])
+  assert.match(button('#a1b2c3d4').title, /session-a1b2c3d4-exact/)
+  await click('#12345678')
+  await click('#a1b2c3d4')
+  assert.deepEqual(jumps, ['12345678-exact', 'session-a1b2c3d4-exact'])
+  assert.equal(document.querySelectorAll('.dsh-mem-duo .dsh-mem-muted')[1]?.textContent, zh.supervisorMaintainerHint)
+  assert.doesNotMatch(document.querySelector('header')!.textContent!, /81 场对话/)
+  assert.equal(button(zh.tabLibrary).querySelector('.dsh-mem-pill')?.textContent, '81')
+  assert.equal(document.querySelector('header.dsh-mem-topbar nav.dsh-mem-nav') !== null, true)
+  assert.equal(document.querySelector('.dsh-mem-status'), null)
+  assert.match(document.querySelectorAll('.dsh-mem-duo .dsh-mem-card')[0]!.textContent!, /14 场待阅/)
+  assert.match(document.querySelectorAll('.dsh-mem-duo .dsh-mem-card')[1]!.textContent!, /2 条待研/)
+  assert.deepEqual([...document.querySelectorAll('.dsh-mem-duo .dsh-mem-dirline .dsh-mem-mono')].map(el => el.textContent), [
+    'maintainer\\memory', 'maintainer\\supervisor',
+  ])
+  await click(zh.tabSources)
+  assert.equal(document.querySelector('.dsh-mem-card h3')?.textContent, zh.memoryLibrary)
+  assert.equal(document.querySelector('.dsh-mem-dirline .dsh-mem-mono')?.textContent, 'C:\\data\\memory')
+  assert.match(document.querySelector('.dsh-mem-card')!.textContent!, /zstd 100 B/)
+})
+
+test('background schedule toggles to daily times, adds/removes times and shows skip-missed next run', async t => {
+  const { document, click, input, saved } = await settingsPage(t, {})
+  await click(zh.autoMaintain)
+  await click(zh.scheduleModeTimes)
+  assert.deepEqual(saved.at(-1), { maintainSchedule: 'times' })
+  assert.match(document.body.textContent!, /03:00/)
+  assert.match(document.body.textContent!, /错过将跳过/)
+  assert.equal(document.querySelectorAll('.dsh-mem-time-chip button').length, 0, 'cannot delete the last time')
+  const picker = document.querySelector<HTMLInputElement>(`input[aria-label="${zh.maintainTimesLabel}"]`)!
+  await input(picker, '23:15')
+  await click(zh.addTime)
+  assert.deepEqual(saved.at(-1), { maintainTimes: ['03:00', '23:15'] })
+  assert.equal(document.querySelectorAll('.dsh-mem-time-chip button').length, 2)
+  await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${formatter(key => zh[key])('removeTime', { time: '03:00' })}"]`)!.click())
+  assert.deepEqual(saved.at(-1), { maintainTimes: ['23:15'] })
+  await click(zh.injectModeLabel)
+  assert.deepEqual(saved.at(-1), { injectMode: 'index' })
+  await click(zh.injectModeLabel)
+  assert.deepEqual(saved.at(-1), { injectMode: 'off' })
+})
+
+test('sessions sharing a timestamp still have distinct jump buttons during maintenance', async t => {
+  const ids = ['session-12345678-11111111', 'session-12345678-22222222']
+  const { click, jumps } = await settingsPage(t, {}, false, {
+    runningRoles: ['memory'], maintainerSessionId: ids[0], supervisorMaintainerSessionId: ids[1],
+  })
+  await click('#11111111')
+  await click('#22222222')
+  assert.deepEqual(jumps, ids)
+})
+
+test('manual maintenance and supervisor research run without extra card inputs', async t => {
+  const calls: unknown[][] = []
+  const { document, click } = await settingsPage(t, {
+    maintainNow: async (...args: unknown[]) => {
+      calls.push(args)
+      return { ok: true, value: { ran: true, syncedCount: 2, reply: 'maintenance done' } }
+    },
+    studyNow: async (...args: unknown[]) => {
+      calls.push(args)
+      return { ok: true, value: { ran: true, reply: 'study done' } }
+    },
+  })
+  assert.equal(document.querySelector('.dsh-mem-duo input'), null)
+  await click(zh.runNow)
+  await click(zh.studyNow)
+  assert.deepEqual(calls, [[], [{}]])
+  assert.match(document.body.textContent!, /maintenance done.*study done/s)
+})
+
+test('topbar navigation guards unsaved briefs and card shortcuts open questions cleanly', async t => {
+  const reads: unknown[] = []
+  const { document, click, input, button } = await settingsPage(t, {
+    listDocuments: async () => ({ ok: true, value: { items: [] } }),
+    readBrief: async () => ({ ok: true, value: { content: 'original' } }),
+    readDocument: async req => { reads.push(req); return { ok: true, value: { content: '## Review' } } },
+  })
+  await click(zh.tabWorkbench)
+  const box = document.querySelector('textarea')!
+  await input(box, 'keep my draft')
+  await click(zh.tabLibrary)
+  assert.ok(document.querySelector('[role=alertdialog]'))
+  await click(zh.cancel)
+  assert.equal(document.querySelector('textarea')?.value, 'keep my draft')
+  await click('QUESTIONS.md')
+  assert.ok(document.querySelector('[role=alertdialog]'))
+  await click(zh.cancel)
+  assert.equal(document.querySelector('textarea')?.value, 'keep my draft')
+  assert.equal(reads.length, 0)
+  await click(zh.tabMaintenance)
+  await click(zh.discard)
+  await click('2 条待研')
+  assert.deepEqual(reads, [{ path: 'maintainer/supervisor/QUESTIONS.md' }])
+  assert.equal(button(zh.tabWorkbench).getAttribute('aria-pressed'), 'true')
+  assert.equal(document.querySelector('[data-question=true]')?.textContent, 'Review')
+  assert.equal(document.querySelector('textarea'), null)
+})
+
+test('unread shortcut starts at the first page, including after returning from a filtered reader, without changing normal tab defaults', async t => {
+  const lists: unknown[] = []
+  const hit = { title: 'Example', harness: 'dsh', sourceKey: 'dsh:1', turnCount: 4, reviewedTurns: 2, compressedBytes: 8 }
+  const { document, click, input, button } = await settingsPage(t, {
+    listDialogues: async req => {
+      lists.push(req)
+      return { ok: true, value: { items: [hit], hasMore: true } }
+    },
+    readDialogue: async () => ({ ok: true, value: { dialogue: hit, offset: 0, turns: [], related: [] } }),
+  })
+  const unread = { limit: 30, offset: 0, unreviewedOnly: true }
+  await click('14 场待阅')
+  assert.deepEqual(lists, [unread])
+  assert.equal(button(zh.onlyUnread).getAttribute('aria-pressed'), 'true')
+  await click(zh.all)
+  await input(document.querySelector('input[type=search]')!, 'filter')
+  await click(zh.searchBtn)
+  await click(zh.pageNext)
+  await click('Example')
+  assert.ok(document.querySelector('.dsh-mem-reading'))
+  await click(zh.tabMaintenance)
+  await click('14 场待阅')
+  assert.equal(document.querySelector('.dsh-mem-reading'), null)
+  assert.equal(document.querySelector<HTMLInputElement>('input[type=search]')?.value, '')
+  assert.deepEqual(lists.at(-1), unread)
+  await click(zh.tabMaintenance)
+  await click(zh.tabLibrary)
+  assert.deepEqual(lists.at(-1), { ...unread, unreviewedOnly: false })
 })
 
 test('settings save valid numbers and switches immediately; reset, removal and rollback require confirmation', async t => {
@@ -210,7 +354,10 @@ test('settings save valid numbers and switches immediately; reset, removal and r
   const record = async (input: object) => { actions.push(input); return { ok: true, value: { ok: true } } }
   const { document, window, click, input, saved, jumps } = await settingsPage(t, {
     resetSession: record, removeSource: record, rollback: record,
-    syncSpace: async () => ({ ok: true, value: { ok: false, errors: ['external: not installed'] } }),
+    sync: async (...args: unknown[]) => {
+      assert.deepEqual(args, [])
+      return { ok: true, value: { ok: false, errors: ['external: not installed'] } }
+    },
   })
   await click(zh.syncNow)
   assert.match(document.querySelector('[role=alert]')!.textContent!, /external: not installed/)
@@ -219,7 +366,7 @@ test('settings save valid numbers and switches immediately; reset, removal and r
   await click(zh.newSession)
   assert.equal(actions.length, 0)
   await click(zh.confirmSession)
-  assert.deepEqual(actions, [{ spaceId: 'work', role: 'memory' }])
+  assert.deepEqual(actions, [{ role: 'memory' }])
   await click(zh.autoMaintain)
   await click('6h')
   const field = document.querySelector<HTMLInputElement>(`input[aria-label="${zh.syncInterval}"]`)!
@@ -239,24 +386,36 @@ test('settings save valid numbers and switches immediately; reset, removal and r
   await click(zh.rollback)
   assert.equal(actions.length, 2)
   await click(zh.confirmRollback)
-  assert.deepEqual(actions.slice(1), [{ spaceId: 'work', name: 'external' }, { spaceId: 'work', snapshotId: 1 }])
+  assert.deepEqual(actions.slice(1), [{ name: 'external' }, { snapshotId: 1 }])
 })
 
 test('workbench reads real documents as text, guards dirty drafts and saves against the original brief', async t => {
   const saves: unknown[] = []
-  const { document, click, input, button } = await settingsPage(t, {
-    listDocuments: async () => ({ ok: true, value: { items: [{ path: 'memory/notes.md', scope: 'memory', workspaces: ['/dev/code'], sizeBytes: 42 }] } }),
+  const { document, window, click, input, button, saved } = await settingsPage(t, {
+    listDocuments: async (...args: unknown[]) => {
+      assert.deepEqual(args, [])
+      return { ok: true, value: { items: [{ path: 'memory/notes.md', scope: 'memory', workspaces: ['/dev/code'], sizeBytes: 42 }] } }
+    },
     readDocument: async ({ path }) => ({ ok: true, value: { path, content: path.startsWith('memory/') ? '---\nx: y\n---\n```\n## code\n```' : '## Check\n<img src="data:,x">' } }),
     readBrief: async () => ({ ok: true, value: { content: 'original' } }),
-    saveBrief: async input => { saves.push(input); return { ok: true, value: { tokens: 2, limit: 300 } } },
+    saveBrief: async input => { saves.push(input); return { ok: true, value: { tokens: 2, limit: 250 } } },
   })
   await click(zh.viewQuestions)
   assert.equal(document.querySelector('[data-question=true]')?.textContent, 'Check')
   assert.equal(document.querySelector('img,textarea'), null)
-  assert.match(button('notes.md').textContent!, /\/dev\/code/)
+  assert.match(button('notes.md').textContent!, /code/)
+  assert.doesNotMatch(button('notes.md').textContent!, /\/dev\/code/)
   await click('notes.md')
+  assert.match(document.querySelector('.dsh-mem-workspaces')!.textContent!, /\/dev\/code/)
   assert.match(document.querySelector('.dsh-mem-md pre code')!.textContent!, /## code/)
   await click('MEMORY.md')
+  assert.equal(document.querySelector('.dsh-mem-tree input'), null, 'token limit moved beside meter')
+  const limitBox = document.querySelector<HTMLInputElement>(`.dsh-mem-meter input[aria-label="${zh.tokenLimit}"]`)!
+  assert.equal(limitBox.value, '300')
+  await input(limitBox, '250')
+  await act(async () => { limitBox.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })) })
+  assert.deepEqual(saved, [{ memoryTokenLimit: 250 }])
+  assert.equal(limitBox.value, '250')
   const box = document.querySelector('textarea')!
   await input(box, '你'.repeat(500))
   assert.equal(button(zh.saveBrief).disabled, true)
@@ -266,7 +425,7 @@ test('workbench reads real documents as text, guards dirty drafts and saves agai
   await click(zh.cancel)
   assert.equal(box.value, 'draft')
   await click(zh.saveBrief)
-  assert.deepEqual(saves, [{ spaceId: 'work', target: 'memory', content: 'draft', expectedContent: 'original' }])
+  assert.deepEqual(saves, [{ target: 'memory', content: 'draft', expectedContent: 'original' }])
   await input(box, 'discarded')
   await click('SUPERVISOR.md')
   await click(zh.discard)
@@ -297,31 +456,42 @@ test('dialogue reader passes filters through, highlights hits, folds quotes and 
   await input(document.querySelector(`select[aria-label="${zh.modelFilter}"]`)!, 'route')
   await input(document.querySelector('input[type=search]')!, 'needle')
   await click(zh.searchBtn)
-  assert.deepEqual(lists.at(-1), { spaceId: 'work', offset: 0, limit: 30, model: 'route', harness: 'dsh', query: 'needle', unreviewedOnly: true })
+  assert.deepEqual(lists.at(-1), { offset: 0, limit: 30, model: 'route', harness: 'dsh', query: 'needle', unreviewedOnly: true })
   assert.equal(document.querySelector('.dsh-mem-snippet mark')?.textContent, 'Needle')
   await click('One')
-  assert.deepEqual(reads[0], { spaceId: 'work', sourceKey: 'dsh:1', offset: 20, limit: 20 })
+  assert.deepEqual(reads[0], { sourceKey: 'dsh:1', offset: 20, limit: 20 })
   assert.equal(document.querySelector('[data-target=true] mark')?.textContent, 'needle')
   assert.equal(document.querySelector('details')?.open, false)
   assert.match(document.querySelector('.dsh-mem-turns')!.textContent!, /Tab 采纳.*监督者代发/s)
   await click('Two')
-  assert.deepEqual(reads[1], { spaceId: 'work', sourceKey: 'dsh:2', offset: 40, limit: 20 })
+  assert.deepEqual(reads[1], { sourceKey: 'dsh:2', offset: 40, limit: 20 })
   await click(zh.back)
   assert.deepEqual(reads[2], reads[0])
   await click(zh.closeReader)
   assert.equal(document.querySelector('.dsh-mem-turns'), null)
 })
 
-test('a late document reply cannot replace the selection from another space', async t => {
+test('a late brief reply cannot replace the newly selected file or its draft', async t => {
   const pending = Promise.withResolvers<unknown>()
+  const reads: unknown[] = []
   const { document, click, input } = await settingsPage(t, {
     listDocuments: async () => ({ ok: true, value: { items: [] } }),
-    readBrief: async ({ spaceId }) => spaceId === 'work' ? pending.promise : { ok: true, value: { content: 'default brief' } },
+    readBrief: async req => {
+      reads.push(req)
+      return req.target === 'memory' ? pending.promise : { ok: true, value: { content: 'supervisor brief' } }
+    },
   })
   await click(zh.tabWorkbench)
-  await input(document.querySelector(`select[aria-label="${zh.spaceLabel}"]`)!, 'default')
-  await act(async () => pending.resolve({ ok: true, value: { content: 'previous space' } }))
-  assert.equal(document.querySelector('textarea')?.value, 'default brief')
+  assert.equal(document.querySelector('textarea'), null)
+  await click('SUPERVISOR.md')
+  assert.deepEqual(reads, [{ target: 'memory' }, { target: 'supervisor' }])
+  assert.equal(document.querySelector('textarea')?.value, 'supervisor brief')
+  await input(document.querySelector('textarea')!, 'supervisor draft')
+  await act(async () => pending.resolve({ ok: true, value: { content: 'memory brief' } }))
+  assert.equal(document.querySelector('textarea')?.getAttribute('aria-label'), 'supervisor/SUPERVISOR.md')
+  assert.equal(document.querySelector('textarea')?.value, 'supervisor draft')
+  await click(zh.revert)
+  assert.equal(document.querySelector('textarea')?.value, 'supervisor brief')
 })
 
 test('rc.1 session slots: dock, live human decision, chat while busy, draft yield, Tab and suggestion actions', async t => {
@@ -357,7 +527,6 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
     calls.push(input)
     if (input.drafting !== undefined) snapshot.drafting = input.drafting
     if (input.auto !== undefined) snapshot.auto = input.auto
-    if (input.web !== undefined) snapshot.web = input.web
     if (input.action === 'stop' || input.action === 'start') snapshot.enabled = input.action === 'start'
     if (input.action === 'ask' && input.text === '待发送') {
       await askReceipt.promise
@@ -420,10 +589,7 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   assert.equal(document.querySelectorAll('.sv-suggestion').length, 1)
   assert.equal(document.querySelector('.dsh-mem-ghost'), null)
   const click = (label: string) => act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === label)!.click())
-  assert.equal(document.querySelectorAll('[role=switch]').length, 2)
-  await click('web')
-  assert.deepEqual(calls.at(-1), { sessionId: sid, action: 'web', web: true })
-  assert.equal(document.querySelector('[role=switch][aria-label=web]')!.getAttribute('aria-checked'), 'true')
+  assert.equal(document.querySelectorAll('[role=switch]').length, 1)
   assert.equal(document.querySelectorAll('.sv-meta span').length, 2, 'both sides of the private chat are marked')
   assert.equal(document.querySelectorAll('[data-older=true]').length, 1)
   assert.equal(document.querySelectorAll('[data-kind=observation] button').length, 1)
@@ -506,10 +672,8 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   await writeDraft('未发送的私聊')
   await click('stop')
   assert.equal(document.querySelectorAll('.sv-intro li').length, 3)
-  assert.equal(document.querySelector('.sv-intro [role=switch]')!.textContent, 'web')
-  await click('web')
+  assert.equal(document.querySelector('.sv-intro [role=switch]'), null)
   await click('start')
   assert.equal(calls.at(-1)?.action, 'start')
-  assert.equal(calls.at(-1)?.web, true)
   assert.equal(document.querySelector('textarea')!.value, '未发送的私聊')
 })

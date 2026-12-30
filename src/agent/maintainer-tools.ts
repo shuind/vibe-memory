@@ -5,11 +5,11 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { runBlindExam } from './blind-exam.ts'
-import type { BriefTarget, MaintainerRole, SpacePaths } from '../storage/space-fs.ts'
+import type { BriefTarget, MaintainerRole, MemoryPaths } from '../storage/space-fs.ts'
 import {
   atomicWriteText,
   briefFileLabel,
-  captureSpaceSnapshotFiles,
+  captureSnapshotFiles,
   MemoryBudgetError,
   readBriefText,
   writeBriefTextEnforced,
@@ -22,7 +22,7 @@ const studyReaders = new Set(['read', 'inspect', 'glob', 'grep', 'read_image', '
 const studyActions = new Set(['list', 'search', 'read', 'observations', 'picks'])
 
 /** A study uses the live maintainer, but has no general writer, command interpreter or exam access. */
-export function scopeSupervisorStudy(agent: Agent, paths: SpacePaths): () => void {
+export function scopeSupervisorStudy(agent: Agent, paths: MemoryPaths): () => void {
   const tools = agent.ctx.get('tools')
   if (!tools) throw new Error('监督研究需要 DSH 工具服务。')
   const questions = defineTool({
@@ -81,7 +81,7 @@ export interface MaintainerToolsDeps {
   readonly reviewLimits?: ReadonlyMap<string, number>
   /** Live variant for a persistent session: wake-time limits while a plugin wake runs, none in face-to-face chat. */
   readonly getReviewLimits?: () => ReadonlyMap<string, number> | undefined
-  readonly paths: SpacePaths
+  readonly paths: MemoryPaths
   readonly store: MemorySqliteStore
   readonly getTokenLimit: () => number
   readonly syncNow?: (signal?: AbortSignal) => Promise<unknown>
@@ -92,7 +92,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
   const reviewLimits = () => deps.getReviewLimits?.() ?? deps.reviewLimits
   const writeBriefTool = defineTool({
     name: 'memory_write_brief',
-    description: 'Write MEMORY.md (working agent memory) or SUPERVISOR.md (supervisor core thought & speaking style) for this memory space with automatic pre-write snapshot and strict token-budget enforcement.',
+    description: 'Write MEMORY.md (working agent memory) or SUPERVISOR.md (supervisor core thought & speaking style) with an automatic pre-write snapshot and strict token-budget enforcement.',
     parameters: {
       target: {
         type: 'string',
@@ -143,7 +143,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
         const bytes = Buffer.byteLength(content, 'utf8')
         throw new MemoryBudgetError(currentTokens, limit, bytes, label)
       }
-      const before = captureSpaceSnapshotFiles(deps.paths)
+      const before = captureSnapshotFiles(deps.paths)
       const prevText = readBriefText(deps.paths, target)
       if (prevText !== content.replace(/\r\n/g, '\n')) {
         deps.store.saveSnapshot(`before: ${reason}`, before)
@@ -163,7 +163,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
   const dialogueActions = ['sync', 'list', 'search', 'read', 'mark_reviewed', 'observations', 'picks']
   const dialoguesTool = defineTool({
     name: 'memory_dialogues',
-    description: 'Sync, list, full-text search, read (zstd-decompressed), or mark reviewed pure dialogues stored in this space SQLite database.',
+    description: 'Sync, list, full-text search, read (zstd-decompressed), or mark reviewed pure dialogues stored in the local SQLite database.',
     parameters: {
       action: {
         type: 'string',
@@ -314,7 +314,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
 
   const sourcesTool = defineTool({
     name: 'memory_sources',
-    description: 'Manage external harness extractor scripts registered in this memory space. Use this after writing a small script in .meta/sources/ to pull clean pure dialogues from any harness.',
+    description: 'Manage external harness extractor scripts. Use this after writing a small script in .meta/sources/ to pull clean pure dialogues from any harness.',
     parameters: {
       action: {
         type: 'string',
@@ -328,7 +328,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       },
       scriptPath: {
         type: 'string',
-        description: 'Path to the extractor script (relative to space dir or absolute).',
+        description: 'Path to the extractor script (relative to the memory root or absolute).',
       },
       command: {
         type: 'string',

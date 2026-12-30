@@ -3,10 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { formatDialogueSlice, MemorySqliteStore, type UpsertDialogueInput } from '../src/storage/sqlite-store.ts'
 import { runRegisteredSourceScript } from '../src/sync/script-runner.ts'
-import { syncSpaceDialogues } from '../src/sync/sync-service.ts'
+import { syncDialogues } from '../src/sync/sync-service.ts'
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-source-stream-'))
@@ -188,7 +187,6 @@ test('harness selection runs only the named enabled extractor or native DSH; omi
   const home = process.env.DSH_HOME
   process.env.DSH_HOME = dir
   t.after(() => { if (home === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = home })
-  const settings = normalizeMemorySettings({ rootDir: dir })
   store.registerSource({ name: 'beta', scriptPath: source.scriptPath })
   store.registerSource({ name: 'disabled', scriptPath: source.scriptPath, enabled: false })
   script([`emit(doc('test'))`])
@@ -197,7 +195,7 @@ test('harness selection runs only the named enabled extractor or native DSH; omi
     async listSessions() { native++; return [] },
     async readSession() { throw new Error('unexpected session read') },
   }
-  const sync = (harness?: string) => syncSpaceDialogues({ settings, space: settings.spaces[0]!, spaceDir: dir, store,
+  const sync = (harness?: string) => syncDialogues({ rootDir: dir, store,
     sessionQuery, ...(harness === undefined ? {} : { harness }) })
   assert.deepEqual((await sync('beta')).externalResults.map(r => r.source), ['beta'])
   assert.equal(store.getDialogue('alpha:test'), undefined)

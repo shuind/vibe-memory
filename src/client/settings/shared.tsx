@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { errorText, type MemorySettingsInjected, type Overview, type SpaceStatus, type UpdateSettingsInput } from '../api.ts'
+import { errorText, type MemorySettingsInjected, type MemoryStatus, type Overview, type UpdateSettingsInput } from '../api.ts'
 import type { Translate, TranslateFormat } from '../locales.ts'
 
 export interface PageProps extends MemorySettingsInjected {
-  space: SpaceStatus
+  status: MemoryStatus
   settings: Overview['settings']
   t: Translate
   tf: TranslateFormat

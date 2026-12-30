@@ -15,6 +15,8 @@ import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { normalizeMemorySettings } from '../src/contracts/settings.ts'
+import { MemoryRuntime } from '../src/runtime/manager.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
 import { projectDshEventsToDialogue, syncDshSessions, syncSingleDshSession } from '../src/sync/dsh-dialogue.ts'
 import { syncDshSessionsFromDisk } from '../src/sync/dsh-disk.ts'
@@ -64,6 +66,33 @@ const user = (content: string) => ({ type: 'user/message', data: { role: 'user',
 const request = (config: object) => ({ type: 'request/header', data: { header: { config } } })
 const reply = (content: string, route?: object) => ({ type: 'assistant/message', data: { message: { content,
   ...(route ? { source: { kind: 'model', ...route, replayState: 'discard' } } : {}) } } })
+
+test('full and idle sync share one database across projects; only the recent window follows cwd', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-projects-'))
+  const settings = normalizeMemorySettings({ dir: join(root, 'data') })
+  const alpha = buildSessionHeader(SessionId('alpha'), { cwd: join(root, 'first') })
+  const beta = buildSessionHeader(SessionId('beta'), { cwd: join(root, 'second') })
+  const query = {
+    listSessions: async () => [{ header: alpha, live: true, persisted: false }],
+    readSession: async (id: SessionId) => ({
+      session: id === alpha.id ? alpha : beta,
+      events: events(user(`project ${id}`), reply(`answer for ${id}`)),
+      inheritedEventCount: SessionLogOffset(0),
+    }),
+  }
+  const runtime = new MemoryRuntime({ getSettings: () => settings, getSessionQuery: () => query })
+  t.after(async () => { await runtime.dispose(); rmSync(root, { recursive: true, force: true }) })
+  assert.equal((await runtime.sync()).dshIngested, 1)
+  assert.equal(await runtime.syncDshSessionNow(beta.id), true)
+  assert.equal(runtime.getStatus().dialogueCount, 2)
+  for (const project of [alpha, beta]) {
+    const result = runtime.recall(project.cwd)
+    assert.equal(result.rootDir, settings.dir)
+    assert.deepEqual(result.recentDialogues.map(d => d.sourceKey), [`dsh:${project.id}`])
+  }
+  const found = await runtime.deepRecall({ cwd: alpha.cwd, sourceKey: 'dsh:beta', noSync: true })
+  assert.match(found.text, /answer for beta/)
+})
 
 test('message source wins; header/context fallbacks persist; merged steps retain original turn offsets', () => {
   const doc = projectDshEventsToDialogue(header, events(

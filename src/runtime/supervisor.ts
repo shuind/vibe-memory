@@ -5,13 +5,13 @@ import { observe, toolSummary, type SupervisorAction } from '../agent/observe.ts
 import type { ObserverAgent } from '../agent/observer-model.ts'
 import { SUPERVISOR_TEXT_LIMIT, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import type { SupervisorHost } from './supervisor-host.ts'
-import type { SpacePaths } from '../storage/space-fs.ts'
+import type { MemoryPaths } from '../storage/space-fs.ts'
 import { foldQuotedUserText, quoteLabel } from '../storage/dialogue-provenance.ts'
 import { adoptionLabel, type DocumentChange, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
 import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
 
 export const emptyView = (): SupervisorView => ({
-  enabled: false, busy: false, web: false, auto: false, standby: false, sent: 0, replying: false, canAsk: false,
+  enabled: false, busy: false, auto: false, standby: false, sent: 0, replying: false, canAsk: false,
   quotaPause: null, research: '', activity: '', observation: '', suggestion: '', error: '', updatedAt: 0, history: [],
   retryAt: 0, waitingForUser: '', timeline: [], drafting: false,
 })
@@ -21,11 +21,10 @@ type Trigger = 'start' | 'final' | 'progress' | 'ask' | 'refresh' | 'questions' 
 type Forecast = Omit<ObserverCase, 'replySeq' | 'reply' | 'repliedAt' | 'replySource'>
 interface ObserverOptions {
   parent: Agent
-  paths: SpacePaths
+  paths: MemoryPaths
   store: MemorySqliteStore
   host: SupervisorHost
-  web?: boolean | undefined
-  fork: (events: readonly SessionEvent[], web: boolean) => Pick<ObserverAgent, 'run' | 'dispose' | 'setWeb'>
+  fork: (events: readonly SessionEvent[]) => Pick<ObserverAgent, 'run' | 'dispose'>
   active: () => boolean
 }
 
@@ -106,7 +105,6 @@ export class Supervisor {
     const { parent, store, host } = options
     const saved = store.supervisorState(parent.session.id)
     const v = this.view
-    v.web = options.web ?? saved?.web ?? false
     if (saved) {
       this.note = saved.note
       v.timeline = saved.timeline
@@ -137,8 +135,8 @@ export class Supervisor {
 
   private save(entry?: Entry) {
     const { parent, store } = this.options
-    const { auto, enabled, web } = this.view
-    try { store.saveSupervisorState(parent.session.id, { auto, enabled, web, note: this.note }, entry, parent.session.header.cwd) }
+    const { auto, enabled } = this.view
+    try { store.saveSupervisorState(parent.session.id, { auto, enabled, web: true, note: this.note }, entry, parent.session.header.cwd) }
     catch { this.view.error = '未能保存监督记录，请检查本地数据库。' }
   }
 
@@ -232,8 +230,8 @@ export class Supervisor {
         this.posted = this.sample = this.change = undefined
         this.assistant = ''
         delete this.tab
-        const { enabled, auto, web, drafting } = v
-        Object.assign(v, emptyView(), { enabled, auto, web, drafting, canAsk: true, standby: auto })
+        const { enabled, auto, drafting } = v
+        Object.assign(v, emptyView(), { enabled, auto, drafting, canAsk: true, standby: auto })
         this.options.store.clearSupervisorState(parent.session.id)
         this.save()
         this.blocksChanged(true)
@@ -244,14 +242,6 @@ export class Supervisor {
         if (text && suggestionAt === v.updatedAt && (text === v.suggestion || text === this.forecast?.suggestion)) {
           this.tab = { suggestionAt, text }
         } else if (this.tab && this.tab.suggestionAt === suggestionAt && !this.tab.messageId) delete this.tab
-        break
-      }
-      case 'web': {
-        if (input.web === undefined || input.web === v.web) break
-        v.web = input.web
-        // A private reply never has web permission, even if the user switches it on mid-reply.
-        if (!v.replying) this.child?.setWeb(v.web)
-        this.save()
         break
       }
       case 'auto': {
@@ -641,8 +631,7 @@ export class Supervisor {
           if (e.type === 'tool/result' || e.type === 'tool/ptc-dispatch') this.change = documentChange(e)
         }
       }
-      const web = v.web && !privateChat
-      const child = this.child = fork(events, web)
+      const child = this.child = fork(events)
       const situation = { trigger, status: parent.status, tokens: host.context(), ...host.pending(),
         drafting: v.drafting, humanQueued: this.queued.size > 0,
         queued: this.pendingMessages.filter(isRelay).map(m => ({ id: m.id, text: extractTextBlocks(m.content) })),
@@ -651,7 +640,7 @@ export class Supervisor {
       const result = await observe({ paths, header: session.header, events, note: this.note, feedback: this.feedback,
         adoptions: store.tabAdoptions(session.id),
         annotateQuotes: (turns, sourceKey, updatedAt) => store.annotateTurnQuotes(turns, sourceKey, updatedAt),
-        state: v, pendingChat: privateChat ? this.pendingChat : [], situation, web,
+        state: v, pendingChat: privateChat ? this.pendingChat : [], situation,
         generate: prompt => child.run(prompt, signal, tool => { if (this.request === current) v.research = tool }),
       })
       signal.throwIfAborted()

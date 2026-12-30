@@ -27,11 +27,11 @@ function highlight(text: string, query: string) {
 }
 
 function Export({ page, sourceKey }: { page: PageProps; sourceKey: string }) {
-  const { space, t, tf, bridge, run, busy, copyText } = page
+  const { t, tf, bridge, run, busy, copyText } = page
   const key = `export:${sourceKey}`
   function copy(path: boolean) {
     void run(key, async () => {
-      const res = unwrap(await bridge.api().exportDialogue({ spaceId: space.id, sourceKey }))
+      const res = unwrap(await bridge.api().exportDialogue({ sourceKey }))
       await copyText(path ? res.filePath : res.text, path ? t('copied') : tf('copiedText', { n: res.turnCount }))
     })
   }
@@ -63,16 +63,16 @@ function Hit({ item, query, page, select, compact, active }: {
   </div>
 }
 
-export function Dialogues(page: PageProps & { revision: number }) {
-  const { t, tf, space, bridge } = page
+export function Dialogues(page: PageProps & { revision: number; initialUnread: boolean }) {
+  const { t, tf, status, bridge } = page
   const [input, setInput] = useState('')
-  const [filters, setFilters] = useState({ harness: '', model: '', query: '', unreviewedOnly: false })
+  const [filters, setFilters] = useState({ harness: '', model: '', query: '', unreviewedOnly: page.initialUnread })
   const [offset, setOffset] = useState(0)
   const [history, setHistory] = useState<Location[]>([])
   const current = history.at(-1)
   const { query, harness, model, unreviewedOnly } = filters
-  const result = useRead(JSON.stringify([space.id, filters, offset, page.revision, space.lastMemoryRun?.at]), async () =>
-    unwrap(await bridge.api().listDialogues({ spaceId: space.id, offset, limit: PAGE, unreviewedOnly,
+  const result = useRead(JSON.stringify([filters, offset, page.revision, status.lastMemoryRun?.at]), async () =>
+    unwrap(await bridge.api().listDialogues({ offset, limit: PAGE, unreviewedOnly,
       ...(query && { query }), ...(model && { model }), ...(harness && { harness }),
     })))
   const data = result.data
@@ -135,10 +135,10 @@ interface ReaderProps {
   turnPage(offset: number): void; jump(loc: Location): void
 }
 function Reader({ page, current, query, close, back, turnPage, jump }: ReaderProps) {
-  const { bridge, t, tf, space } = page
+  const { bridge, t, tf } = page
   const { sourceKey, offset, target } = current
   const result = useRead(JSON.stringify([sourceKey, offset]), async () =>
-    unwrap(await bridge.api().readDialogue({ spaceId: space.id, sourceKey, offset, limit: TURNS })))
+    unwrap(await bridge.api().readDialogue({ sourceKey, offset, limit: TURNS })))
   const data = result.data
   const body = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {

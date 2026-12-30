@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Readable, PassThrough } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
-import { resolveSpacePaths } from '../src/storage/space-fs.ts'
+import { resolveMemoryPaths } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore, formatLocalStamp } from '../src/storage/sqlite-store.ts'
 import { timeBoundary, tokenizeQuery } from '../src/storage/recall-query.ts'
 import { runCli } from '../src/cli/index.ts'
@@ -16,8 +16,8 @@ import { MemoryRuntime } from '../src/runtime/manager.ts'
 const today = new Date(2026, 11, 28, 11, 5).getTime()
 function fixture(t: TestContext) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-entry-'))
-  const settings = normalizeMemorySettings({ rootDir })
-  const paths = resolveSpacePaths(settings, settings.spaces[0]!)
+  const settings = normalizeMemorySettings({ dir: rootDir })
+  const paths = resolveMemoryPaths(settings)
   const config = join(rootDir, 'config.json')
   writeFileSync(config, JSON.stringify(settings))
   const env = { VIBE_MEMORY_CONFIG: config, CODEX_THREAD_ID: 'self', DSH_SESSION_ID: 'parent', DSH_HOME: rootDir }

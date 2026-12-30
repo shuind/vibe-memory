@@ -7,7 +7,7 @@
  *
  * Script contract:
  * - Receives env vars:
- *   - DSH_MEMORY_SPACE_DIR: memory space root directory
+ *   - DSH_MEMORY_ROOT_DIR: memory root directory
  *   - DSH_MEMORY_SOURCE_NAME: registered harness/source name
  *   - DSH_MEMORY_WATERMARKS_FILE: path to a JSON file mapping `{ [sourceKey]: watermark }`
  * - Prints NDJSON (one JSON object per line) or a single JSON array to stdout:
@@ -54,10 +54,10 @@ const MAX_RECORD_BYTES = 32 * MIB // One NDJSON line or one legacy JSON array.
 const MAX_STDOUT_BYTES = 512 * MIB
 const BATCH_SIZE = 64
 
-function resolveInvocation(source: RegisteredSource, spaceDir: string): { file: string; args: string[] } {
+function resolveInvocation(source: RegisteredSource, rootDir: string): { file: string; args: string[] } {
   const absScript = path.isAbsolute(source.scriptPath)
     ? source.scriptPath
-    : path.resolve(spaceDir, source.scriptPath)
+    : path.resolve(rootDir, source.scriptPath)
 
   if (source.command && source.command.trim().length > 0) {
     const parts = source.command.trim().split(/\s+/)
@@ -238,7 +238,7 @@ function outputReader(accept: (value: unknown, bytes: number) => void) {
 
 export async function runRegisteredSourceScript(
   source: RegisteredSource,
-  spaceDir: string,
+  rootDir: string,
   store: MemorySqliteStore,
   options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<ScriptRunResult> {
@@ -280,16 +280,16 @@ export async function runRegisteredSourceScript(
     if (!name || name !== name.trim() || /[:\0]/.test(name) || name === 'dsh' || name === SUPERVISOR_HARNESS) {
       throw new Error('Invalid or reserved external source name')
     }
-    const { file, args } = resolveInvocation(source, spaceDir)
+    const { file, args } = resolveInvocation(source, rootDir)
     wmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mem-wm-'))
     const wmFile = path.join(wmDir, 'watermarks.json')
     fs.writeFileSync(wmFile, JSON.stringify(store.sourceWatermarks(name)), { mode: 0o600 })
     try {
       await streamStdout(file, args, {
-        cwd: spaceDir,
+        cwd: rootDir,
         env: {
           ...process.env,
-          DSH_MEMORY_SPACE_DIR: spaceDir,
+          DSH_MEMORY_ROOT_DIR: rootDir,
           DSH_MEMORY_SOURCE_NAME: name,
           DSH_MEMORY_WATERMARKS_FILE: wmFile,
         },

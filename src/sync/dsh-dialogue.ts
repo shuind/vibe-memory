@@ -264,7 +264,6 @@ export async function syncDshSessions(
   store: MemorySqliteStore,
   options?: {
     dshHome?: string
-    spaceCwdMatcher?: (cwd: string | undefined) => boolean
     signal?: AbortSignal
   },
 ): Promise<DshSyncResult> {
@@ -280,10 +279,6 @@ export async function syncDshSessions(
     const header = rec.header
     const sessionId = String(header.id)
     if (header.origin === 'subagent' || store.isSessionExcluded(sessionId)) {
-      skipped++
-      continue
-    }
-    if (options?.spaceCwdMatcher !== undefined && !options.spaceCwdMatcher(header.cwd)) {
       skipped++
       continue
     }
@@ -353,7 +348,6 @@ export async function syncSingleDshSession(
   store: MemorySqliteStore,
   sessionId: SessionId,
   options?: {
-    spaceCwdMatcher?: (cwd: string | undefined) => boolean
     signal?: AbortSignal
   },
 ): Promise<{ ingested: boolean; skipped: boolean }> {
@@ -362,9 +356,6 @@ export async function syncSingleDshSession(
   const snapshot = await sessionQuery.readSession(sessionId)
   const header = snapshot.session
   if (header.origin === 'subagent') return { ingested: false, skipped: true }
-  if (options?.spaceCwdMatcher !== undefined && !options.spaceCwdMatcher(header.cwd)) {
-    return { ingested: false, skipped: true }
-  }
   const watermark = dshSequenceWatermark(snapshot.events)
   const sourceKey = `dsh:${idStr}`
   if (store.getWatermark(sourceKey) === watermark) {
