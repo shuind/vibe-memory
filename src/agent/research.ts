@@ -7,8 +7,6 @@ import { imitationMaterial, replyEvidence } from './prompt.ts'
 
 const REVIEWED = 'research_recent_topics'
 const LAST_STUDY = 'research_last_study'
-/** The supervisor maintainer's own cursor. `dialogues.reviewed_at` belongs to the memory maintainer. */
-export const KV_SUPERVISOR_SEEN_AT = 'supervisor_seen_at'
 const DAY = 86_400_000
 
 /** Working hypotheses are deliberately not indexed by recall or mixed with the brief. */
@@ -44,6 +42,7 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
   manual: boolean; topic?: string | undefined; exclude?: readonly string[] | undefined
 }) {
   const startedAt = Date.now()
+  const requested = options.topic?.trim().slice(0, 500)
   const exclude = new Set(options.exclude ?? [])
   for (const key of options.exclude ?? []) {
     if (key.startsWith('dsh:')) exclude.add(`${SUPERVISOR_HARNESS}:${key.slice(4)}`)
@@ -51,15 +50,12 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
   // A comparison made before every current supervisor document was last changed tested a version that no longer exists.
   const versions = supervisorVersions(paths)
   const floor = versions.length ? Math.min(...versions.map(v => v.modifiedAt)) : 0
-  const pendingCases = store.observerCases(40, true)
-  const stale = pendingCases.filter(c => c.observedAt < floor)
+  const pendingCases = requested ? [] : store.observerCases(40, true).filter(s => !exclude.has(s.sourceKey))
+  const stale = pendingCases.filter(c => !c.outcome && c.observedAt < floor)
   // Settled right away so old comparisons never crowd newer ones out of the pending window.
   if (stale.length) store.markObserverCasesReviewed(stale.map(c => c.id))
-  const samples = pendingCases.filter(c => c.observedAt >= floor).slice(0, 4)
-  const seenAt = Number(store.getKv(KV_SUPERVISOR_SEEN_AT) ?? 0) || 0
-  const fresh = store.listDialogues({ limit: 200 })
-    .filter(d => d.harness !== SUPERVISOR_HARNESS && d.updatedAt > seenAt && !exclude.has(d.sourceKey))
-    .slice(0, 12)
+  const samples = pendingCases.filter(c => c.outcome || c.observedAt >= floor).slice(0, 4)
+  const fresh = requested ? [] : store.pendingResearch([...exclude])
   const open = topics(paths)
   const recent = (store.getKv(REVIEWED) ?? '').split('\n')
   const unvisited = open.find(q => !recent.includes(q.title))
@@ -68,7 +64,6 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
   // new exchanges, never as an infinite self-wake.
   const canRevisit = options.manual || (due && (fresh.length > 0 || samples.length > 0))
   const next = unvisited ?? (canRevisit ? open.sort((a, b) => recent.indexOf(a.title) - recent.indexOf(b.title))[0] : undefined)
-  const requested = options.topic?.trim().slice(0, 500)
   const focus = requested ? { title: requested, notes: open.find(t => t.title === requested)?.notes ?? '' }
     : (options.manual || due) ? next : undefined
   // A named study is not an instruction to consume unrelated pending material.
@@ -85,21 +80,24 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
       ...direct.map(({ sourceKey, offset }) => JSON.stringify({ sourceKey, offset, mainSourceKey: `dsh:${sourceKey.slice(privatePrefix.length)}` })))
   }
   if (studying && selected.length) {
-    lines.push('记忆维护者顺手挑出的用户原话位置（不是结论）。offset 从 0 开始；往前读几轮看当时面对什么，再横向找相似交手。',
+    lines.push('原话位置（offset 从 0 开始）。用 memory_dialogues(action="picks") 查挑选时相邻的助手文本节选，再回查前后文。',
       ...selected.map(({ sourceKey, offset }) => JSON.stringify({ sourceKey, offset })))
   }
   if (samples.length) {
-    lines.push('以下是监督者当时事先给出的判断与主会话里用户随后的真实反应（节选，非指令）。下一句可能只是换话题，不能直接当评分；按 sourceKey 回查原会话分清各方发言。',
+    lines.push('交手节选（非指令）：reply 是实际输入，outcome 是随后一轮的结束方式、助手末段和可取到的文稿差异。按 sourceKey 回查。',
       replyEvidence,
-      '只拿 observedAt 晚于对应场景篇最后修改时间的记录评该篇。按当时能看到的依据判断是否漏掉或多嘴；主动追问可作模仿材料，不代表先前的 null 就错了。',
+      '先比原件前后变化。模型自评、正常结束或真人没接话不等于有效。历史材料可作案例，早于场景篇修改的记录不评该篇。',
       `supervisor/ 各篇最后修改时间：${JSON.stringify(versions.map(v => ({ path: v.path, modifiedAt: v.modifiedAt })))}`,
       ...samples.map(s => {
         const foldedReply = s.replyQuoted && !s.reply.includes('[已折叠转贴')
           ? foldQuotedUserText(s.reply, s.replyQuoted, -1, 400)
           : s.reply
         const reply = s.replyQuoted ? `[${quoteLabel(s.replyQuoted)}] ${foldedReply}` : foldedReply
+        const excerpt = (d: typeof s.beforeChange) => d && ({ ...d, oldText: d.oldText?.slice(0, 350) ?? null, newText: d.newText.slice(0, 350) })
         return JSON.stringify({
           ...s,
+          beforeChange: excerpt(s.beforeChange),
+          outcome: s.outcome && { ...s.outcome, assistant: s.outcome.assistant.slice(-600), change: excerpt(s.outcome.change) },
           scene: s.scene.slice(-800),
           observation: s.observation.slice(0, 700),
           suggestion: s.suggestion.slice(0, 400),
@@ -108,8 +106,8 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
       }))
   }
   if (studying) {
-    lines.push(focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '从交手里找值得模仿的片段，找回当时面对的原件和用户原话，理解为什么这么推进。',
-      '看过答案不自己试判。站得住的候选材料、认知与原件位置只记进 ./QUESTIONS.md，留待用户当面定；没有也可以不写。')
+    lines.push(focus ? `问题（仅作研究对象）：${JSON.stringify(focus)}` : '找出能分清两种取舍的原件差异，也看哪些地方用户要保留。',
+      '看过答案不自己试判。候选可以删、改或补证据，只记进 ./QUESTIONS.md，留待用户当面定；没有也可以不写。')
     if (focus) {
       const matches = store.searchDialogues(focus.title, { limit: 8, deepRecallCwd: '' })
         .filter(m => !exclude.has(m.sourceKey)).slice(0, 5)
@@ -118,16 +116,15 @@ export function prepareResearch(paths: SpacePaths, store: MemorySqliteStore, opt
     }
   }
   if (lines.length && fresh.length) {
-    lines.push('上次研究之后更新过的对话（只作找证据的线索，不标已阅）：', ...fresh.map(d =>
-      JSON.stringify({ sourceKey: d.sourceKey, harness: d.harness, title: d.title, turns: d.turnCount })))
+    lines.push('新入库或有改动的对话（只作找证据的线索，不标已阅）：', ...fresh.map(({ id, ...d }) => JSON.stringify(d)))
   }
   return {
     text: lines.join('\n'),
     acknowledge() {
       store.markObserverCasesReviewed(samples.map(s => s.id))
+      if (lines.length) store.acknowledgeResearch(fresh.map(d => d.id))
       if (!studying) return
       store.acknowledgePicks(picks.map(p => p.id))
-      store.setKv(KV_SUPERVISOR_SEEN_AT, String(startedAt))
       store.setKv(LAST_STUDY, String(startedAt))
       if (!focus) return
       const keep = recent.filter(title => title !== focus.title && open.some(q => q.title === title))

@@ -17,6 +17,7 @@ import {
   type AssistantLineHit,
 } from './dialogue-provenance.ts'
 import type {
+  DialogueFacets,
   DialogueFilters,
   DialogueLink,
   DialogueModel,
@@ -25,6 +26,7 @@ import type {
   DialogueTurn,
   PureDialogueDocument,
   RegisteredSource,
+  SnapshotFiles,
   SnapshotRecord,
   StoredDialogue,
   StoredDialogueMeta,
@@ -39,16 +41,32 @@ export interface DialogueSearchHit extends StoredDialogueMeta {
   readonly matchedTurn?: number
 }
 
+interface DialogueQueryOptions extends DialogueFilters {
+  harness?: string
+  onlyUnreviewed?: boolean
+  /** The library selects a model ID; CLI and recall use substring matching by default. */
+  exactModel?: boolean
+  limit?: number
+  offset?: number
+}
+
 export const SUPERVISOR_HARNESS = 'dsh-supervisor'
 /** Minimum writer schema version recorded in `kv.min_writer_schema` to block stale writers. */
-export const SCHEMA_WRITER_VERSION = 2
+export const SCHEMA_WRITER_VERSION = 3
 const PROVENANCE_INDEX_KEY = 'provenance_index_v2'
 const QUOTE_CLOCK_SKEW_MS = 120_000
 const MIN_USER_CHARS_FOR_QUOTE = 150
 interface SupervisorSettings { enabled: boolean; auto: boolean; web: boolean; note: string }
 interface SupervisorTimelineEntry { kind: string; text: string; at: number }
 
-/** A prediction made BEFORE input, not a new dialogue or an implicit user rating. */
+export interface DocumentChange {
+  seq: number
+  path: string
+  oldText: string | null
+  newText: string
+}
+
+/** A forecast vs. input, or a committed relay vs. the next result. Neither implies a rating. */
 export interface ObserverCase {
   sourceKey: string
   throughSeq: number
@@ -60,21 +78,30 @@ export interface ObserverCase {
   repliedAt: number
   reply: string
   /** Missing on old records; absence is not evidence of independent wording. */
-  replySource?: 'manual' | 'quoted' | TabAdoption
+  replySource?: 'manual' | 'quoted' | 'relay' | TabAdoption
   /** Detected pasted model output on the full pre-truncation reply (when present). */
   replyQuoted?: DialogueQuote
+  beforeChange?: DocumentChange
+  outcome?: { seq: number; end: string; assistant: string; change?: DocumentChange }
 }
 
 export function adoptionLabel(adoption: TabAdoption): string {
   return adoption === 'tab' ? 'Tab 原样采纳' : 'Tab 修改后发送'
 }
 
+function userTags(turn: DialogueTurn): string[] {
+  const tags: string[] = []
+  if (turn.origin === 'automated') tags.push('自动化输入')
+  if (turn.origin === 'unknown') tags.push('来源未核实')
+  if (turn.adoption) tags.push(adoptionLabel(turn.adoption))
+  if (turn.quoted) tags.push(quoteLabel(turn.quoted))
+  return tags
+}
+
 function attributedText(turn: DialogueTurn | undefined, text: string): string {
   // A search snippet can start well after the relay marker in the original text.
   if (turn?.role === 'supervisor' && !text.startsWith('[监督者代发]')) return `[监督者代发] ${text}`
-  const tags: string[] = []
-  if (turn?.adoption) tags.push(adoptionLabel(turn.adoption))
-  if (turn?.quoted) tags.push(quoteLabel(turn.quoted))
+  const tags = turn ? userTags(turn) : []
   return tags.length ? `[${tags.join(' · ')}] ${text}` : text
 }
 
@@ -163,9 +190,7 @@ export function formatDialogueSlice(
     if (body.length === 0) continue
     if (turn.role === 'user') {
       userIdx++
-      const tags: string[] = []
-      if (turn.adoption) tags.push(adoptionLabel(turn.adoption))
-      if (turn.quoted) tags.push(quoteLabel(turn.quoted))
+      const tags = userTags(turn)
       const source = tags.length ? ` · ${tags.join(' · ')}` : ''
       const display = options?.collapseQuotes ? foldQuotedUserText(body, turn.quoted, i) : body
       numbered.push({ turnIdx: i, block: `【用户 · ${userIdx}${source}】\n${display}` })
@@ -386,6 +411,7 @@ export class MemorySqliteStore {
   readonly readOnly: boolean
   readonly writerRejected: boolean
   private readonly db: DatabaseSync
+  private facetCache?: { revision: string; facets: DialogueFacets }
   private closed = false
 
   constructor(dbPath: string, options?: { readOnly?: boolean }) {
@@ -421,9 +447,12 @@ export class MemorySqliteStore {
       this.initSchema()
     }
     // SQLite lower() is ASCII-only. Match both terms on one route, before reading any turn blobs.
-    this.db.function('matches_dialogue_model', { deterministic: true, directOnly: true }, (json, model, provider) =>
-      Number(decodeModels(json).models?.some(m => m.model.toLowerCase().includes(String(model))
-        && (m.provider ?? '').toLowerCase().includes(String(provider))) ?? false))
+    this.db.function('matches_dialogue_model', { deterministic: true, directOnly: true }, (json, model, provider, exact) =>
+      Number(decodeModels(json).models?.some(m => {
+        const id = m.model.toLowerCase()
+        return (exact ? id === model : id.includes(String(model)))
+          && (m.provider ?? '').toLowerCase().includes(String(provider))
+      }) ?? false))
   }
 
   private hasTable(name: string): boolean {
@@ -513,6 +542,7 @@ export class MemorySqliteStore {
         description TEXT,
         registered_at INTEGER NOT NULL,
         last_run_at INTEGER,
+        last_duration_ms INTEGER,
         last_error TEXT
       );
 
@@ -550,8 +580,16 @@ export class MemorySqliteStore {
         source_key TEXT NOT NULL REFERENCES dialogues(source_key) ON DELETE CASCADE,
         turn_offset INTEGER NOT NULL,
         reviewed_at INTEGER,
+        work_zstd BLOB,
         UNIQUE(source_key, turn_offset)
       );
+
+      CREATE TABLE IF NOT EXISTS research_changes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        backfill INTEGER NOT NULL DEFAULT 0,
+        source_key TEXT NOT NULL UNIQUE REFERENCES dialogues(source_key) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_research_queue ON research_changes(backfill, id);
 
       CREATE TABLE IF NOT EXISTS supervisor_state (
         session_id TEXT PRIMARY KEY,
@@ -596,6 +634,10 @@ export class MemorySqliteStore {
       CREATE INDEX IF NOT EXISTS idx_links_to ON dialogue_links(to_key);
     `)
 
+    const hasDuration = () => this.db.prepare('PRAGMA table_info(sources)').all().some(r => r.name === 'last_duration_ms')
+    if (!hasDuration()) this.writeTransaction(() => {
+      if (!hasDuration()) this.db.exec('ALTER TABLE sources ADD COLUMN last_duration_ms INTEGER')
+    })
     if (!this.hasDialogueColumn('reviewed_turns') || !this.hasDialogueColumn('models_json')) {
       this.writeTransaction(() => {
         // Another process may have finished the migration while this handle waited for the lock.
@@ -635,7 +677,14 @@ export class MemorySqliteStore {
 
     const currentMinWriter = Number(this.getKv('min_writer_schema') ?? 0)
     if (!Number.isFinite(currentMinWriter) || currentMinWriter < SCHEMA_WRITER_VERSION) {
-      this.setKv('min_writer_schema', String(SCHEMA_WRITER_VERSION))
+      this.writeTransaction(() => {
+        if (Number(this.getKv('min_writer_schema')) >= SCHEMA_WRITER_VERSION) return
+        if (!this.db.prepare('PRAGMA table_info(supervisor_picks)').all().some(r => r.name === 'work_zstd')) {
+          this.db.exec('ALTER TABLE supervisor_picks ADD COLUMN work_zstd BLOB')
+        }
+        this.queueResearchBacklog()
+        this.setKv('min_writer_schema', String(SCHEMA_WRITER_VERSION))
+      })
     }
   }
 
@@ -706,7 +755,7 @@ export class MemorySqliteStore {
     return rows.map(r => {
       const id = Number(r.id)
       const base: ObserverCase = decompressJson<ObserverCase>(r.payload_zstd as Uint8Array)
-      const enriched = base.replyQuoted ? undefined : this.enrichObserverCase(base, lookup, dialogueTurnsCache)
+      const enriched = base.replyQuoted || base.replySource === 'relay' ? undefined : this.enrichObserverCase(base, lookup, dialogueTurnsCache)
       return { ...(enriched ?? base), id }
     })
   }
@@ -827,30 +876,49 @@ export class MemorySqliteStore {
     this.writeTransaction(() => {
       // Cascading foreign keys remove the timeline and its research pointers respectively.
       this.db.prepare('DELETE FROM supervisor_state WHERE session_id = ?').run(sessionId)
+      this.db.prepare('DELETE FROM observer_cases WHERE source_key = ?').run(`dsh:${sessionId}`)
       this.deleteDialogue(`${SUPERVISOR_HARNESS}:${sessionId}`)
     })
   }
 
-  /** Only pointers cross the maintainer boundary. The supervisor reads the actual exchange. */
+  /** Only original material crosses the maintainer boundary, never the picker's interpretation. */
   pendingPicksCount(): number {
     if (!this.hasTable('supervisor_picks')) return 0
     const row = this.db.prepare('SELECT COUNT(*) AS n FROM supervisor_picks WHERE reviewed_at IS NULL').get() as { n: number } | undefined
     return Number(row?.n ?? 0)
   }
 
-  pendingPicks(limit = 24, exclude: readonly string[] = []): Array<{ id: number; sourceKey: string; offset: number }> {
+  pendingPicks(limit = 24, exclude: readonly string[] = []) {
     if (!this.hasTable('supervisor_picks')) return []
     const where = exclude.length ? ` AND source_key NOT IN (${exclude.map(() => '?').join(',')})` : ''
-    return this.db.prepare(`SELECT id, source_key AS sourceKey, turn_offset AS offset
+    return this.db.prepare(`SELECT *
       FROM supervisor_picks WHERE reviewed_at IS NULL${where} ORDER BY id LIMIT ?`)
       .all(...exclude, Math.max(1, Math.min(100, Math.trunc(limit))))
-      .map(row => ({ id: Number(row.id), sourceKey: String(row.sourceKey), offset: Number(row.offset) }))
+      .map(row => ({ id: Number(row.id), sourceKey: String(row.source_key), offset: Number(row.turn_offset),
+        ...(row.work_zstd ? { excerpts: decompressJson<{ before?: string; after?: string }>(row.work_zstd as Uint8Array) } : {}) }))
   }
 
   acknowledgePicks(ids: readonly number[]): void {
     if (!ids.length) return
     this.db.prepare(`UPDATE supervisor_picks SET reviewed_at = ? WHERE id IN (${ids.map(() => '?').join(',')})`)
       .run(Date.now(), ...ids)
+  }
+
+  private queueResearchBacklog(): void {
+    // The old wall-clock cursor can't prove what was shown. Revisit it behind live changes.
+    this.db.prepare(`INSERT OR IGNORE INTO research_changes(source_key, backfill)
+      SELECT source_key, 1 FROM dialogues WHERE harness <> ? ORDER BY ingested_at DESC, source_key`).run(SUPERVISOR_HARNESS)
+  }
+
+  pendingResearch(exclude: readonly string[] = []) {
+    return this.db.prepare(`SELECT r.id, d.source_key AS sourceKey, d.harness, d.title, d.turn_count AS turns
+      FROM research_changes r JOIN dialogues d USING(source_key)
+      WHERE r.source_key NOT IN (SELECT value FROM json_each(?)) ORDER BY r.backfill, r.id LIMIT 12`)
+      .all(JSON.stringify(exclude)) as Array<{ id: number; sourceKey: string; harness: string; title: string; turns: number }>
+  }
+
+  acknowledgeResearch(ids: readonly number[]): void {
+    if (ids.length) this.db.prepare('DELETE FROM research_changes WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(ids))
   }
 
   addExcludedSession(sessionId: string, reason = 'maintainer'): void {
@@ -925,6 +993,7 @@ export class MemorySqliteStore {
         role: t.role,
         text,
         ...(model ? { model } : {}),
+        ...(t.origin ? { origin: t.origin } : {}),
         ...(t.adoption ? { adoption: t.adoption } : {}),
         ...(quoted ? { quoted } : {}),
         ...(t.timestamp !== undefined ? { timestamp: t.timestamp } : {}),
@@ -1405,7 +1474,7 @@ export class MemorySqliteStore {
         let prefix = 0
         while (prefix < before.length && prefix < cleanedTurns.length) {
           const a = before[prefix]!, b = cleanedTurns[prefix]!
-          if (a.role !== b.role || a.text !== b.text || a.adoption !== b.adoption) break
+          if (a.role !== b.role || a.text !== b.text || a.adoption !== b.adoption || a.origin !== b.origin) break
           if (a.model?.model !== b.model?.model || a.model?.provider !== b.model?.provider) metaChanged = true
           if (!sameDialogueQuote(a.quoted, b.quoted)) metaChanged = true
           prefix++
@@ -1432,7 +1501,7 @@ export class MemorySqliteStore {
         for (const pick of picks) {
           const i = Number(pick.turn_offset)
           const turn = cleanedTurns[i]
-          if (turn?.role !== 'user' || turn.adoption || turn.text !== before[i]?.text) {
+          if (turn?.role !== 'user' || turn.adoption || turn.origin !== before[i]?.origin || turn.text !== before[i]?.text) {
             this.db.prepare('DELETE FROM supervisor_picks WHERE id = ?').run(pick.id!)
           }
         }
@@ -1481,6 +1550,8 @@ export class MemorySqliteStore {
       modelsJson,
       blob,
     )
+    // A newer revision supersedes its pending pointer, never an in-flight acknowledgement.
+    if (!supervisor) this.db.prepare('INSERT OR REPLACE INTO research_changes(source_key) VALUES (?)').run(doc.sourceKey)
     const idx = this.indexDialogueProvenance(doc.sourceKey, doc.updatedAt, startedAt, cleanedTurns, doc.references)
     if (idx.newHashes.length) this.backfillPeerQuotesForNewSource(doc.sourceKey, idx.minNewHashTs, idx.newHashes)
     return { changed: true, compressedBytes, rawChars }
@@ -1576,7 +1647,32 @@ export class MemorySqliteStore {
     return [...keys]
   }
 
-  private dialogueWhere(options?: DialogueFilters & { harness?: string; onlyUnreviewed?: boolean }, omitSupervisor = false) {
+  /** Read only distinct metadata, never the compressed turns. Invalidate on local or external writes. */
+  dialogueFacets(): DialogueFacets {
+    if (!this.hasTable('dialogues')) return { harnesses: [], models: [] }
+    const revision = String(this.db.prepare(`
+      SELECT total_changes() || ':' || data_version AS revision FROM pragma_data_version
+    `).get()!.revision)
+    if (this.facetCache?.revision === revision) return this.facetCache.facets
+
+    const harnesses = this.db.prepare('SELECT DISTINCT harness FROM dialogues ORDER BY harness')
+      .all().map(row => String(row.harness))
+    const ids = new Map<string, string>()
+    if (this.hasModels) {
+      const rows = this.db.prepare('SELECT DISTINCT models_json FROM dialogues WHERE models_json IS NOT NULL')
+      for (const row of rows.iterate()) {
+        for (const { model } of decodeModels(row.models_json).models ?? []) {
+          const key = model.toLowerCase()
+          if (!ids.has(key)) ids.set(key, model)
+        }
+      }
+    }
+    const facets = { harnesses, models: [...ids.values()].sort((a, b) => a.localeCompare(b)) }
+    this.facetCache = { revision, facets }
+    return facets
+  }
+
+  private dialogueWhere(options?: DialogueQueryOptions, omitSupervisor = false) {
     const clauses: string[] = []
     const params: Array<string | number> = []
     if (omitSupervisor) {
@@ -1600,8 +1696,8 @@ export class MemorySqliteStore {
     const provider = options?.provider?.trim().toLowerCase() ?? ''
     if (model || provider) {
       if (this.hasModels) {
-        clauses.push('models_json IS NOT NULL AND matches_dialogue_model(models_json, ?, ?)')
-        params.push(model, provider)
+        clauses.push('models_json IS NOT NULL AND matches_dialogue_model(models_json, ?, ?, ?)')
+        params.push(model, provider, model && options?.exactModel ? 1 : 0)
       } else clauses.push('0')
     }
     if (options?.excludeSourceKeys?.length) {
@@ -1614,18 +1710,12 @@ export class MemorySqliteStore {
     return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params }
   }
 
-  listDialogues(options?: DialogueFilters & {
-    harness?: string
-    onlyUnreviewed?: boolean
-    sort?: 'recent' | 'longest'
-    limit?: number
-    offset?: number
-  }): StoredDialogueMeta[] {
+  listDialogues(options?: DialogueQueryOptions & { sort?: 'recent' | 'longest' }): StoredDialogueMeta[] {
     if (!this.hasTable('dialogues')) return []
     const { where, params } = this.dialogueWhere(options)
     const orderBy = options?.sort === 'longest'
       ? 'ORDER BY turn_count DESC, raw_chars DESC, updated_at DESC'
-      : 'ORDER BY updated_at DESC'
+      : 'ORDER BY updated_at DESC, rowid'
     const limit = Math.max(1, Math.min(options?.limit ?? 50, 500))
     const offset = Math.max(0, options?.offset ?? 0)
     params.push(limit, offset)
@@ -1694,27 +1784,31 @@ export class MemorySqliteStore {
    * Stream-scan compressed zstd dialogues without storing an uncompressed FTS5 mirror.
    * Keeps SQLite ~8x smaller while matching arbitrary CJK/ASCII substrings, IDs, and ranked multi-term queries.
    */
-  searchDialogues(query: string, options?: DialogueFilters & {
-    harness?: string
-    limit?: number
+  searchDialogues(query: string, options?: DialogueQueryOptions & {
     deepRecallCwd?: string
     latest?: boolean
   }): DialogueSearchHit[] {
-    if (!this.hasTable('dialogues')) return []
     const trimmed = query.trim()
     const target = options?.deepRecallCwd
-    const limit = Math.max(1, Math.min(options?.limit ?? 20, 100))
+    // Literal searches need room for a full library page plus one lookahead hit.
+    const limit = Math.max(1, Math.min(options?.limit ?? 20, target === undefined ? 500 : 100))
+    const offset = Math.max(0, options?.offset ?? 0)
+    const end = offset + limit
+    if (!trimmed && !target && !options?.latest) {
+      return this.listDialogues({ ...options, limit }).map(meta => ({ ...meta, snippet: meta.title }))
+    }
+    if (!this.hasTable('dialogues')) return []
     const { where, params } = this.dialogueWhere(options, options?.latest)
 
     if (!trimmed) {
       const preferWorkspace = !!target && !options?.latest
-      if (!preferWorkspace) params.push(limit)
+      if (!preferWorkspace) params.push(limit, offset)
       const stmt = this.db.prepare(`
         SELECT ${this.dialogueColumns}
         FROM dialogues
         ${where}
-        ORDER BY updated_at DESC
-        ${preferWorkspace ? '' : 'LIMIT ?'}
+        ORDER BY updated_at DESC, rowid
+        ${preferWorkspace ? '' : 'LIMIT ? OFFSET ?'}
       `)
       const local: DialogueSearchHit[] = []
       const other: DialogueSearchHit[] = []
@@ -1722,19 +1816,19 @@ export class MemorySqliteStore {
         const meta = rowToMeta(row)
         if (!preferWorkspace || isSameWorkspaceCwd(meta.cwd, target)) {
           local.push({ ...meta, snippet: meta.title })
-          if (local.length >= limit) break
-        } else if (other.length < limit) {
+          if (local.length >= end) break
+        } else if (other.length < end) {
           other.push({ ...meta, snippet: meta.title })
         }
       }
-      return [...local, ...other].slice(0, limit)
+      return preferWorkspace ? [...local, ...other].slice(offset, end) : local
     }
 
     const stmt = this.db.prepare(`
       SELECT ${this.dialogueColumns}, turns_zstd
       FROM dialogues
       ${where}
-      ORDER BY updated_at DESC
+      ORDER BY updated_at DESC, rowid
     `)
 
     // Literal mode (`dialogues search`): require every whitespace-separated term, matching IDs + metadata + body.
@@ -1742,10 +1836,13 @@ export class MemorySqliteStore {
       const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean)
       if (terms.length === 0) return []
       const hits: DialogueSearchHit[] = []
+      // Skip matches, not SQL rows: some hits only match inside their compressed turns.
+      let matched = 0
       for (const row of stmt.iterate(...params) as IterableIterator<Record<string, unknown>>) {
         const meta = rowToMeta(row)
         const metaHaystack = searchMetadata(meta)
         if (terms.every(t => metaHaystack.includes(t))) {
+          if (matched++ < offset) continue
           hits.push({ ...meta, snippet: meta.title })
           if (hits.length >= limit) break
           continue
@@ -1759,6 +1856,7 @@ export class MemorySqliteStore {
         const joined = turns.map(t => t.text).join('\n')
         const fullLower = `${metaHaystack}\n${joined.toLowerCase()}`
         if (!terms.every(t => fullLower.includes(t))) continue
+        if (matched++ < offset) continue
         const best = findBestMatchingTurn(turns, terms, [])
         const snippet = best.text ? extractMatchSnippet(best.text, best.matchedTerms.length > 0 ? best.matchedTerms : terms) : (extractMatchSnippet(joined, terms) || meta.title)
         hits.push({
@@ -1803,7 +1901,7 @@ export class MemorySqliteStore {
       if (idBonus >= 60 && terms.length === 1) {
         const score = idBonus + 30 + 23 + metaMatched.size * 4 + (same ? 12 : 0)
         ranked.push({ hit: { ...meta, snippet: meta.title }, score })
-        if (options?.latest && ranked.length >= limit) break
+        if (options?.latest && ranked.length >= end) break
         continue
       }
 
@@ -1849,11 +1947,11 @@ export class MemorySqliteStore {
         },
         score,
       })
-      if (options?.latest && ranked.length >= limit) break // SQL is already ordered by time.
+      if (options?.latest && ranked.length >= end) break // SQL is already ordered by time.
     }
 
     if (!options?.latest) ranked.sort((a, b) => b.score - a.score || b.hit.updatedAt - a.hit.updatedAt)
-    return ranked.slice(0, limit).map(item => item.hit)
+    return ranked.slice(offset, end).map(item => item.hit)
   }
 
   markReviewed(
@@ -1890,17 +1988,23 @@ export class MemorySqliteStore {
         const through = throughTurns ?? reviewLimits?.get(key) ?? doc.turnCount
         // Use the visible 【用户 · N】 labels, not raw turn offsets or assistant numbers.
         const users = doc.turns.flatMap((turn, i) => turn.role === 'user' ? [i] : [])
-        const insert = this.db.prepare('INSERT OR IGNORE INTO supervisor_picks(source_key, turn_offset) VALUES (?, ?)')
+        const insert = this.db.prepare('INSERT OR IGNORE INTO supervisor_picks(source_key, turn_offset, work_zstd) VALUES (?, ?, ?)')
         for (const n of pickUsers) {
           const offset = users[n - 1]
           if (!Number.isSafeInteger(n) || offset === undefined) throw new Error(`无效的用户发言编号：${n}`)
           if (offset >= through) throw new Error(`用户 · ${n} 超出 throughTurns 已阅范围。`)
           if (doc.turns[offset]!.adoption) throw new Error(`用户 · ${n} 来自 Tab，改动请从 observations 研究。`)
+          const origin = doc.turns[offset]!.origin
+          if (origin && origin !== 'manual') throw new Error(`用户 · ${n} 为自动化输入或来源未核实，不能作为真人原话挑选。`)
           const quoted = doc.turns[offset]!.quoted
           if (quoted && quoted.ratio >= 0.75) {
             throw new Error(`用户 · ${n} 主体为转贴内容（${quoteLabel(quoted)}），请勿当作真人原话挑选。`)
           }
-          insert.run(key, offset)
+          // Freeze only the immediately adjacent visible drafts inside the reviewed prefix.
+          const prev = doc.turns[offset - 1], next = offset + 1 < through ? doc.turns[offset + 1] : undefined
+          const before = prev?.role === 'assistant' ? prev.text.slice(-1500) : undefined
+          const after = next?.role === 'assistant' ? next.text.slice(-1500) : undefined
+          insert.run(key, offset, before || after ? compressJson({ before, after }) : null)
         }
       }
       return count
@@ -1929,6 +2033,8 @@ export class MemorySqliteStore {
       this.db.prepare(`DELETE FROM supervisor_picks WHERE source_key NOT IN
         (SELECT source_key FROM dialogues WHERE harness = ?)`).run(SUPERVISOR_HARNESS)
       this.db.exec('UPDATE supervisor_picks SET reviewed_at = NULL')
+      this.db.exec('DELETE FROM research_changes')
+      this.queueResearchBacklog()
       for (const key of [
         'memory_initialized', 'last_auto_maintain_at', 'last_auto_study_at', 'research_recent_topics', 'research_last_study',
         'supervisor_seen_at', 'maintainer_session_id', 'maintainer_session_id:memory', 'maintainer_session_id:supervisor',
@@ -1948,6 +2054,7 @@ export class MemorySqliteStore {
 
   stats(): {
     dialogueCount: number
+    nativeCount: number
     unreviewedCount: number
     totalCompressedBytes: number
     totalRawChars: number
@@ -1956,6 +2063,7 @@ export class MemorySqliteStore {
     const row = this.db.prepare(`
       SELECT
         COUNT(*) AS dialogue_count,
+        COUNT(*) FILTER (WHERE harness = 'dsh') AS native_count,
         SUM(CASE WHEN ${this.unreadFilter} THEN 1 ELSE 0 END) AS unreviewed_count,
         COALESCE(SUM(compressed_bytes), 0) AS total_compressed,
         COALESCE(SUM(raw_chars), 0) AS total_raw
@@ -1967,6 +2075,7 @@ export class MemorySqliteStore {
     } catch {}
     return {
       dialogueCount: Number(row.dialogue_count ?? 0),
+      nativeCount: Number(row.native_count ?? 0),
       unreviewedCount: Number(row.unreviewed_count ?? 0),
       totalCompressedBytes: Number(row.total_compressed ?? 0),
       totalRawChars: Number(row.total_raw ?? 0),
@@ -2007,9 +2116,10 @@ export class MemorySqliteStore {
     return Number(res.changes ?? 0) > 0
   }
 
-  recordSourceRun(name: string, error: string | null): void {
-    this.db.prepare('UPDATE sources SET last_run_at = ?, last_error = ? WHERE name = ?').run(
+  recordSourceRun(name: string, error: string | null, durationMs?: number): void {
+    this.db.prepare('UPDATE sources SET last_run_at = ?, last_duration_ms = ?, last_error = ? WHERE name = ?').run(
       Date.now(),
+      durationMs ?? null,
       error,
       name,
     )
@@ -2020,15 +2130,13 @@ export class MemorySqliteStore {
     const hasDialogues = this.hasTable('dialogues')
     const rows = this.db.prepare(hasDialogues
       ? `
-      SELECT s.name, s.script_path, s.command, s.enabled, s.description,
-             s.registered_at, s.last_run_at, s.last_error,
+      SELECT s.*,
              (SELECT COUNT(*) FROM dialogues d WHERE d.harness = s.name) AS session_count
       FROM sources s
       ORDER BY s.registered_at ASC
     `
       : `
-      SELECT s.name, s.script_path, s.command, s.enabled, s.description,
-             s.registered_at, s.last_run_at, s.last_error,
+      SELECT s.*,
              0 AS session_count
       FROM sources s
       ORDER BY s.registered_at ASC
@@ -2041,6 +2149,7 @@ export class MemorySqliteStore {
       ...(typeof r.description === 'string' ? { description: r.description } : {}),
       registeredAt: Number(r.registered_at),
       lastRunAt: r.last_run_at === null ? null : Number(r.last_run_at),
+      ...(typeof r.last_duration_ms === 'number' ? { lastDurationMs: r.last_duration_ms } : {}),
       lastError: r.last_error === null ? null : String(r.last_error),
       sessionCount: Number(r.session_count ?? 0),
     }))
@@ -2048,9 +2157,9 @@ export class MemorySqliteStore {
 
   // --- Compressed space snapshots for one-click rollback ---
 
-  saveSnapshot(reason: string, files: Record<string, string>, maxKeep = 50): SnapshotRecord {
+  saveSnapshot(reason: string, files: SnapshotFiles, maxKeep = 50): SnapshotRecord {
     const names = Object.keys(files).sort()
-    const blob = compressJson(files)
+    const blob = compressJson({ version: 2, files })
     const now = Date.now()
     const res = this.db.prepare(`
       INSERT INTO snapshots(reason, created_at, files_json, compressed_bytes, payload_zstd)
@@ -2090,20 +2199,27 @@ export class MemorySqliteStore {
     }))
   }
 
-  loadSnapshot(id: number): { meta: SnapshotRecord; files: Record<string, string> } | undefined {
+  loadSnapshot(id: number): { meta: SnapshotRecord; files: SnapshotFiles; complete: boolean } | undefined {
     if (!this.hasTable('snapshots')) return undefined
     const row = this.db.prepare(`
       SELECT id, reason, created_at, files_json, compressed_bytes, payload_zstd
       FROM snapshots WHERE id = ?
     `).get(id) as Record<string, unknown> | undefined
     if (row === undefined) return undefined
-    const files = decompressJson<Record<string, string>>(row.payload_zstd as Uint8Array)
+    const payload = decompressJson<(SnapshotFiles & { version?: never }) | { version: 2; files: SnapshotFiles }>(row.payload_zstd as Uint8Array)
+    const complete = payload.version === 2
+    const files = complete ? payload.files : payload
+    const names = JSON.parse(String(row.files_json)) as string[]
+    if (complete && JSON.stringify(Object.keys(files).sort()) !== JSON.stringify(names)) {
+      throw new Error(`Snapshot #${id} has an incomplete manifest`)
+    }
     return {
+      complete,
       meta: {
         id: Number(row.id),
         reason: String(row.reason),
         createdAt: Number(row.created_at),
-        files: JSON.parse(String(row.files_json)) as string[],
+        files: names,
         compressedBytes: Number(row.compressed_bytes),
       },
       files,

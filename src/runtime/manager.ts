@@ -1,22 +1,28 @@
 /** Central MemoryRuntime orchestrating spaces, SQLite zstd stores, sync, recall, deeprecall, and background wake-ups. */
 import type { Context } from '@deepseek-ai/cordis'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   MemorySettings,
   MemorySettingsPatch,
   MemorySpaceConfig,
   MemorySpaceStatus,
-  StoredDialogueMeta,
 } from '../contracts/types.ts'
 import { buildMaintainerGuides, buildMemoryWakePrompt, buildSupervisorWakePrompt } from '../agent/prompt.ts'
-import { KV_SUPERVISOR_SEEN_AT, prepareResearch } from '../agent/research.ts'
+import { prepareResearch } from '../agent/research.ts'
 import { ObserverAgent } from '../agent/observer-model.ts'
 import { runBlindExam, showExam, type ExamReport } from '../agent/blind-exam.ts'
-import type { SupervisorInput, SupervisorView } from '../contracts/remote-schema.ts'
+import {
+  runSummarySchema, type RunSummary, type SupervisorInput, type SupervisorView,
+  type ListDialoguesInput, type ReadDialogueInput,
+} from '../contracts/remote-schema.ts'
+import { listSpaceDocuments, readSpaceBrief, readSpaceDocument } from '../storage/documents.ts'
 import { emptyView, Supervisor } from './supervisor.ts'
 import { createSupervisorHost } from './supervisor-host.ts'
 import {
   DshSessionMaintainer,
+  acquireWorkerLock,
+  defaultModel,
   ensureSpaceWorkspaceRegistered,
   maintainerSessionKey,
   maintainerWorkspaceLabel,
@@ -36,7 +42,6 @@ import {
   ensureSpaceLayout,
   MAINTAINER_ROLES,
   maintainerLayout,
-  readBriefText,
   rebuildSpaceFiles,
   readMemoryText,
   readSupervisorText,
@@ -45,13 +50,12 @@ import {
   restoreSpaceSnapshotFiles,
   writeBriefTextEnforced,
   writeExportCacheFile,
-  writeMemoryTextEnforced,
   type BriefTarget,
   type MaintainerRole,
   type SpacePaths,
 } from '../storage/space-fs.ts'
 import { normalizeMemorySettings } from '../contracts/settings.ts'
-import { writeSharedConfigPatch } from '../storage/shared-config.ts'
+import { spaceSettingsPatch, writeSharedConfigPatch } from '../storage/shared-config.ts'
 import {
   formatPureDialogueText,
   MemorySqliteStore,
@@ -106,6 +110,8 @@ export interface DeepRecallResult extends LocalDeepRecallResult {
   readonly text: string
 }
 
+type DialogueListOptions = Omit<ListDialoguesInput, 'spaceId'>
+
 export interface ExportDialogueResult {
   readonly space: string
   readonly sourceKey: string
@@ -126,8 +132,17 @@ export type MaintainerFactory = (options: {
 const KV_LAST_AUTO_MAINTAIN_AT = 'last_auto_maintain_at'
 const KV_LAST_AUTO_STUDY_AT = 'last_auto_study_at'
 const KV_MEMORY_INITIALIZED = 'memory_initialized'
+
+function lastRun(store: MemorySqliteStore, role: MaintainerRole): RunSummary | undefined {
+  const saved = store.getKv(`lastRun:${role}`)
+  if (!saved) return
+  try { return runSummarySchema.safeParse(JSON.parse(saved)).data } catch { return undefined }
+}
 const DEFAULT_QUICK_SYNC_COOLDOWN_MS = 15_000
 const DEFAULT_QUICK_SYNC_TIMEOUT_MS = 2_500
+
+type SpaceFields = ReturnType<typeof spaceSettingsPatch>
+type GlobalFields = Omit<MemorySettingsPatch, 'spaceId' | keyof SpaceFields>
 
 interface SpaceHandle {
   readonly id: string
@@ -155,8 +170,8 @@ export class MemoryRuntime {
   private schedulerBusy = false
   private disposed = false
   /** Settings changed from the settings page win over the host/shared layers for the rest of this process. */
-  private overrides: Omit<MemorySettingsPatch, 'spaceId' | 'memoryTokenLimit'> = {}
-  private readonly tokenLimitOverrides = new Map<string, number>()
+  private overrides: GlobalFields = {}
+  private readonly spaceOverrides = new Map<string, SpaceFields>()
 
   constructor(options: {
     ctx?: Context
@@ -172,12 +187,11 @@ export class MemoryRuntime {
     const base = options.getSettings
     this.getSettings = () => {
       const settings = base()
-      if (!Object.keys(this.overrides).length && !this.tokenLimitOverrides.size) return settings
+      if (!Object.keys(this.overrides).length && !this.spaceOverrides.size) return settings
       return normalizeMemorySettings({
         ...settings,
         ...this.overrides,
-        spaces: settings.spaces.map(s => this.tokenLimitOverrides.has(s.id)
-          ? { ...s, memoryTokenLimit: this.tokenLimitOverrides.get(s.id)! } : s),
+        spaces: settings.spaces.map(s => ({ ...s, ...this.spaceOverrides.get(s.id) })),
       })
     }
     this.getSessionQuery = options.getSessionQuery ?? (() => {
@@ -213,28 +227,61 @@ export class MemoryRuntime {
     return this.getSettings()
   }
 
+  /** Load the catalog only when the settings page asks, never on its overview polling loop. */
+  async modelCatalog() {
+    const ctx = this.getHostCtx()
+    const llm = ctx?.get('llm')
+    const selected = ctx && defaultModel(ctx)
+    const providers = !llm ? [] : await Promise.all(llm.listProviders().map(async ({ id, name }) => {
+      try {
+        const models = await llm.listModels(id)
+        return { id, name, models: models.map(m => ({ id: m.id, name: m.name })) }
+      } catch {
+        return { id, name, models: [], unavailable: true }
+      }
+    }))
+    return { providers, ...(selected ? { defaultModel: { provider: selected.provider, model: selected.model } } : {}) }
+  }
+
+  async modelEfforts({ provider, model }: { provider: string; model: string }) {
+    const llm = this.getHostCtx()?.get('llm')
+    if (!llm) throw new Error('DSH 模型服务尚未就绪。')
+    const info = await llm.resolveModelInfo(provider, model)
+    return info.reasoning?.efforts.map(({ id, name }) => ({ id: String(id), name })) ?? []
+  }
+
   /**
    * Apply settings-page changes now, persist them to the shared config and (inside DSH) the host profile,
    * and re-arm the scheduler. With `autoMaintain: false` the scheduler only syncs dialogues (zero tokens).
    */
   async updateSettings(patch: MemorySettingsPatch): Promise<MemorySettings> {
     const before = this.getSettings()
-    const scalars: Omit<MemorySettingsPatch, 'spaceId' | 'memoryTokenLimit'> = {}
+    const scalars: GlobalFields = {}
+    const fields = spaceSettingsPatch(patch)
+    const target = patch.spaceId ?? before.defaultSpace
+    const perSpace = Object.keys(fields).length > 0
+    if (perSpace && !before.spaces.some(s => s.id === target)) throw new Error(`记忆空间不存在：${target}`)
+    for (const choice of [fields.memoryWakeModel, fields.supervisorWakeModel]) {
+      if (!choice || choice === 'session') continue
+      const ctx = this.getHostCtx()
+      const llm = ctx?.get('llm')
+      const route = choice === 'default' ? ctx && defaultModel(ctx) : choice
+      if (!route || !llm) throw new Error('请先在 DSH 配置可用的模型。')
+      await llm.resolveCallConfig({ provider: route.provider, model: route.model,
+        ...(route.reasoningEffort ? { reasoningEffort: ReasoningEffortId(route.reasoningEffort) } : {}) })
+    }
     for (const key of ['enabled', 'autoMaintain', 'syncIntervalMinutes', 'maintainIntervalMinutes', 'idleThresholdMinutes'] as const) {
       if (patch[key] !== undefined) (scalars as Record<string, unknown>)[key] = patch[key]
     }
+    if (perSpace) patch = { ...patch, spaceId: target }
+    try { writeSharedConfigPatch(patch, this.getSettings()) } catch (error) {
+      if (fields.memoryWakeModel || fields.supervisorWakeModel) throw error
+    }
     this.overrides = { ...this.overrides, ...scalars }
-    if (patch.memoryTokenLimit !== undefined) {
-      const target = this.resolveSpaceConfig(patch.spaceId !== undefined ? { spaceId: patch.spaceId } : {}).id
-      this.tokenLimitOverrides.set(target, patch.memoryTokenLimit)
-      patch = { ...patch, spaceId: target }
-    }
+    if (perSpace) this.spaceOverrides.set(target, { ...this.spaceOverrides.get(target), ...fields })
     const after = this.getSettings()
-    try { writeSharedConfigPatch(patch, after) } catch { /* The live change still applies. */ }
     const hostPatch: Record<string, unknown> = { ...scalars }
-    if (patch.memoryTokenLimit !== undefined) {
-      hostPatch.spaces = after.spaces
-    }
+    if (perSpace) hostPatch.spaces = after.spaces
     if (Object.keys(hostPatch).length) {
       const settingsService = this.ctx?.get('settings') as { update?: (ns: string, patch: object) => Promise<void> } | undefined
       try { await settingsService?.update?.('dsh-memory-preferences', hostPatch) } catch { /* Shared config still carries it. */ }
@@ -246,19 +293,47 @@ export class MemoryRuntime {
     return after
   }
 
+  /** Browsing must neither fall back to another space nor initialize a store/layout. */
+  private documentSpace(spaceId: string) {
+    const settings = this.getSettings()
+    const space = settings.spaces.find(item => item.id === spaceId)
+    if (!space) throw new Error(`Unknown space: ${spaceId}`)
+    return { space, paths: resolveSpacePaths(settings, space) }
+  }
+
+  listDocuments(spaceId: string) {
+    return listSpaceDocuments(this.documentSpace(spaceId).paths)
+  }
+
+  readDocument(spaceId: string, path: string) {
+    return readSpaceDocument(this.documentSpace(spaceId).paths, path)
+  }
+
   /** Read either brief (MEMORY.md or SUPERVISOR.md) with its token budget. */
   readBrief(spaceId: string, target: BriefTarget): { space: string; target: BriefTarget; content: string; tokens: number; limit: number } {
-    const { handle, space } = this.getHandle(spaceId)
-    const content = readBriefText(handle.paths, target)
+    const { paths, space } = this.documentSpace(spaceId)
+    const content = readSpaceBrief(paths, target)
     return { space: space.id, target, content, tokens: estimateTokens(content), limit: space.memoryTokenLimit }
   }
 
-  /** Save either brief from the settings page, with a rollback snapshot first. */
-  saveBrief(spaceId: string, target: BriefTarget, content: string): { tokens: number; limit: number; bytes: number } {
+  /** Never snapshot or replace a tree in the middle of a plugin-initiated maintenance turn. */
+  private editFiles<T>(spaceId: string, edit: (handle: SpaceHandle, space: MemorySpaceConfig) => T): T {
     const { handle, space } = this.getHandle(spaceId)
-    handle.store.saveSnapshot(`before: manual edit ${target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'}`, captureSpaceSnapshotFiles(handle.paths))
-    const res = writeBriefTextEnforced(handle.paths, target, content, space.memoryTokenLimit)
-    return { tokens: res.tokens, limit: space.memoryTokenLimit, bytes: res.bytes }
+    if (space.id !== spaceId) throw new Error(`Unknown space: ${spaceId}`)
+    const lock = acquireWorkerLock(handle.paths)
+    if (!lock) throw new Error('本空间已有维护任务在运行，请稍后再试。')
+    try { return edit(handle, space) } finally { lock.close() }
+  }
+
+  /** Save either brief from the settings page, with a rollback snapshot first. */
+  saveBrief(spaceId: string, target: BriefTarget, content: string, expectedContent?: string): { tokens: number; limit: number; bytes: number } {
+    return this.editFiles(spaceId, (handle, space) => {
+      const current = readSpaceBrief(handle.paths, target)
+      if (expectedContent !== undefined && current !== expectedContent) throw new Error('brief-conflict')
+      handle.store.saveSnapshot(`before: manual edit ${target === 'supervisor' ? 'SUPERVISOR.md' : 'MEMORY.md'}`, captureSpaceSnapshotFiles(handle.paths))
+      const res = writeBriefTextEnforced(handle.paths, target, content, space.memoryTokenLimit)
+      return { tokens: res.tokens, limit: space.memoryTokenLimit, bytes: res.bytes }
+    })
   }
 
   private getHandle(spaceId?: string, cwd?: string): { handle: SpaceHandle; space: MemorySpaceConfig; settings: MemorySettings } {
@@ -583,6 +658,26 @@ export class MemoryRuntime {
     return showExam(JSON.parse(value) as ExamReport)
   }
 
+  /** Keep just the latest dispatched result per role, including scheduled runs. */
+  private async runMaintainer(handle: SpaceHandle, role: MaintainerRole, input: Parameters<MaintainerDriver['runTurn']>[0], syncedCount?: number) {
+    const save = (result: Partial<RunSummary>) => {
+      if (this.handles.get(handle.id) !== handle) return
+      try {
+        handle.store.setKv(`lastRun:${role}`, JSON.stringify({ at: Date.now(), syncedCount, ...result }))
+      } catch (err) {
+        this.ctx?.logger?.warn(`Cannot save ${role} run summary: ${String(err)}`)
+      }
+    }
+    try {
+      const res = await this.getDriver(handle, role).runTurn(input)
+      if (!res.skipped) save({ ran: true, reply: res.reply.length > 4000 ? res.reply.slice(0, 4000) + '…' : res.reply })
+      return res
+    } catch (err) {
+      save({ ran: false, error: String(err).slice(0, 1000) })
+      throw err
+    }
+  }
+
   /** Memory maintenance can advance only the reviewed prefix of dialogues eligible at dispatch. */
   async maintainSpace(
     spaceId?: string,
@@ -624,13 +719,13 @@ export class MemoryRuntime {
       hasPendingGuideUpstream: fs.existsSync(handle.paths.memoryAgentsUpstreamFile),
     })
 
-    const res = await this.getDriver(handle, 'memory').runTurn({
+    const res = await this.runMaintainer(handle, 'memory', {
       prompt,
       reviewLimits: new Map(eligible.map(d => [d.sourceKey, d.turnCount])),
       snapshotReason: manual ? 'manual memory maintenance' : `auto memory maintenance (${eligible.length} dialogues)`,
       ...(manual ? {} : { skipIfQueued: true }),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
-    })
+    }, sync.totalIngested)
     if (res.skipped === true) {
       return { space: space.id, ran: false, sync }
     }
@@ -641,7 +736,7 @@ export class MemoryRuntime {
 
   /**
    * Supervisor maintainer: researches how to imitate and align with the user. Its own cursors are
-   * `observer_cases.reviewed_at`, the QUESTIONS.md rotation and `supervisor_seen_at`; it never consumes
+   * `observer_cases.reviewed_at`, the QUESTIONS.md rotation and `research_changes`; it never consumes
    * `dialogues.reviewed_at`. Background wakes only research; supervisor/ is settled face to face.
    */
   async studySpace(
@@ -676,7 +771,7 @@ export class MemoryRuntime {
       manual,
       hasPendingGuideUpstream: fs.existsSync(handle.paths.supervisorAgentsUpstreamFile),
     })
-    const res = await this.getDriver(handle, 'supervisor').runTurn({
+    const res = await this.runMaintainer(handle, 'supervisor', {
       prompt,
       snapshotReason: manual ? 'manual supervisor study' : 'auto supervisor study',
       ...(manual ? {} : { skipIfQueued: true }),
@@ -688,22 +783,17 @@ export class MemoryRuntime {
   }
 
   saveMemoryManual(spaceId: string, content: string): { tokens: number; limit: number; bytes: number } {
-    const { handle, space } = this.getHandle(spaceId)
-    const before = captureSpaceSnapshotFiles(handle.paths)
-    handle.store.saveSnapshot('before: manual edit MEMORY.md', before)
-    const res = writeMemoryTextEnforced(handle.paths, content, space.memoryTokenLimit)
-    return { tokens: res.tokens, limit: space.memoryTokenLimit, bytes: res.bytes }
+    return this.saveBrief(spaceId, 'memory', content)
   }
 
   rollbackSnapshot(spaceId: string, snapshotId: number): { restoredId: number; files: readonly string[] } {
-    const { handle } = this.getHandle(spaceId)
-    const snap = handle.store.loadSnapshot(snapshotId)
-    if (snap === undefined) {
-      throw new Error(`Snapshot #${snapshotId} not found in space "${spaceId}"`)
-    }
-    handle.store.saveSnapshot(`before: rollback to #${snapshotId}`, captureSpaceSnapshotFiles(handle.paths))
-    restoreSpaceSnapshotFiles(handle.paths, snap.files)
-    return { restoredId: snapshotId, files: snap.meta.files }
+    return this.editFiles(spaceId, handle => {
+      const snap = handle.store.loadSnapshot(snapshotId)
+      if (snap === undefined) throw new Error(`Snapshot #${snapshotId} not found in space "${spaceId}"`)
+      handle.store.saveSnapshot(`before: rollback to #${snapshotId}`, captureSpaceSnapshotFiles(handle.paths))
+      restoreSpaceSnapshotFiles(handle.paths, snap.files, snap.complete)
+      return { restoredId: snapshotId, files: snap.meta.files }
+    })
   }
 
   /** Reset one maintainer's session (or both). memory/, supervisor/, archive/ and the dialogue store are untouched. */
@@ -713,6 +803,7 @@ export class MemoryRuntime {
       const driver = handle.drivers[r]
       if (driver !== undefined) await driver.resetSession()
       else handle.store.setKv(maintainerSessionKey(r), '')
+      handle.store.setKv(`lastRun:${r}`, '')
     }
     if (!role) handle.store.setKv('maintainer_session_id', '')
   }
@@ -736,7 +827,6 @@ export class MemoryRuntime {
       }),
     })
     const counts = handle.store.resetAllReviewed()
-    handle.store.setKv(KV_SUPERVISOR_SEEN_AT, '0')
     handle.lastAutoMaintainAt = 0
     return {
       space: space.id,
@@ -756,18 +846,62 @@ export class MemoryRuntime {
     return handle.store.removeSource(name)
   }
 
-  listDialogues(spaceId: string, options?: { harness?: string; query?: string; limit?: number }): DialogueSearchHit[] {
-    const { handle } = this.getHandle(spaceId)
-    if (options?.query && options.query.trim().length > 0) {
-      return handle.store.searchDialogues(options.query, {
-        ...(options.harness !== undefined ? { harness: options.harness } : {}),
-        limit: options.limit ?? 50,
-      })
+  /** Reuse an open store, but never create or migrate a space just to browse it. */
+  private withDialogueStore<T>(spaceId: string, read: (store?: MemorySqliteStore) => T): T {
+    const { dbFile } = this.documentSpace(spaceId).paths
+    const existing = this.handles.get(spaceId)?.store
+    if (existing?.dbPath === dbFile) return read(existing)
+    if (!fs.existsSync(dbFile)) return read()
+    const store = new MemorySqliteStore(dbFile, { readOnly: true })
+    try {
+      return read(store)
+    } finally {
+      store.close()
     }
-    return handle.store.listDialogues({
-      ...(options?.harness !== undefined ? { harness: options.harness } : {}),
-      limit: options?.limit ?? 50,
-    }).map((m: StoredDialogueMeta) => ({ ...m, snippet: m.title }))
+  }
+
+  private dialogueHits(store: MemorySqliteStore | undefined, options: DialogueListOptions): DialogueSearchHit[] {
+    return store?.searchDialogues(options.query ?? '', {
+      ...(options.harness ? { harness: options.harness } : {}),
+      ...(options.model ? { model: options.model, exactModel: true } : {}),
+      onlyUnreviewed: options.unreviewedOnly ?? false,
+      offset: options.offset ?? 0,
+      limit: options.limit ?? 50,
+    }) ?? []
+  }
+
+  /** Keep the original array result and avoid a facet scan for direct runtime callers. */
+  listDialogues(spaceId: string, options: DialogueListOptions = {}): DialogueSearchHit[] {
+    return this.withDialogueStore(spaceId, store => this.dialogueHits(store, options))
+  }
+
+  listDialoguePage(spaceId: string, options: DialogueListOptions = {}) {
+    return this.withDialogueStore(spaceId, store => {
+      const limit = Math.max(1, Math.min(options.limit ?? 50, 200))
+      const hits = this.dialogueHits(store, { ...options, limit: limit + 1 })
+      return {
+        items: hits.slice(0, limit),
+        hasMore: hits.length > limit,
+        facets: store?.dialogueFacets() ?? { harnesses: [], models: [] },
+      }
+    })
+  }
+
+  readDialogue(spaceId: string, sourceKey: string, options: Pick<ReadDialogueInput, 'offset' | 'limit'> = {}) {
+    return this.withDialogueStore(spaceId, store => {
+      const doc = store?.getDialogue(sourceKey)
+      if (!store || !doc) throw new Error(`Dialogue "${sourceKey}" not found in space "${spaceId}"`)
+      const { turns, ...dialogue } = doc
+      const offset = Math.max(0, options.offset ?? 0)
+      const limit = Math.max(1, Math.min(options.limit ?? 50, 200))
+      return {
+        dialogue,
+        turns: turns.slice(offset, offset + limit),
+        related: store.relatedDialogues(sourceKey),
+        offset,
+        hasMore: offset + limit < turns.length,
+      }
+    })
   }
 
   exportDialogue(spaceId: string, sourceKey: string): ExportDialogueResult {
@@ -836,6 +970,9 @@ export class MemoryRuntime {
     const stats = handle.store.stats()
     const maintainerSessionId = this.maintainerSessionId(handle, 'memory')
     const supervisorMaintainerSessionId = this.maintainerSessionId(handle, 'supervisor')
+    const runningRoles = MAINTAINER_ROLES.filter(role => handle.drivers[role]?.isRunning())
+    const lastMemoryRun = lastRun(handle.store, 'memory')
+    const lastSupervisorRun = lastRun(handle.store, 'supervisor')
     return {
       id: space.id,
       label: space.label,
@@ -845,15 +982,21 @@ export class MemoryRuntime {
       archiveDir: handle.paths.archiveDir,
       memoryTokens: estimateTokens(memory),
       memoryTokenLimit: space.memoryTokenLimit,
+      memoryWakeModel: space.memoryWakeModel ?? 'session',
+      supervisorWakeModel: space.supervisorWakeModel ?? 'session',
       memoryBytes: Buffer.byteLength(memory, 'utf8'),
       dialogueCount: stats.dialogueCount,
+      nativeCount: stats.nativeCount,
       unreviewedCount: stats.unreviewedCount,
       dbBytes: stats.dbBytes,
       totalCompressedBytes: stats.totalCompressedBytes,
       totalRawChars: stats.totalRawChars,
       ...(maintainerSessionId ? { maintainerSessionId } : {}),
       ...(supervisorMaintainerSessionId ? { supervisorMaintainerSessionId } : {}),
-      maintainerRunning: Object.values(handle.drivers).some(d => d.isRunning()),
+      maintainerRunning: runningRoles.length > 0,
+      runningRoles,
+      ...(lastMemoryRun && { lastMemoryRun }),
+      ...(lastSupervisorRun && { lastSupervisorRun }),
       memoryMaintainerDir: handle.paths.memoryMaintainerDir,
       supervisorMaintainerDir: handle.paths.supervisorMaintainerDir,
       supervisorTokens: estimateTokens(readSupervisorText(handle.paths)),
@@ -941,10 +1084,14 @@ export class MemoryRuntime {
             || handle.store.getKv(KV_MEMORY_INITIALIZED) === '1'
           if (!initialized) continue
           if (Object.values(handle.drivers).some(d => d.isRunning())) continue
-          await this.maintainSpace(space.id, { manual: false, synced }).catch(() => {})
+          await this.maintainSpace(space.id, { manual: false, synced }).catch(error => {
+            this.ctx?.logger?.warn(`dsh-memory [${space.id}] 后台记忆维护失败：${String(error)}`)
+          })
           if (this.disposed) break
           // At most one study a day unless the supervisor produced new comparisons to look at.
-          await this.studySpace(space.id, { manual: false }).catch(() => {})
+          await this.studySpace(space.id, { manual: false }).catch(error => {
+            this.ctx?.logger?.warn(`dsh-memory [${space.id}] 后台监督研究失败：${String(error)}`)
+          })
         }
       } finally {
         this.schedulerBusy = false

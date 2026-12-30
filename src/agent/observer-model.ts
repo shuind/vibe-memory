@@ -24,7 +24,7 @@ export class ObserverAgent {
   private readonly parent: Agent
   private readonly seed: readonly SessionEvent[] | 'exam'
   private readonly active: () => boolean
-  private readonly web: boolean
+  private web: boolean
 
   constructor(ctx: Context, parent: Agent, active: () => boolean, seed: readonly SessionEvent[] | 'exam', web = false) {
     this.ctx = ctx
@@ -33,6 +33,8 @@ export class ObserverAgent {
     this.active = active
     this.web = web
   }
+
+  setWeb(allow: boolean) { this.web = allow }
 
   run(prompt: string, signal: AbortSignal, progress?: (tool: string) => void): Promise<string> {
     // Abort does not imply idle. A replacement may start only after the old driver has drained.
@@ -84,7 +86,7 @@ export class ObserverAgent {
           } else {
             // Keep the parent's native/PTC root and exact tool declarations for prefix reuse.
             presets?.composeFrom(child, parent.ctx)
-            restrictObserverTools(child, this.web)
+            restrictObserverTools(child, () => this.web && !this.ended)
           }
           child.on('agent/pre-step', async ({ agent }, next) => {
             const decision = await next()

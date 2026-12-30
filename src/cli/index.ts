@@ -832,7 +832,7 @@ async function maintenance(cmd: string, { positionals, flags }: ParsedArgs, asJs
         const snap = store.loadSnapshot(id)
         if (!snap) throw new Error(`Snapshot #${id} not found`)
         store.saveSnapshot(`before: rollback to #${id}`, captureSpaceSnapshotFiles(paths))
-        restoreSpaceSnapshotFiles(paths, snap.files)
+        restoreSpaceSnapshotFiles(paths, snap.files, snap.complete)
         process.stdout.write(`${JSON.stringify({ restoredId: id, files: snap.meta.files })}\n`)
         return 0
       }

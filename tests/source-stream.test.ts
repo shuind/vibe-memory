@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
-import { MemorySqliteStore, type UpsertDialogueInput } from '../src/storage/sqlite-store.ts'
+import { formatDialogueSlice, MemorySqliteStore, type UpsertDialogueInput } from '../src/storage/sqlite-store.ts'
 import { runRegisteredSourceScript } from '../src/sync/script-runner.ts'
 import { syncSpaceDialogues } from '../src/sync/sync-service.ts'
 
@@ -30,6 +30,30 @@ function fixture(t: TestContext) {
   const run = (options?: Parameters<typeof runRegisteredSourceScript>[3]) => runRegisteredSourceScript(source, dir, store, options)
   return { dir, store, source, script, run }
 }
+
+test('external provenance survives normalization, search and review without upgrading unknown input to human evidence', async t => {
+  const { store, script, run } = fixture(t)
+  const turns = [
+    { role: 'supervisor', text: '代替用户发送' },
+    { role: 'assistant', text: '原样输出', origin: 'manual', adoption: 'tab' },
+    { role: 'user', text: '从建议采纳', adoption: 'tab-edited' },
+    { role: 'user', text: '机器输入', origin: 'automated' },
+    { role: 'user', text: '未标来源' },
+    { role: 'user', text: '不认识的来源', origin: 'pretend' },
+    { role: 'user', text: '外部粘贴', quoted: { external: 'example', chars: 4, ratio: 1 } },
+    { role: 'user', text: '人写的', origin: 'manual' },
+  ]
+  script([`emit({...doc(1),turns:${JSON.stringify(turns)}})`])
+  assert.equal((await run()).ingested, 1)
+  const rows = store.getDialogue('alpha:1')!.turns
+  assert.equal(rows[1]!.adoption, undefined)
+  assert.equal(rows[6]!.quoted?.external, 'example')
+  assert.match(formatDialogueSlice(rows).text, /【监督者代发】[\s\S]+Tab 修改后发送[\s\S]+自动化输入[\s\S]+来源未核实/)
+  assert.match(store.searchDialogues('机器输入')[0]!.snippet, /自动化输入/)
+  for (let n = 1; n <= 5; n++) assert.throws(() => store.markReviewed(['alpha:1'], 30, [n]))
+  store.markReviewed(['alpha:1'], 31, [6])
+  assert.equal(store.pendingPicks()[0]?.offset, 7)
+})
 
 test('watermarks cover more than 500 documents plus explicit skips and stay scoped to one source', async t => {
   const { store, run, script } = fixture(t)
@@ -89,6 +113,7 @@ test('malformed NDJSON does not hide later records or leak text; UTF-8, CRLF and
   assert.match(result.error!, /line 2/)
   assert.doesNotMatch(result.error!, /private-payload/)
   assert.equal(store.listSources()[0]?.lastError, result.error)
+  assert.ok((store.listSources()[0]?.lastDurationMs ?? -1) >= 0)
   assert.equal(store.getDialogue('alpha:large')?.turns[0]?.text, '甲'.repeat(80000))
   const doc = store.getDialogue('alpha:2')!
   assert.deepEqual(doc.lastModel, { model: 'C', provider: 'q' })

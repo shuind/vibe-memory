@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { buildMaintainerTools } from '../src/agent/maintainer-tools.ts'
+import { prepareResearch } from '../src/agent/research.ts'
 import { runCli } from '../src/cli/index.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import type { DialogueTurn } from '../src/contracts/types.ts'
@@ -39,6 +40,60 @@ function fixture(t: TestContext) {
   const get = () => store.getDialogue(key)!
   return { rootDir, settings, paths, store, sync, get, open }
 }
+
+test('research acknowledges only shown revisions, including late imports, exclusions and in-flight edits', t => {
+  const { store, paths, sync, open } = fixture(t)
+  const study = (exclude: string[] = []) => prepareResearch(paths, store, { manual: true, exclude })
+  for (let i = 0; i < 14; i++) sync(turns, `dsh:${i}`)
+  const batch = study(['dsh:0'])
+  assert.match(batch.text, /"dsh:12"/)
+  assert.doesNotMatch(batch.text, /"dsh:(0|13)"/)
+  assert.equal(study(['dsh:0']).text, batch.text)
+  sync([...turns, { role: 'user', text: 'changed while studying' }], 'dsh:2')
+  batch.acknowledge()
+  store.upsertDialogue({ watermark: 'old', doc: { harness: 'dsh', sourceKey: key, sessionId: 'example', updatedAt: 1, turns } })
+  batch.acknowledge()
+  prepareResearch(paths, store, { manual: true, topic: 'separate question' }).acknowledge()
+  assert.deepEqual(open().pendingResearch().map(r => r.sourceKey), ['dsh:0', 'dsh:13', 'dsh:2', key])
+  study().acknowledge()
+  sync(turns, 'dsh:13') // watermark only
+  assert.deepEqual(store.pendingResearch(), [])
+  assert.equal(store.stats().unreviewedCount, 15)
+  store.resetAllReviewed()
+  assert.equal(store.pendingResearch().length, 12)
+  sync(turns, 'dsh:live')
+  assert.equal(store.pendingResearch()[0]?.sourceKey, 'dsh:live')
+})
+
+test('legacy research migration is once-only, even with a wall-clock cursor newer than all imports', t => {
+  const { store, paths, sync, open } = fixture(t)
+  sync(turns)
+  store.setKv('supervisor_seen_at', String(Date.now()))
+  store.setKv('min_writer_schema', '2')
+  store.close()
+  const db = new DatabaseSync(paths.dbFile)
+  db.exec('DROP TABLE research_changes; ALTER TABLE supervisor_picks DROP COLUMN work_zstd')
+  db.close()
+  const migrated = open()
+  const batch = prepareResearch(paths, migrated, { manual: true })
+  assert.match(batch.text, /dsh:example/)
+  batch.acknowledge()
+  assert.deepEqual(open().pendingResearch(), [])
+  migrated.markReviewed([key], 33, [2])
+  assert.deepEqual(migrated.pendingPicks()[0]?.excerpts, { before: 'reply' })
+})
+
+test('selected assistant excerpts survive same-path rewrites and never cross the review limit', t => {
+  const { store, sync } = fixture(t)
+  const v1 = [...turns.slice(0, 3), { role: 'assistant' as const, text: 'revision' }]
+  sync(v1)
+  store.markReviewed([key], 30, [2])
+  sync(v1.map(t => t.role === 'assistant' ? { ...t, text: 'rewritten' } : t))
+  assert.deepEqual(store.pendingPicks()[0]?.excerpts, { before: 'reply', after: 'revision' })
+  sync(v1, 'dsh:other')
+  store.markReviewed(['dsh:other'], 31, [2], 3)
+  assert.deepEqual(store.pendingPicks()[1]?.excerpts, { before: 'reply' })
+})
 
 test('legacy read-only lookups infer the cursor without DDL; migration backfills only full reviews once', t => {
   const { store, paths, sync, open } = fixture(t)

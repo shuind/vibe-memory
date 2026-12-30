@@ -17,16 +17,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentHandle, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type { MemorySpaceConfig } from '../contracts/types.ts'
 import type { MaintainerRole, SpacePaths } from '../storage/space-fs.ts'
 import { captureSpaceSnapshotFiles, ensureSpaceLayout, maintainerLayout } from '../storage/space-fs.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
 import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
 import { buildMaintainerTools, scopeSupervisorStudy } from './maintainer-tools.ts'
-import { buildMaintainerGuides } from './prompt.ts'
+import { buildMaintainerGuides, WAKE_HEADS } from './prompt.ts'
 
 export const maintainerSessionKey = (role: MaintainerRole): string => `maintainer_session_id:${role}`
 export const maintainerWorkspaceLabel = (spaceLabel: string, role: MaintainerRole): string =>
@@ -159,18 +159,32 @@ export class DshSessionMaintainer implements MaintainerDriver {
       this.ensureGuide()
       const agent = await this.ensureLiveAgent(request.signal)
       const sessionId = String(agent.id)
+      if (agent.inbox.nextTurn.length) await discardFailedAutoWake(agent, this.role)
+      request.signal?.throwIfAborted()
+      const space = this.getSpace()
+      const choice = this.role === 'memory' ? space.memoryWakeModel : space.supervisorWakeModel
+      const pinned = choice !== undefined && choice !== 'session'
       // Never interrupt the user chatting with this maintainer in the sidebar.
-      if (request.skipIfQueued || this.role === 'supervisor') {
+      if (request.skipIfQueued || this.role === 'supervisor' || pinned) {
         if (agent.status === 'running' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length) {
           if (request.skipIfQueued) return { sessionId, reply: '', skipped: true }
-          throw new Error('监督维护会话正在交流，请空闲后再研究。')
+          throw new Error('维护会话正在交流，请空闲后再试。')
         }
+      }
+      // Explicit wake choices override even a restored request header. Do not change the
+      // global DSH selection or touch the other maintainer's session.
+      const current = agent.model.current()
+      if (pinned || !current) {
+        const selection = maintainerModel(this.ctx, space, this.role)
+        if (!selection) throw missingModel()
+        if (current?.provider !== selection.provider || current.model !== selection.model
+          || current.reasoningEffort !== selection.reasoningEffort) agent.model.select(selection)
       }
       if (request.snapshotReason) {
         this.store.saveSnapshot(request.snapshotReason, captureSpaceSnapshotFiles(this.paths))
       }
       this.reviewLimits = request.reviewLimits
-      const startSeq = readSessionSeq(agent)
+      const startSeq = agent.session.seq
       const message = createUserMessage({
         content: [{ type: 'text', text: request.prompt }],
         source: { kind: 'user' },
@@ -188,7 +202,10 @@ export class DshSessionMaintainer implements MaintainerDriver {
       } else {
         await agent.whenIdle()
       }
-      const reply = await extractLatestAssistantReply(agent, startSeq)
+      // A failure before step/start returns this synthetic message to the queue.
+      // It must not block future wakes or execute later without this turn's guards.
+      if (agent.inbox.nextTurn.some(m => m.id === message.id)) agent.inbox.remove(message.id)
+      const reply = maintainerReply(await agent.session.readEvents(startSeq), message.id)
       return { sessionId, reply }
     } finally {
       endStudy?.()
@@ -236,7 +253,9 @@ export class DshSessionMaintainer implements MaintainerDriver {
       }
     }
 
-    const agentOptions = buildAgentOptions(space)
+    // Like DSH's session controller, supply a fallback on both create and resume.
+    // AgentModel.current() prefers the session's pending selection or last request.
+    const agentOptions = maintainerModel(this.ctx, space, this.role)
     const setup = (agentCtx: Context): void => {
       this.attachMaintainerCapabilities(agentCtx)
     }
@@ -261,6 +280,8 @@ export class DshSessionMaintainer implements MaintainerDriver {
       }
     }
 
+    // A restored session can carry its own selection, but a fresh one cannot.
+    if (!agentOptions) throw missingModel()
     // Make this maintainer's directory visible in DSH's sidebar so opening it natively loads its own AGENTS.md.
     await ensureSpaceWorkspaceRegistered(this.ctx, this.layout.dir, maintainerWorkspaceLabel(space.label, this.role))
 
@@ -273,7 +294,7 @@ export class DshSessionMaintainer implements MaintainerDriver {
         cwd: this.layout.dir,
         ...(space.maintainerPreset !== undefined ? { agentPreset: space.maintainerPreset } : {}),
       },
-      ...(agentOptions !== undefined ? { agentOptions } : {}),
+      agentOptions,
       ...(signal !== undefined ? { signal } : {}),
       setup,
     })
@@ -332,29 +353,56 @@ export async function ensureSpaceWorkspaceRegistered(
   }
 }
 
-function buildAgentOptions(space: MemorySpaceConfig): AgentOptions | undefined {
-  const opts: AgentOptions = {}
-  let hasAny = false
-  if (space.maintainerProvider) {
-    opts.provider = space.maintainerProvider
-    hasAny = true
-  }
-  if (space.maintainerModel) {
-    opts.model = space.maintainerModel
-    hasAny = true
-  }
-  if (space.maintainerEffort) {
-    opts.reasoningEffort = ReasoningEffortId(space.maintainerEffort)
-    hasAny = true
-  }
-  return hasAny ? opts : undefined
+export function defaultModel(ctx: Context): ModelSelection | undefined {
+  const defaults = (ctx as unknown as {
+    get(key: 'agentDefaultModel'): { currentSelection(): ModelSelection } | undefined
+  }).get('agentDefaultModel')?.currentSelection()
+  return defaults?.provider?.trim() && defaults.model?.trim() ? defaults : undefined
 }
 
-function readSessionSeq(agent: Agent): number {
-  const session = agent.session as unknown as { seq?: number; events?: readonly unknown[] } | undefined
-  if (typeof session?.seq === 'number') return session.seq
-  if (Array.isArray(session?.events)) return session.events.length
-  return 0
+function maintainerModel(ctx: Context, space: MemorySpaceConfig, role: MaintainerRole): ModelSelection | undefined {
+  const choice = role === 'memory' ? space.memoryWakeModel : space.supervisorWakeModel
+  if (choice === 'default') return defaultModel(ctx)
+  if (typeof choice === 'object') return {
+    provider: choice.provider, model: choice.model,
+    ...(choice.reasoningEffort ? { reasoningEffort: ReasoningEffortId(choice.reasoningEffort) } : {}),
+  }
+  // Keep provider/model atomic: never send work to a hybrid of two unrelated routes.
+  const { maintainerProvider: provider, maintainerModel: model, maintainerEffort } = space
+  if (provider || model) {
+    if (!provider || !model) return undefined
+    return { provider, model, ...(maintainerEffort ? { reasoningEffort: ReasoningEffortId(maintainerEffort) } : {}) }
+  }
+  const defaults = defaultModel(ctx)
+  if (!defaults) return undefined
+  return maintainerEffort ? { ...defaults, reasoningEffort: ReasoningEffortId(maintainerEffort) } : defaults
+}
+
+function missingModel(): Error {
+  return new Error('维护会话缺少模型。请成对配置 maintainerProvider 和 maintainerModel，或将两者都留空并在 DSH 选择默认模型。')
+}
+
+/** Recover pre-fix sessions only when the log proves this exact auto wake was returned. */
+async function discardFailedAutoWake(agent: Agent, role: MaintainerRole): Promise<void> {
+  const { inbox, session } = agent
+  const [queued] = inbox.nextTurn
+  if (agent.status !== 'idle' || !queued || inbox.nextTurn.length !== 1 || inbox.nextStep.length) return
+  const { auto, marker } = WAKE_HEADS[role]
+  const text = extractTextBlocks(queued.content)
+  if (!text.startsWith(`${auto}\n`) || !text.includes(marker)) return
+
+  const seq = session.seq
+  const tail = await session.readEvents(SessionLogOffset(Math.max(0, seq - 12)))
+  if (seq !== session.seq || agent.status !== 'idle') return
+  const index = tail.findLastIndex(e => e.type === 'turn/end')
+  const end = tail[index]
+  const returned = tail[index - 1]
+  if (end?.type !== 'turn/end' || end.data.reason.kind !== 'error'
+    || !end.data.reason.error.message.includes('has no provider/model')) return
+  if (returned?.type === 'agent/inbox/spliced' && returned.data.target === 'next-turn'
+    && returned.data.inserted.some(m => m.id === queued.id && extractTextBlocks(m.content) === text)) {
+    inbox.remove(queued.id)
+  }
 }
 
 async function waitIdleWithAbort(agent: Agent, signal: AbortSignal): Promise<void> {
@@ -374,33 +422,20 @@ async function waitIdleWithAbort(agent: Agent, signal: AbortSignal): Promise<voi
   if (signal.aborted) throw new Error('Maintainer turn aborted')
 }
 
-async function extractLatestAssistantReply(agent: Agent, afterSeq: number): Promise<string> {
-  type EventLike = { seq?: number; type?: string; data?: { message?: { content?: unknown } } }
-  const session = agent.session as unknown as {
-    readEvents?: (fromSeq?: number) => Promise<readonly EventLike[]>
-    snapshotEvents?: (fromSeq?: number) => readonly EventLike[]
-    events?: readonly EventLike[]
-  } | undefined
-
-  let events: readonly EventLike[] = []
-  if (typeof session?.readEvents === 'function') {
-    try {
-      events = await session.readEvents(afterSeq)
-    } catch {}
+function maintainerReply(events: readonly SessionEvent[], messageId: string): string {
+  // whenIdle also resolves on failure and can include a later sidebar turn. A pre-step
+  // failure writes turn/end before the wake was even admitted as a user/message.
+  const wake = events.findIndex(e => e.type === 'user/message' && e.data.id === messageId)
+  const end = events.slice(wake + 1).find(e => e.type === 'turn/end')
+  const reason = end?.data.reason
+  if (reason?.kind === 'error') throw new Error(`维护会话失败：${reason.error.message}`)
+  if (wake < 0 || !end || reason?.kind !== 'completed') {
+    throw new Error(`维护会话未完成：${wake < 0 ? '唤醒消息未送达' : reason?.kind ?? '缺少结束事件'}`)
   }
-  if (events.length === 0 && typeof session?.snapshotEvents === 'function') {
-    try {
-      events = session.snapshotEvents(afterSeq)
-    } catch {}
-  }
-  if (events.length === 0 && Array.isArray(session?.events)) {
-    events = session.events.filter((ev, idx) => (typeof ev.seq === 'number' ? ev.seq : idx) >= afterSeq)
-  }
-
   const replies: string[] = []
   for (const ev of events) {
-    if (ev.type === 'assistant/message') {
-      const text = extractTextBlocks(ev.data?.message?.content)
+    if (ev.type === 'assistant/message' && ev.data.turn === end.data.turn) {
+      const text = extractTextBlocks(ev.data.message.content)
       if (text.length > 0) replies.push(text)
     }
   }

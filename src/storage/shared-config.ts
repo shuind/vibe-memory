@@ -79,6 +79,7 @@ function isUntouchedDefaultSpaces(spaces: MemorySettings['spaces'] | undefined):
     && ((only.memoryTokenLimit ?? 300) === 300 || only.memoryTokenLimit === 1000)
     && !only.maintainerSessionId
     && !only.maintainerModel
+    && !only.memoryWakeModel && !only.supervisorWakeModel
 }
 
 const MERGE_SCALAR_KEYS = [
@@ -176,9 +177,17 @@ export function writeSharedConfigIfMissing(settings?: MemorySettings, configPath
 
 const SCALAR_KEYS = ['enabled', 'autoMaintain', 'syncIntervalMinutes', 'maintainIntervalMinutes', 'idleThresholdMinutes'] as const
 
+export function spaceSettingsPatch(patch: MemorySettingsPatch) {
+  return {
+    ...(patch.memoryTokenLimit !== undefined ? { memoryTokenLimit: patch.memoryTokenLimit } : {}),
+    ...(patch.memoryWakeModel !== undefined ? { memoryWakeModel: patch.memoryWakeModel } : {}),
+    ...(patch.supervisorWakeModel !== undefined ? { supervisorWakeModel: patch.supervisorWakeModel } : {}),
+  }
+}
+
 /**
  * Merge runtime-tunable settings into the shared config (`VIBE_MEMORY_CONFIG` or `~/.vibe-memory/config.json`).
- * Unrelated keys in the file are kept; a token budget change patches only the named space.
+ * Unrelated keys in the file are kept; model and token changes patch only the named space.
  */
 export function writeSharedConfigPatch(
   patch: MemorySettingsPatch,
@@ -188,7 +197,8 @@ export function writeSharedConfigPatch(
   const raw = (readSharedConfigRaw(configPath) ?? {}) as Record<string, unknown>
   const next: Record<string, unknown> = { ...raw }
   for (const key of SCALAR_KEYS) if (patch[key] !== undefined) next[key] = patch[key]
-  if (patch.memoryTokenLimit !== undefined) {
+  const fields = spaceSettingsPatch(patch)
+  if (Object.keys(fields).length) {
     const target = patch.spaceId ?? current.defaultSpace
     const spaces = Array.isArray(raw.spaces) && raw.spaces.length > 0
       ? (raw.spaces as Array<Record<string, unknown>>)
@@ -197,7 +207,7 @@ export function writeSharedConfigPatch(
       const known = current.spaces.find(s => s.id === target)
       if (known) spaces.push({ ...known })
     }
-    next.spaces = spaces.map(s => s.id === target ? { ...s, memoryTokenLimit: patch.memoryTokenLimit } : s)
+    next.spaces = spaces.map(s => s.id === target ? { ...s, ...fields } : s)
     if (!next.rootDir && current.rootDir) next.rootDir = current.rootDir
     if (!next.defaultSpace) next.defaultSpace = current.defaultSpace
   }

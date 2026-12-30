@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { MemorySettings, MemorySpaceConfig } from './types.ts'
+import { wakeModelSchema, type WakeModel } from './remote-schema.ts'
 
 export const MEMORY_SETTINGS_NAMESPACE = 'dsh-memory' as const
 
@@ -24,6 +25,10 @@ export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
   spaces: [DEFAULT_SPACE_CONFIG],
 }
 
+const wakeModelSetting = z.union([z.const('session'), z.const('default'), z.object({
+  provider: z.string().required(), model: z.string().required(), reasoningEffort: z.string(),
+})]) as z<WakeModel>
+
 export const MEMORY_SPACE_SCHEMA: z<MemorySpaceConfig> = z.object({
   id: z.string().default('default'),
   label: z.string().default('默认'),
@@ -35,6 +40,8 @@ export const MEMORY_SPACE_SCHEMA: z<MemorySpaceConfig> = z.object({
   maintainerProvider: z.string().default(''),
   maintainerModel: z.string().default(''),
   maintainerEffort: z.string().default(''),
+  memoryWakeModel: wakeModelSetting,
+  supervisorWakeModel: wakeModelSetting,
 })
 
 export const MEMORY_SETTINGS_SCHEMA: z<MemorySettings> = z.object({
@@ -74,6 +81,8 @@ export function normalizeMemorySettings(raw?: unknown): MemorySettings {
             .map(p => p.trim())
         : [],
       memoryTokenLimit: clampInt(item?.memoryTokenLimit, 100, 16000, 300),
+      ...(item?.memoryWakeModel !== undefined ? { memoryWakeModel: wakeModelSchema.parse(item.memoryWakeModel) } : {}),
+      ...(item?.supervisorWakeModel !== undefined ? { supervisorWakeModel: wakeModelSchema.parse(item.supervisorWakeModel) } : {}),
       ...(typeof item?.maintainerSessionId === 'string' && item.maintainerSessionId.trim().length > 0
         ? { maintainerSessionId: item.maintainerSessionId.trim() }
         : {}),

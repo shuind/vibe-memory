@@ -15,6 +15,7 @@ import { decks, digest, normalize, paperFor, parseBallot, score, type Paper, typ
 export interface ExamOptions {
   domain?: string | undefined
   revision?: string | undefined
+  replace?: string | undefined
 }
 
 interface Question extends Paper {
@@ -25,7 +26,7 @@ const pending = new WeakSet<MemorySqliteStore>()
 const familyKey = (group: string) => `exam:source:${digest(group)}`
 const workKey = (work: string) => `exam:work:${digest(normalize(work))}`
 
-/** What a supervisor reads today: SUPERVISOR.md plus the scene documents. */
+/** Bounded exam excerpts, not a simulation of the live observer's tool choices. */
 function supervisorMemory(paths: SpacePaths): string[] {
   const out: string[] = []
   const brief = fs.existsSync(paths.supervisorFile) ? fs.readFileSync(paths.supervisorFile, 'utf8').trim() : ''
@@ -40,6 +41,18 @@ function supervisorMemory(paths: SpacePaths): string[] {
 
 function pick(store: MemorySqliteStore, paths: SpacePaths, options: ExamOptions) {
   const memory = supervisorMemory(paths)
+  const { revision, replace } = options
+  let after = memory
+  if (replace !== undefined) {
+    if (!replace.trim() || replace.length > 900 || revision === undefined || revision === replace) {
+      throw new Error('replace 需给出原文，revision 需给出不同的新文或空串（删除）。')
+    }
+    const matches = memory.filter(text => text.includes(replace))
+    if (matches.length !== 1 || matches[0]!.indexOf(replace) !== matches[0]!.lastIndexOf(replace)) {
+      throw new Error('原文在本次盲测的记忆节选中未唯一命中，未考试。')
+    }
+    after = memory.map(text => text.replace(replace, () => revision)).filter(text => text.trim())
+  } else if (revision) after = [...memory, revision]
   const written = normalize(memory.join('\n'))
   // A card already quoted in supervisor/ is an answer key, not a test.
   const leaked = (work: string, response: string) => written.includes(normalize(work).slice(0, 90))
@@ -54,7 +67,7 @@ function pick(store: MemorySqliteStore, paths: SpacePaths, options: ExamOptions)
     const questions: Question[] = [first, second].map(c => ({
       family: c.family, source: c.source, work: c.work, expected: c.ruling, actual: c.response,
       context: [], target: c.target,
-      before: options.revision ? memory : [], after: options.revision ? [...memory, options.revision] : memory,
+      before: revision === undefined ? [] : memory, after,
     }))
     return { domain: d.domain, questions }
   }
@@ -69,14 +82,14 @@ export async function blindExam(store: MemorySqliteStore, paths: SpacePaths, inp
   if (pending.has(store)) throw new Error('本空间已有盲测在进行。')
   pending.add(store)
   try {
-    const options = { ...input, revision: input.revision?.trim() }
+    const options = { ...input, revision: input.replace === undefined ? input.revision?.trim() : input.revision }
     const revision = options.revision
-    if (revision !== undefined && (!revision || revision.length > 900 || !store.getKv('exam:last')))
+    if (revision !== undefined && ((!revision && options.replace === undefined) || revision.length > 900 || !store.getKv('exam:last')))
       throw new Error('请先完成一批盲测，再提交最多 900 字的待验证认识。')
     const { domain, questions } = pick(store, paths, options)
     for (const q of questions) {
       const added = q.after.join('\n')
-      if (revision && (revision.includes(q.family) || q.before.some(s => s.includes(revision)))
+      if (revision && (revision.includes(q.family) || (options.replace === undefined && q.before.some(s => s.includes(revision))))
         || (normalize(q.actual).length >= 6 && normalize(added).includes(normalize(q.actual)))
         || normalize(added).includes(normalize(q.work).slice(0, 90)))
         throw new Error('参照或修订与考题重合，未考试。')
@@ -91,7 +104,9 @@ export async function blindExam(store: MemorySqliteStore, paths: SpacePaths, inp
     const gained = results.filter(r => r.result === '相符' && r.control !== '相符').length
     const lost = results.filter(r => r.result !== '相符' && r.control === '相符').length
     const report = { domain, examinedAt: Date.now(), results, gained, lost,
-      comparison: revision ? '现有 supervisor/ 与附修订' : '无记忆与现有 supervisor/',
+      comparison: revision === undefined ? '无记忆与现有 supervisor/' : options.replace === undefined
+        ? '现有 supervisor/ 与附修订' : revision ? '现有 supervisor/ 与替换版' : '现有 supervisor/ 与删减版',
+      memoryVersions: [questions[0]!.before, questions[0]!.after].map(texts => digest(JSON.stringify(texts))),
       verdict: results.length < 2 ? '单题，不判断提升' : lost ? '有退步' : !gained ? '未见增益'
         : results.every(r => r.result === '相符') ? '本组有改善，须换题复验' : '未同时分清正反例',
     }

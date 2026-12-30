@@ -115,7 +115,7 @@ function parseInlineArray(raw: string): string[] {
   return items
 }
 
-function parseOptionalFrontmatter(lines: readonly string[]): ParsedFrontmatter {
+export function parseOptionalFrontmatter(lines: readonly string[]): ParsedFrontmatter {
   if (lines.length < 3 || lines[0]!.trim() !== '---') {
     return { workspaces: [], bodyStartLine: 0 }
   }

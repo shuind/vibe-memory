@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { JSDOM } from 'jsdom'
 import { act, createElement as h, useSyncExternalStore } from 'react'
 import ts from 'typescript'
@@ -19,6 +19,8 @@ const loader = registerHooks({
   },
 })
 const client = await import('../src/entries/client.tsx')
+const { MemorySettingsTab, MemoryBundleCard } = await import('../src/client/index.tsx')
+const { zh, en, formatter } = await import('../src/client/locales.ts')
 loader.deregister()
 
 function view(): SupervisorView {
@@ -48,7 +50,7 @@ test('draft, auto and multiple human messages bypass in-flight RPCs; stale repli
   const pending = Promise.withResolvers<SupervisorView>()
   const channels = supervisorChannels(async input => {
     requests.push(input)
-    if (input.action === 'ask' || input.auto === true) return pending.promise
+    if (input.action === 'ask' || input.auto === true || input.web === true) return pending.promise
     return { ...view(), auto: input.auto ?? false }
   })
   const header = channels('a'), editor = channels('a'), sidebar = channels('a')
@@ -70,9 +72,13 @@ test('draft, auto and multiple human messages bypass in-flight RPCs; stale repli
   assert.deepEqual(requests.map(r => r.action), ['read', 'ask', 'ask', 'auto', 'draft', 'draft', 'auto'])
   assert.deepEqual(requests.slice(3).map(r => r.drafting), [true, false, true, true])
   await off
-  pending.resolve(view())
-  await Promise.all([first, second, on])
+  const grant = sidebar.run('web', { web: true })
+  assert.equal(header.hooks.supervisor.getSnapshot().web, true)
+  await sidebar.run('web', { web: false })
+  pending.resolve({ ...view(), web: true })
+  await Promise.all([first, second, on, grant])
   assert.equal(header.hooks.supervisor.getSnapshot().view?.auto, false)
+  assert.equal(header.hooks.supervisor.getSnapshot().view?.web, false)
   assert.equal(sidebar.hooks.supervisor.getSnapshot().sending, undefined)
   assert.equal(channels('b').hooks.supervisor.getSnapshot().view, undefined)
 })
@@ -105,7 +111,221 @@ test('sidebar fill is revision guarded, preserves selection and pairs only the c
   ])
 })
 
+test('maintenance model selectors save independent routes and discard the previous model effort', async t => {
+  const dom = new JSDOM('<main></main>', { pretendToBeVisual: true })
+  const { window } = dom
+  const { document } = window
+  const restore = globals({ window, document, IS_REACT_ACT_ENVIRONMENT: true })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  t.after(async () => { await act(async () => root.unmount()); window.close(); restore() })
+  const saved: unknown[] = []
+  const space = { id: 'default', label: 'Default', memoryTokenLimit: 300, totalCompressedBytes: 0, dbBytes: 0 }
+  const overview = { settings: { enabled: true, autoMaintain: false, syncIntervalMinutes: 5, maintainIntervalMinutes: 720, idleThresholdMinutes: 20 }, spaces: [space] }
+  const ok = (value: unknown) => ({ ok: true, value })
+  const api = {
+    overview: async () => ok(overview),
+    readBrief: async () => ok({ content: '', limit: 300 }), listDialogues: async () => ok({ items: [] }),
+    modelCatalog: async () => ok({ providers: [{ id: 'offline', name: 'Offline', models: [
+      { id: 'first', name: 'First' }, { id: 'second', name: 'Second' },
+    ] }] }),
+    modelEfforts: async ({ model }: { model: string }) => ok(model === 'first' ? [{ id: 'high', name: 'High' }] : []),
+    updateSettings: async (input: object) => { saved.push(input); Object.assign(space, input); return ok(overview) },
+  }
+  await act(async () => root.render(h(MemorySettingsTab, { t: (s: string) => s, bridge: { ready: Promise.resolve(), api: () => api } })))
+  const select = async (label: string, value: string) => act(async () => {
+    const el = document.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!
+    el.value = value
+    el.dispatchEvent(new window.Event('change', { bubbles: true }))
+  })
+  await select('roleMemory', 'default')
+  await select('roleSupervisor', '["offline","first"]')
+  await select('roleSupervisor · modelEffort', 'high')
+  await select('roleSupervisor', '["offline","second"]')
+  assert.equal(document.querySelector('select[aria-label="roleSupervisor · modelEffort"]'), null)
+  assert.deepEqual(saved, [
+    { spaceId: 'default', memoryWakeModel: 'default' },
+    { spaceId: 'default', supervisorWakeModel: { provider: 'offline', model: 'first' } },
+    { spaceId: 'default', supervisorWakeModel: { provider: 'offline', model: 'first', reasoningEffort: 'high' } },
+    { spaceId: 'default', supervisorWakeModel: { provider: 'offline', model: 'second' } },
+  ])
+})
+
+async function settingsPage(t: TestContext, handlers: object, bundle = false) {
+  const { window } = new JSDOM('<main></main>', { pretendToBeVisual: true })
+  const { document } = window
+  const restore = globals({ window, document, IS_REACT_ACT_ENVIRONMENT: true })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  t.after(async () => { await act(async () => root.unmount()); window.close(); restore() })
+  const space = {
+    id: 'work', label: 'Studio', memoryTokenLimit: 300, totalCompressedBytes: 100, dbBytes: 100,
+    dialogueCount: 81, unreviewedCount: 14, pendingPicksCount: 2, maintainerSessionId: '12345678-exact',
+    sources: [{ name: 'external', enabled: true, sessionCount: 3, lastDurationMs: 53, lastError: 'not installed' }],
+    snapshots: [{ id: 1, files: ['archive/example.md'], reason: 'test', compressedBytes: 123 }],
+  }
+  const overview = {
+    settings: { defaultSpace: 'work', enabled: true, autoMaintain: false, syncIntervalMinutes: 5, maintainIntervalMinutes: 720, idleThresholdMinutes: 20 },
+    spaces: [{ ...space, id: 'default', label: 'Default' }, space],
+  }
+  const saved: Record<string, unknown>[] = []
+  const jumps: string[] = []
+  const api = {
+    overview: async () => ({ ok: true, value: overview }),
+    modelCatalog: async () => ({ ok: true, value: { providers: [] } }),
+    updateSettings: async (input: Record<string, unknown>) => {
+      saved.push(input)
+      Object.assign(input.spaceId ? space : overview.settings, input)
+      return { ok: true, value: overview }
+    },
+    ...handlers,
+  }
+  await act(async () => root.render(h(bundle ? MemoryBundleCard : MemorySettingsTab, {
+    t: (key: keyof typeof zh) => zh[key], bridge: { ready: Promise.resolve(), api: () => api },
+    openSession: (id: string) => { jumps.push(id); return true },
+  })))
+  const button = (label: string) => {
+    const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes(label))
+    assert.ok(btn, `missing button ${label}`)
+    return btn
+  }
+  const click = (name: string) => act(async () => button(name).click())
+  const input = (el: HTMLElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')!.set!.call(el, value)
+    el.dispatchEvent(new window.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+  })
+  return { document, window, click, button, saved, input, jumps }
+}
+
+test('bundle card uses the configured default and dictionaries agree', async t => {
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
+  assert.equal(formatter(key => en[key])('turnRange', { a: 1, b: 8, n: 32 }), 'Turns 1–8 of 32')
+  const { document } = await settingsPage(t, {}, true)
+  assert.equal(document.querySelector('strong')?.textContent, 'Studio')
+  assert.equal(document.querySelector('.dsh-mem-pill')?.textContent, '81 场对话')
+})
+
+test('settings save valid numbers and switches immediately; reset, removal and rollback require confirmation', async t => {
+  const actions: unknown[] = []
+  const record = async (input: object) => { actions.push(input); return { ok: true, value: { ok: true } } }
+  const { document, window, click, input, saved, jumps } = await settingsPage(t, {
+    resetSession: record, removeSource: record, rollback: record,
+    syncSpace: async () => ({ ok: true, value: { ok: false, errors: ['external: not installed'] } }),
+  })
+  await click(zh.syncNow)
+  assert.match(document.querySelector('[role=alert]')!.textContent!, /external: not installed/)
+  await click('#12345678')
+  assert.deepEqual(jumps, ['12345678-exact'])
+  await click(zh.newSession)
+  assert.equal(actions.length, 0)
+  await click(zh.confirmSession)
+  assert.deepEqual(actions, [{ spaceId: 'work', role: 'memory' }])
+  await click(zh.autoMaintain)
+  await click('6h')
+  const field = document.querySelector<HTMLInputElement>(`input[aria-label="${zh.syncInterval}"]`)!
+  const blur = () => act(async () => { field.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })) })
+  await input(field, '0'); await blur()
+  assert.equal(field.getAttribute('aria-invalid'), 'true')
+  await input(field, '20'); await blur()
+  await click(zh.syncEnabled)
+  assert.deepEqual(saved, [{ autoMaintain: true }, { maintainIntervalMinutes: 360 }, { syncIntervalMinutes: 20 }, { enabled: false }])
+  await click(zh.tabSources)
+  const details = document.querySelector('details.dsh-mem-item-main')!
+  assert.match(details.textContent!, /archive\/example.md/)
+  assert.match(document.querySelector('.dsh-mem-item-main')!.textContent!, /53 毫秒/)
+  await click(zh.remove)
+  assert.equal(actions.length, 1)
+  await click(zh.confirmRemove)
+  await click(zh.rollback)
+  assert.equal(actions.length, 2)
+  await click(zh.confirmRollback)
+  assert.deepEqual(actions.slice(1), [{ spaceId: 'work', name: 'external' }, { spaceId: 'work', snapshotId: 1 }])
+})
+
+test('workbench reads real documents as text, guards dirty drafts and saves against the original brief', async t => {
+  const saves: unknown[] = []
+  const { document, click, input, button } = await settingsPage(t, {
+    listDocuments: async () => ({ ok: true, value: { items: [{ path: 'memory/notes.md', scope: 'memory', workspaces: ['/dev/code'], sizeBytes: 42 }] } }),
+    readDocument: async ({ path }) => ({ ok: true, value: { path, content: path.startsWith('memory/') ? '---\nx: y\n---\n```\n## code\n```' : '## Check\n<img src="data:,x">' } }),
+    readBrief: async () => ({ ok: true, value: { content: 'original' } }),
+    saveBrief: async input => { saves.push(input); return { ok: true, value: { tokens: 2, limit: 300 } } },
+  })
+  await click(zh.viewQuestions)
+  assert.equal(document.querySelector('[data-question=true]')?.textContent, 'Check')
+  assert.equal(document.querySelector('img,textarea'), null)
+  assert.match(button('notes.md').textContent!, /\/dev\/code/)
+  await click('notes.md')
+  assert.match(document.querySelector('.dsh-mem-md pre code')!.textContent!, /## code/)
+  await click('MEMORY.md')
+  const box = document.querySelector('textarea')!
+  await input(box, '你'.repeat(500))
+  assert.equal(button(zh.saveBrief).disabled, true)
+  await input(box, 'draft')
+  await click(zh.tabSources)
+  assert.ok(document.querySelector('[role=alertdialog]'))
+  await click(zh.cancel)
+  assert.equal(box.value, 'draft')
+  await click(zh.saveBrief)
+  assert.deepEqual(saves, [{ spaceId: 'work', target: 'memory', content: 'draft', expectedContent: 'original' }])
+  await input(box, 'discarded')
+  await click('SUPERVISOR.md')
+  await click(zh.discard)
+  assert.equal(document.querySelector('textarea')?.value, 'original')
+  assert.equal(document.querySelector('textarea')?.getAttribute('aria-label'), 'supervisor/SUPERVISOR.md')
+})
+
+test('dialogue reader passes filters through, highlights hits, folds quotes and jumps without exporting', async t => {
+  const lists: unknown[] = [], reads: unknown[] = []
+  const hit = { title: 'One', harness: 'dsh', cwd: 'C:/dev/code', sourceKey: 'dsh:1', turnCount: 24, reviewedTurns: 3,
+    snippet: 'find Needle here', lastModel: { model: 'route' }, matchedTurn: 22, compressedBytes: 100 }
+  const { document, click, input } = await settingsPage(t, {
+    listDialogues: async req => {
+      lists.push(req)
+      return { ok: true, value: { items: [hit], facets: { models: ['route'], harnesses: ['dsh', 'codex'] }, hasMore: false } }
+    },
+    readDialogue: async req => {
+      reads.push(req)
+      return { ok: true, value: { offset: req.offset, dialogue: { ...hit, title: req.sourceKey }, hasMore: false,
+        related: [{ sourceKey: 'dsh:2', title: 'Two', direction: 'outgoing', kind: 'quote', toTurn: 41 }],
+        turns: [{ role: 'user', adoption: 'tab', text: 'before\n' + 'x'.repeat(400) + '\nafter', quoted: { sourceKey: 'dsh:2', chars: 400, turn: 41, lineRange: [1, 1] } },
+          { role: 'supervisor', text: 'sent' }, { role: 'assistant', text: 'needle' }] } }
+    },
+  })
+  await click(zh.tabLibrary)
+  await click('dsh')
+  await click(zh.onlyUnread)
+  await input(document.querySelector(`select[aria-label="${zh.modelFilter}"]`)!, 'route')
+  await input(document.querySelector('input[type=search]')!, 'needle')
+  await click(zh.searchBtn)
+  assert.deepEqual(lists.at(-1), { spaceId: 'work', offset: 0, limit: 30, model: 'route', harness: 'dsh', query: 'needle', unreviewedOnly: true })
+  assert.equal(document.querySelector('.dsh-mem-snippet mark')?.textContent, 'Needle')
+  await click('One')
+  assert.deepEqual(reads[0], { spaceId: 'work', sourceKey: 'dsh:1', offset: 20, limit: 20 })
+  assert.equal(document.querySelector('[data-target=true] mark')?.textContent, 'needle')
+  assert.equal(document.querySelector('details')?.open, false)
+  assert.match(document.querySelector('.dsh-mem-turns')!.textContent!, /Tab 采纳.*监督者代发/s)
+  await click('Two')
+  assert.deepEqual(reads[1], { spaceId: 'work', sourceKey: 'dsh:2', offset: 40, limit: 20 })
+  await click(zh.back)
+  assert.deepEqual(reads[2], reads[0])
+  await click(zh.closeReader)
+  assert.equal(document.querySelector('.dsh-mem-turns'), null)
+})
+
+test('a late document reply cannot replace the selection from another space', async t => {
+  const pending = Promise.withResolvers<unknown>()
+  const { document, click, input } = await settingsPage(t, {
+    listDocuments: async () => ({ ok: true, value: { items: [] } }),
+    readBrief: async ({ spaceId }) => spaceId === 'work' ? pending.promise : { ok: true, value: { content: 'default brief' } },
+  })
+  await click(zh.tabWorkbench)
+  await input(document.querySelector(`select[aria-label="${zh.spaceLabel}"]`)!, 'default')
+  await act(async () => pending.resolve({ ok: true, value: { content: 'previous space' } }))
+  assert.equal(document.querySelector('textarea')?.value, 'default brief')
+})
+
 test('rc.1 session slots: dock, live human decision, chat while busy, draft yield, Tab and suggestion actions', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
   const dom = new JSDOM('<main></main>', { pretendToBeVisual: true })
   const { window } = dom
   const { document } = window
@@ -123,10 +343,13 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
     restore()
   })
   const calls: SupervisorInput[] = []
+  const askReceipt = Promise.withResolvers<void>()
   const snapshot = { ...view(),
-    waitingForUser: '请确认是否批准', quotaPause: 'main', retryAt: 2000, suggestion: '补一条例子', updatedAt: 12,
+    waitingForUser: '请确认是否批准', quotaPause: 'main', retryAt: Date.now() + 65_000, suggestion: '补一条例子', updatedAt: 12,
     timeline: [
-      { kind: 'observation', text: '首次观察', at: 9 }, { kind: 'suggestion', text: '旧建议', at: 10 },
+      { kind: 'observation', text: '首次观察\n二\n三\n四', at: 5 }, { kind: 'user', text: '私下问问', at: 6 },
+      { kind: 'reply', text: '私下回复', at: 7 }, { kind: 'error', text: '工具出错', at: 8 },
+      { kind: 'observation', text: '最近观察', at: 9 }, { kind: 'suggestion', text: '旧建议', at: 10 },
       { kind: 'suggestion', text: '补一条例子', at: 12 }, { kind: 'wait', text: '请确认是否批准', at: 13 },
     ],
   }
@@ -134,6 +357,12 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
     calls.push(input)
     if (input.drafting !== undefined) snapshot.drafting = input.drafting
     if (input.auto !== undefined) snapshot.auto = input.auto
+    if (input.web !== undefined) snapshot.web = input.web
+    if (input.action === 'stop' || input.action === 'start') snapshot.enabled = input.action === 'start'
+    if (input.action === 'ask' && input.text === '待发送') {
+      await askReceipt.promise
+      snapshot.timeline.push({ kind: 'user', text: input.text, at: Date.now() })
+    }
     if (input.action === 'clear') snapshot.timeline = []
     return { ok: true, value: structuredClone(snapshot) }
   } }
@@ -191,6 +420,19 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   assert.equal(document.querySelectorAll('.sv-suggestion').length, 1)
   assert.equal(document.querySelector('.dsh-mem-ghost'), null)
   const click = (label: string) => act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === label)!.click())
+  assert.equal(document.querySelectorAll('[role=switch]').length, 2)
+  await click('web')
+  assert.deepEqual(calls.at(-1), { sessionId: sid, action: 'web', web: true })
+  assert.equal(document.querySelector('[role=switch][aria-label=web]')!.getAttribute('aria-checked'), 'true')
+  assert.equal(document.querySelectorAll('.sv-meta span').length, 2, 'both sides of the private chat are marked')
+  assert.equal(document.querySelectorAll('[data-older=true]').length, 1)
+  assert.equal(document.querySelectorAll('[data-kind=observation] button').length, 1)
+  await click('svShow')
+  assert.equal(document.querySelector('.sv-observation')!.getAttribute('data-folded'), 'false')
+  await click('svHide')
+  assert.equal(document.querySelector('[role=timer]')!.textContent, 'retryTime 01:05')
+  await act(async () => t.mock.timers.tick(1000))
+  assert.equal(document.querySelector('[role=timer]')!.textContent, 'retryTime 01:04')
   await click('resume')
   await click('sendMain')
   assert.equal(calls.at(-2)?.action, 'resume')
@@ -209,10 +451,29 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   assert.equal(calls.some(c => c.action === 'auto'), false)
   const box = document.querySelector('textarea')!
   assert.equal(box.disabled, false)
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!.call(box, '直接说')
+  const writeDraft = (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!.call(box, text)
     box.dispatchEvent(new window.Event('input', { bubbles: true }))
   })
+  assert.equal(box.rows, 1)
+  await writeDraft('一\n二\n三\n四\n五\n六')
+  assert.equal(box.rows, 5)
+  await writeDraft('待发送')
+  assert.equal(box.rows, 1)
+  const enter = (options = {}) => box.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options }))
+  await act(async () => {
+    assert.equal(enter({ isComposing: true }), true)
+    assert.equal(enter({ keyCode: 229 }), true)
+    assert.equal(enter({ shiftKey: true }), true)
+  })
+  assert.equal(calls.some(c => c.action === 'ask'), false)
+  await act(async () => { assert.equal(enter(), false) })
+  assert.equal(box.value, '')
+  assert.match(document.querySelector('article[aria-busy=true]')!.textContent!, /待发送/)
+  await act(async () => { askReceipt.resolve() })
+  assert.equal(document.querySelector('article[aria-busy=true]'), null)
+  assert.equal(document.querySelector('article:last-child .sv-text')!.textContent, '待发送')
+  await writeDraft('直接说')
   await click('ask')
   assert.deepEqual(calls.at(-1), { sessionId: sid, action: 'ask', text: '直接说' })
   await act(async () => document.querySelector('[role=switch]')!.click())
@@ -242,4 +503,13 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   await click('clearYes')
   assert.equal(calls.at(-1)?.action, 'clear')
   assert.equal(input.draft, snapshot.suggestion)
+  await writeDraft('未发送的私聊')
+  await click('stop')
+  assert.equal(document.querySelectorAll('.sv-intro li').length, 3)
+  assert.equal(document.querySelector('.sv-intro [role=switch]')!.textContent, 'web')
+  await click('web')
+  await click('start')
+  assert.equal(calls.at(-1)?.action, 'start')
+  assert.equal(calls.at(-1)?.web, true)
+  assert.equal(document.querySelector('textarea')!.value, '未发送的私聊')
 })

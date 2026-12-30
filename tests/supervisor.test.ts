@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { Supervisor } from '../src/runtime/supervisor.ts'
+import { supervisorInputSchema } from '../src/contracts/remote-schema.ts'
 import { normalizeMemorySettings } from '../src/contracts/settings.ts'
 import { resolveSpacePaths } from '../src/storage/space-fs.ts'
 import { MemorySqliteStore } from '../src/storage/sqlite-store.ts'
@@ -22,7 +23,7 @@ function fixture(t: TestContext) {
   const paths = resolveSpacePaths(settings, settings.spaces[0]!)
   const store = new MemorySqliteStore(join(rootDir, 'session.sqlite'))
   const responses: unknown[] = []
-  const calls: { prompt: any; signal: AbortSignal }[] = []
+  const calls: { prompt: any; signal: AbortSignal; web: () => boolean }[] = []
   const answers: unknown[] = []
   const nextStep: UserMessage[] = [], nextTurn: UserMessage[] = []
   const cancels: unknown[] = []
@@ -50,10 +51,10 @@ function fixture(t: TestContext) {
     changed: () => {}, subscribe(fn: () => void) { host.changed = fn; return () => { host.changed = () => {} } },
   }
   const watcher = new Supervisor({ parent: parent as never, paths, store, host, active: () => true,
-    fork: prefix => {
+    fork: (prefix, web) => {
       assert.equal(prefix, events)
-      return { dispose: async () => {}, run: async (prompt, signal) => {
-        calls.push({ prompt: JSON.parse(prompt.split('\n').at(-1)!), signal })
+      return { dispose: async () => {}, setWeb: value => { web = value }, run: async (prompt, signal) => {
+        calls.push({ prompt: JSON.parse(prompt.split('\n').at(-1)!), signal, web: () => web })
         const next = await responses.shift()
         if (next instanceof Error) throw next
         return JSON.stringify(next)
@@ -73,6 +74,37 @@ function fixture(t: TestContext) {
   const end = (reason: unknown = { kind: 'completed' }) => { parent.status = 'idle'; event('turn/end', { reason }) }
   return { watcher, auto, ask, run, step, event, end, host, blocked, responses, calls, view, nextStep, nextTurn, answers, cancels, store }
 }
+
+test('网页权限实时作用于在途观察并持久化，不重启分叉，也不给私聊联网', async t => {
+  const f = fixture(t)
+  const setWeb = (web: boolean) => f.watcher.act(supervisorInputSchema.parse({ sessionId, action: 'web', web }))
+  const observation = Promise.withResolvers<unknown>()
+  const reply = Promise.withResolvers<unknown>()
+  f.responses.push(observation.promise, reply.promise, silent)
+  f.watcher.act({ sessionId, action: 'refresh' }); await tick()
+  const first = f.calls[0]!
+  assert.equal(first.web(), false)
+  assert.equal(setWeb(true).web, true)
+  assert.equal(first.web(), true)
+  assert.equal(f.store.supervisorState(sessionId)?.web, true)
+  assert.equal(setWeb(false).web, false)
+  assert.equal(first.web(), false)
+  assert.equal(f.store.supervisorState(sessionId)?.web, false)
+  assert.equal(first.signal.aborted, false)
+  assert.equal(f.calls.length, 1)
+  observation.resolve(silent); await tick()
+  setWeb(true)
+  f.ask('私下说'); await tick()
+  assert.equal(f.calls[1]!.web(), false)
+  setWeb(false); setWeb(true)
+  assert.equal(f.calls[1]!.web(), false)
+  reply.resolve({ reply: '知道了' }); await tick()
+  assert.equal(f.view().history.at(-1)?.text, '知道了')
+  f.watcher.act({ sessionId, action: 'clear' })
+  assert.equal(f.store.supervisorState(sessionId)?.web, true)
+  f.watcher.act({ sessionId, action: 'refresh' }); await tick()
+  assert.equal(f.calls[2]!.web(), true)
+})
 
 for (const kind of ['stop', 'stop_send', 'steer']) {
   test(`工具步抽检按步去重、按时节流：${kind}`, async t => {
@@ -161,7 +193,7 @@ test('读取 token 压力，运行中安排原生压缩，完成后再继续判�
   let compactions = 0
   f.host.compact = async () => { compactions++; await compacted.promise }
   f.auto(); f.run()
-  f.responses.push({ reply: '收尾后压缩', action: { kind: 'compact' } }, { observation: '已压缩', suggestion: '下一步' })
+  f.responses.push({ reply: '收尾后压缩', action: { kind: 'compact' } }, { observation: '已压缩', suggestion: '下一步', action: { kind: 'send' } })
   f.ask('给主会话压缩一下'); await tick()
   assert.equal(compactions, 0)
   assert.equal(f.calls[0]!.prompt.situation.tokens.projectedTokens, 31_000)
@@ -233,6 +265,44 @@ test('监督请求瞬时失败仅重跑未完成私聊；清空后不残留素�
   assert.equal(f.view().timeline.length, 0)
   assert.deepEqual(f.store.supervisorState(sessionId)?.timeline, [])
   assert.ok(!f.store.getDialogue(`dsh-supervisor:${sessionId}`))
+})
+
+test('缺省 action 和显式 none 都只给建议，重开托管也不补发', async t => {
+  const f = fixture(t)
+  f.auto()
+  for (const action of [undefined, { kind: 'none' }]) {
+    f.responses.push({ observation: '有分歧', suggestion: '只供选择', action })
+    f.watcher.act({ sessionId, action: 'refresh' }); await tick()
+    assert.equal(f.view().suggestion, '只供选择')
+    f.watcher.act({ sessionId, action: 'auto', auto: false }); f.auto()
+    assert.equal(f.nextTurn.length, 0)
+  }
+})
+
+test('代发只按实际入场记账，保留当时文稿差异，真人接管后不串入下一稿', async t => {
+  const f = fixture(t)
+  let seq = 1
+  const commit = (type: string, data: unknown) => f.watcher.event({ type, data, seq: seq++, time: Date.now() } as never)
+  const diff = (oldText: string, newText: string) => ({ diffs: [{ path: '第一章.md', oldText, newText }] })
+  commit('tool/result', { message: { isError: false }, meta: diff('草稿', '第一版') })
+  f.responses.push({ observation: '对照两版', action: { kind: 'send' }, suggestion: '为什么改这里' })
+  f.auto(); f.watcher.act({ sessionId, action: 'refresh' }); await tick()
+  assert.deepEqual(f.store.observerCases(), [])
+  commit('user/message', f.nextTurn.shift())
+  commit('tool/ptc-dispatch', { name: 'write', isError: false, meta: diff('第一版', '第二版') })
+  commit('tool/result', { message: { isError: true }, meta: diff('第二版', '失败的第三版') })
+  commit('assistant/message', { message: { content: '改后汇报' } })
+  commit('user/message', human('停'))
+  commit('assistant/message', { message: { content: '接管后的新稿' } })
+  const [receipt] = f.store.observerCases()
+  assert.equal(receipt?.replySource, 'relay')
+  assert.equal(receipt?.beforeChange?.newText, '第一版')
+  assert.equal(receipt?.outcome?.change?.oldText, '第一版')
+  assert.equal(receipt?.outcome?.change?.newText, '第二版')
+  assert.equal(receipt?.outcome?.end, 'user-input')
+  assert.equal(receipt?.outcome?.assistant, '改后汇报')
+  f.watcher.act({ sessionId, action: 'clear' })
+  assert.deepEqual(f.store.observerCases(), [])
 })
 
 test('建议按版本一键发送，无署名、不误计真人或复发旧卡片', async t => {

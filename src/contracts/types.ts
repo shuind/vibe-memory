@@ -1,4 +1,5 @@
 /** Core domain types for @shuind/dsh-memory. */
+import type { RunSummary, WakeModel } from './remote-schema.ts'
 
 export type TabAdoption = 'tab' | 'tab-edited'
 
@@ -52,10 +53,18 @@ export interface DialogueFilters {
   until?: number
 }
 
+/** All indexed harnesses and model IDs in a space, independent of the current page or filters. */
+export interface DialogueFacets {
+  readonly harnesses: readonly string[]
+  readonly models: readonly string[]
+}
+
 export interface DialogueTurn {
   readonly role: 'user' | 'assistant' | 'supervisor'
   readonly text: string
   readonly model?: DialogueModel
+  /** External input channel; missing on native DSH and older projections. */
+  readonly origin?: 'manual' | 'automated' | 'unknown'
   /** The user sent this message, but the supervisor supplied its initial wording. */
   readonly adoption?: TabAdoption
   /** Detected pasted model output inside a user turn (in-DB match or known external wrapper). */
@@ -112,9 +121,12 @@ export interface RegisteredSource {
   readonly description?: string
   readonly registeredAt: number
   readonly lastRunAt: number | null
+  readonly lastDurationMs?: number
   readonly lastError: string | null
   readonly sessionCount: number
 }
+
+export type SnapshotFiles = Record<string, string | { base64: string }>
 
 export interface SnapshotRecord {
   readonly id: number
@@ -124,7 +136,12 @@ export interface SnapshotRecord {
   readonly compressedBytes: number
 }
 
-export interface MemorySpaceConfig {
+export interface WakeModelSettings {
+  memoryWakeModel?: WakeModel
+  supervisorWakeModel?: WakeModel
+}
+
+export interface MemorySpaceConfig extends WakeModelSettings {
   id: string
   label: string
   path?: string
@@ -149,7 +166,11 @@ export interface MemorySettings {
   spaces: MemorySpaceConfig[]
 }
 
-export interface MemorySpaceStatus {
+export interface MemorySpaceStatus extends WakeModelSettings {
+  readonly nativeCount?: number
+  readonly runningRoles?: readonly ('memory' | 'supervisor')[]
+  readonly lastMemoryRun?: RunSummary
+  readonly lastSupervisorRun?: RunSummary
   readonly id: string
   readonly label: string
   readonly dir: string
@@ -176,13 +197,13 @@ export interface MemorySpaceStatus {
 }
 
 /** Runtime-tunable settings, editable from the settings page and persisted to the shared config. */
-export interface MemorySettingsPatch {
+export interface MemorySettingsPatch extends WakeModelSettings {
   enabled?: boolean
   autoMaintain?: boolean
   syncIntervalMinutes?: number
   maintainIntervalMinutes?: number
   idleThresholdMinutes?: number
-  /** With memoryTokenLimit: which space's index budget to change (defaults to defaultSpace). */
+  /** Target space for model and index settings (defaults to defaultSpace). */
   spaceId?: string
   memoryTokenLimit?: number
 }

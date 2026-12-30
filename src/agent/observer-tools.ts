@@ -71,10 +71,12 @@ export function sdkHint(agent: Agent): string {
     ? `${example}\n` : ''
 }
 
-export function restrictObserverTools(child: Context, web: boolean) {
+export function restrictObserverTools(child: Context, allowWeb: () => boolean) {
   function denial(exec: ToolExecution) {
     const args = exec.arguments
     if (!args || typeof args !== 'object' || 'sandbox_permissions' in args || 'justification' in args) return '旁观分叉不申请额外权限。'
+    // Recheck on every dispatch, including SDK subcalls of a previously accepted program.
+    const web = allowWeb()
     if (allowed(exec.name, web)) return
     if (exec.name === 'run_code' && !exec.parent) {
       const runtime = child.get('ptcRuntime')

@@ -403,7 +403,8 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
     description: '正文交付类的可选旁证：只从本地题库抽未用、未写进 supervisor/ 的正反交稿，对比无记忆与现有 supervisor/ 的判断。domain 限定题组；revision 提交尚未写入的假说，换新题验证。每题两个无工具新子会话独立作答后才揭晓，另计用量。',
     parameters: {
       domain: { type: 'string', description: '只考本地 judgments.json 中指定的领域。' },
-      revision: { type: 'string', description: '只给出待检验的新理解（最多900字），不能包含考题和答案。可与 domain 合用。' },
+      revision: { type: 'string', description: '待检验的新理解（最多900字），不能包含考题和答案。与 replace 同用时可传空串测试删除。' },
+      replace: { type: 'string', description: '可选：在盲测记忆节选中唯一命中的原文（最多900字），仅在实验组用 revision 替换，不写文件。' },
     },
     output: { schema: { type: 'string' }, render: (_, text) => [{type:'text', text}] },
     async execute(args, exec) {
@@ -411,6 +412,7 @@ export function buildMaintainerTools(deps: MaintainerToolsDeps): ToolDefinition[
       const result = await runBlindExam(deps.host, exec.agent, deps.store, deps.paths, {
         ...(typeof args.domain === 'string' ? { domain: args.domain } : {}),
         ...(typeof args.revision === 'string' ? { revision: args.revision } : {}),
+        ...(typeof args.replace === 'string' ? { replace: args.replace } : {}),
       }, exec.signal)
       return JSON.stringify(result)
     },

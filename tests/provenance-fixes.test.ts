@@ -335,7 +335,7 @@ test('prompt local timestamps, concise maintenance principles, and trimmed SKILL
   const skill = readFileSync(new URL('../skills/vibe-memory/SKILL.md', import.meta.url), 'utf8')
   const lineCount = skill.trim().split('\n').length
   assert.ok(lineCount >= 35 && lineCount <= 55, `Expected concise SKILL.md (got ${lineCount} lines)`)
-  assert.ok(skill.includes('at most two'))
+  assert.ok(skill.includes('Stop when the next query tests no new lead'))
   assert.ok(skill.includes('Do not silently relax'))
   assert.ok(!skill.includes('separate spaces for information that must not mix'))
 })

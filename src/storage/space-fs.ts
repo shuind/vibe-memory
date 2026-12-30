@@ -1,9 +1,10 @@
 /** Multi-space filesystem manager with hard MEMORY.md budget, mergeable AGENTS.md guide, and LRU export cache. */
 import { createHash } from 'node:crypto'
+import { isUtf8 } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { MemorySettings, MemorySpaceConfig } from '../contracts/types.ts'
+import type { MemorySettings, MemorySpaceConfig, SnapshotFiles } from '../contracts/types.ts'
 import { expandHome, resolveDefaultMemoriesRoot } from './shared-config.ts'
 import { estimateTokens } from './tokens.ts'
 
@@ -139,7 +140,7 @@ export function wrapManagedAgentsGuide(managedBody: string, tail = DEFAULT_CUSTO
 export interface AgentsGuideSyncStore {
   getKv(key: string): string | undefined
   setKv(key: string, value: string): void
-  saveSnapshot?(reason: string, files: Record<string, string>): unknown
+  saveSnapshot?(reason: string, files: SnapshotFiles): unknown
 }
 
 export type AgentsGuideSyncOutcome =
@@ -460,7 +461,7 @@ export function ensureSpaceLayout(
   }
 }
 
-export function atomicWriteText(filePath: string, content: string): void {
+export function atomicWriteText(filePath: string, content: string | Buffer): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
   fs.writeFileSync(tmp, content, 'utf8')
@@ -565,12 +566,12 @@ export function listLibraryFiles(paths: SpacePaths, maxItems = 60): string[] {
 
 const QUESTIONS_REL = 'maintainer/supervisor/QUESTIONS.md'
 const isManagedGuide = (rel: string): boolean => /^maintainer\/(?:memory|supervisor)\/AGENTS\.md$/.test(rel)
+const snapshotRoots = ['memory', 'supervisor', 'maintainer/memory', 'maintainer/supervisor', 'archive']
 
 /** Collect all user-facing memory files (memory/**, supervisor/**, maintainer/{memory,supervisor}/**, archive/**). */
 export function listSpaceContentFiles(paths: SpacePaths): string[] {
   const results: string[] = []
   const walk = (absDir: string, prefix: string): void => {
-    if (!fs.existsSync(absDir)) return
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
       if (entry.name.startsWith('.')) continue
       const abs = path.join(absDir, entry.name)
@@ -579,24 +580,22 @@ export function listSpaceContentFiles(paths: SpacePaths): string[] {
       else if (entry.isFile()) results.push(rel)
     }
   }
-  walk(paths.memoryDir, 'memory')
-  walk(paths.supervisorDir, 'supervisor')
-  walk(paths.memoryMaintainerDir, 'maintainer/memory')
-  walk(paths.supervisorMaintainerDir, 'maintainer/supervisor')
-  walk(paths.archiveDir, 'archive')
+  for (const root of snapshotRoots) {
+    const dir = path.join(paths.rootDir, root)
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (!stat.isDirectory()) throw new Error(`Invalid snapshot directory: ${dir}`)
+    walk(dir, root)
+  }
   return results.sort()
 }
 
-export function captureSpaceSnapshotFiles(paths: SpacePaths): Record<string, string> {
-  const files: Record<string, string> = {}
+export function captureSpaceSnapshotFiles(paths: SpacePaths): SnapshotFiles {
+  const files: SnapshotFiles = {}
   for (const rel of listSpaceContentFiles(paths)) {
-    const abs = resolveSafeSpacePath(paths.rootDir, rel)
-    try {
-      const stat = fs.statSync(abs)
-      if (stat.size <= 512 * 1024) {
-        files[rel] = fs.readFileSync(abs, 'utf8')
-      }
-    } catch {}
+    // A failed read must abort the backup, never turn into a deletion on rollback.
+    const bytes = fs.readFileSync(resolveSafeSpacePath(paths.rootDir, rel))
+    files[rel] = isUtf8(bytes) ? bytes.toString() : { base64: bytes.toString('base64') }
   }
   return files
 }
@@ -605,34 +604,38 @@ function normalizeSnapshotRelPath(rawRel: string): string | undefined {
   if (rawRel === 'MEMORY.md') return 'memory/MEMORY.md'
   if (rawRel === 'SUPERVISOR.md') return 'supervisor/SUPERVISOR.md'
   if (rawRel === 'QUESTIONS.md' || rawRel === 'maintainer/QUESTIONS.md' || rawRel === QUESTIONS_REL) return QUESTIONS_REL
-  if (rawRel.startsWith('library/')) return `memory/${rawRel.slice('library/'.length)}`
-  if (rawRel.startsWith('memory/') || rawRel.startsWith('supervisor/') || rawRel.startsWith('archive/')) return rawRel
+  if (rawRel.startsWith('library/')) rawRel = `memory/${rawRel.slice('library/'.length)}`
+  if (snapshotRoots.some(root => rawRel.startsWith(`${root}/`))) return rawRel
   return undefined
 }
 
-export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: Record<string, string>): void {
-  ensureSpaceLayout(paths)
-  const normalizedTarget: Record<string, string> = {}
+export function restoreSpaceSnapshotFiles(paths: SpacePaths, files: SnapshotFiles, complete = false): void {
+  const target = new Map<string, string | Buffer>()
   for (const [rawRel, content] of Object.entries(files)) {
     const mapped = normalizeSnapshotRelPath(rawRel)
-    if (mapped) normalizedTarget[mapped] = content
-  }
-  const existing = new Set(listSpaceContentFiles(paths))
-  for (const rel of existing) {
-    if (!(rel in normalizedTarget) && rel !== 'memory/MEMORY.md' && rel !== 'supervisor/SUPERVISOR.md' && !isManagedGuide(rel)) {
-      const abs = resolveSafeSpacePath(paths.rootDir, rel)
-      try { fs.rmSync(abs, { force: true }) } catch {}
+    if (!mapped && !complete) continue
+    if (!mapped || mapped.split('/').some(part => !part || part.startsWith('.') || /[\\:]/.test(part))) {
+      throw new Error(`Invalid snapshot path: ${rawRel}`)
     }
+    let dir = paths.rootDir
+    for (const part of mapped.split('/')) {
+      dir = path.join(dir, part)
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`Snapshot path crosses a link: ${mapped}`)
+    }
+    target.set(mapped, typeof content === 'string' ? content : Buffer.from(content.base64, 'base64'))
   }
-  for (const [rel, content] of Object.entries(normalizedTarget)) {
-    const abs = resolveSafeSpacePath(paths.rootDir, rel)
-    atomicWriteText(abs, content)
+  ensureSpaceLayout(paths)
+  // Legacy snapshots silently skipped large/unreadable files. Absence proves nothing.
+  const existing = complete ? listSpaceContentFiles(paths) : []
+  // Writing the old spelling can replace the existing file on a case-insensitive volume.
+  const keep = new Set([...target.keys()].map(rel => rel.toLowerCase()))
+  for (const [rel, content] of target) {
+    atomicWriteText(resolveSafeSpacePath(paths.rootDir, rel), content)
   }
-  if (!('memory/MEMORY.md' in normalizedTarget)) {
-    atomicWriteText(paths.memoryFile, '')
-  }
-  if (!('supervisor/SUPERVISOR.md' in normalizedTarget)) {
-    atomicWriteText(paths.supervisorFile, DEFAULT_SUPERVISOR_BRIEF)
+  for (const rel of existing) {
+    if (!keep.has(rel.toLowerCase()) && rel !== 'memory/MEMORY.md' && rel !== 'supervisor/SUPERVISOR.md' && !isManagedGuide(rel)) {
+      fs.rmSync(resolveSafeSpacePath(paths.rootDir, rel), { force: true })
+    }
   }
 }
 

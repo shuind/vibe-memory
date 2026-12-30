@@ -11,7 +11,8 @@
  *   - DSH_MEMORY_SOURCE_NAME: registered harness/source name
  *   - DSH_MEMORY_WATERMARKS_FILE: path to a JSON file mapping `{ [sourceKey]: watermark }`
  * - Prints NDJSON (one JSON object per line) or a single JSON array to stdout:
- *   `{ sessionId, title?, cwd?, rawPath?, startedAt?, updatedAt, watermark?, lastModel?, models?, turns: [{ role, text, timestamp?, model? }] }`
+ *   `{ sessionId, title?, cwd?, rawPath?, startedAt?, updatedAt, watermark?, lastModel?, models?, turns: [{ role, text, timestamp?, model?, origin?, adoption?, quoted? }] }`
+ *   Use role=supervisor for relays. For user turns: origin=manual|automated|unknown, adoption=tab|tab-edited.
  *   Models may be strings or `{ model, provider? }`. Emit `{ sessionId, watermark, skip: true }`
  *   to checkpoint an intentionally empty session. Only newline-terminated records survive interruption.
  */
@@ -20,6 +21,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { DialogueReference, DialogueTurn, RegisteredSource } from '../contracts/types.ts'
+import { normalizeDialogueQuote } from '../storage/dialogue-provenance.ts'
 import { normalizeDialogueModel, SUPERVISOR_HARNESS, type MemorySqliteStore, type UpsertDialogueInput } from '../storage/sqlite-store.ts'
 
 export interface ScriptRunResult {
@@ -99,13 +101,20 @@ function normalizeRecord(sourceName: string, value: unknown): UpsertDialogueInpu
   const turns: DialogueTurn[] = []
   for (const t of rawTurns) {
     if (!t || typeof t !== 'object') continue
-    const item = t as { role?: unknown; text?: unknown; timestamp?: unknown; model?: unknown }
-    if (item.role !== 'user' && item.role !== 'assistant') continue
+    const item = t as Record<string, unknown>
+    if (item.role !== 'user' && item.role !== 'assistant' && item.role !== 'supervisor') continue
     if (typeof item.text !== 'string' || item.text.trim().length === 0) continue
     const model = normalizeDialogueModel(item.model)
+    const adoption = item.adoption === 'tab' || item.adoption === 'tab-edited' ? item.adoption : undefined
+    const origin = item.origin === 'automated' ? 'automated'
+      : adoption ? undefined : item.origin === 'manual' && item.adoption == null ? 'manual' : 'unknown'
+    const quoted = item.role === 'user' ? normalizeDialogueQuote(item.quoted) : undefined
     turns.push({
       role: item.role,
       text: item.text.trim(),
+      ...(item.role === 'user' && origin ? { origin } : {}),
+      ...(item.role === 'user' && adoption && origin !== 'automated' ? { adoption } : {}),
+      ...(quoted ? { quoted } : {}),
       ...(model ? { model } : {}),
       ...(typeof item.timestamp === 'number' && Number.isFinite(item.timestamp) ? { timestamp: item.timestamp } : {}),
     })
@@ -234,6 +243,7 @@ export async function runRegisteredSourceScript(
   options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<ScriptRunResult> {
   const { name } = source
+  const started = performance.now()
   const docs: UpsertDialogueInput[] = []
   const skips: SourceSkip[] = []
   let batchBytes = 0
@@ -296,7 +306,7 @@ export async function runRegisteredSourceScript(
   } finally {
     if (wmDir) try { fs.rmSync(wmDir, { recursive: true, force: true }) } catch {}
   }
-  store.recordSourceRun(name, error ?? null)
+  store.recordSourceRun(name, error ?? null, Math.round(performance.now() - started))
   return { source: name, ingested, skipped, ...(error ? { error } : {}) }
 }
 

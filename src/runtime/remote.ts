@@ -1,7 +1,7 @@
 /** Authenticated Host TypertRemoteService for @shuind/vibe-memory UI. */
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { MEMORY_REMOTE_SERVICE, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
+import { MEMORY_REMOTE_SERVICE, type SupervisorInput, type SupervisorView, type ListDialoguesInput, type ReadDialogueInput } from '../contracts/remote-schema.ts'
 import type { MemorySettingsPatch } from '../contracts/types.ts'
 import type { BriefTarget, MaintainerRole } from '../storage/space-fs.ts'
 import type { MemoryRuntime } from './manager.ts'
@@ -22,6 +22,7 @@ export class DshMemoryRemote extends TypertRemoteService {
     const s = this.runtime.getEffectiveSettings()
     return {
       settings: {
+        defaultSpace: s.defaultSpace,
         enabled: s.enabled,
         autoMaintain: s.autoMaintain,
         syncIntervalMinutes: s.syncIntervalMinutes,
@@ -34,6 +35,14 @@ export class DshMemoryRemote extends TypertRemoteService {
 
   async overview() {
     return this.snapshotOverview()
+  }
+
+  async modelCatalog() {
+    return this.runtime.modelCatalog()
+  }
+
+  async modelEfforts(input: { provider: string; model: string }) {
+    return this.runtime.modelEfforts(input)
   }
 
   async updateSettings(input: MemorySettingsPatch) {
@@ -59,13 +68,21 @@ export class DshMemoryRemote extends TypertRemoteService {
     return this.runtime.readBrief(input.spaceId, input.target)
   }
 
-  async saveBrief(input: { spaceId: string; target: BriefTarget; content: string }) {
-    return this.runtime.saveBrief(input.spaceId, input.target, input.content)
+  async listDocuments(input: { spaceId: string }) {
+    return { items: this.runtime.listDocuments(input.spaceId) }
+  }
+
+  async readDocument(input: { spaceId: string; path: string }) {
+    return this.runtime.readDocument(input.spaceId, input.path)
+  }
+
+  async saveBrief(input: { spaceId: string; target: BriefTarget; content: string; expectedContent?: string }) {
+    return this.runtime.saveBrief(input.spaceId, input.target, input.content, input.expectedContent)
   }
 
   async syncSpace(input: { spaceId: string }) {
-    await this.runtime.syncSpace(input.spaceId)
-    return { ok: true }
+    const { errors } = await this.runtime.syncSpace(input.spaceId)
+    return errors.length ? { ok: false, errors: errors.slice(0, 5).map(error => error.slice(0, 300)) } : { ok: true }
   }
 
   async maintainNow(input: { spaceId: string }) {
@@ -111,13 +128,12 @@ export class DshMemoryRemote extends TypertRemoteService {
     return { ok: this.runtime.removeSource(input.spaceId, input.name) }
   }
 
-  async listDialogues(input: { spaceId: string; harness?: string; query?: string; limit?: number }) {
-    const items = this.runtime.listDialogues(input.spaceId, {
-      ...(input.harness !== undefined ? { harness: input.harness } : {}),
-      ...(input.query !== undefined ? { query: input.query } : {}),
-      ...(input.limit !== undefined ? { limit: input.limit } : {}),
-    })
-    return { items }
+  async listDialogues({ spaceId, ...options }: ListDialoguesInput) {
+    return this.runtime.listDialoguePage(spaceId, options)
+  }
+
+  async readDialogue({ spaceId, sourceKey, ...options }: ReadDialogueInput) {
+    return this.runtime.readDialogue(spaceId, sourceKey, options)
   }
 
   async exportDialogue(input: { spaceId: string; sourceKey: string }) {
@@ -131,11 +147,15 @@ export class DshMemoryRemote extends TypertRemoteService {
 
 const REMOTE_METHODS = [
   'overview',
+  'modelCatalog',
+  'modelEfforts',
   'updateSettings',
   'readMemory',
   'saveMemory',
   'readBrief',
   'saveBrief',
+  'listDocuments',
+  'readDocument',
   'syncSpace',
   'maintainNow',
   'studyNow',
@@ -144,6 +164,7 @@ const REMOTE_METHODS = [
   'toggleSource',
   'removeSource',
   'listDialogues',
+  'readDialogue',
   'exportDialogue',
   'supervise',
 ] as const

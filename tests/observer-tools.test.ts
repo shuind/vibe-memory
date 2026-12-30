@@ -177,6 +177,13 @@ for (const mode of hybrid ? ['PTC', 'Hybrid'] : ['PTC']) test(`observer ${mode}:
   assert.equal(await online.run('允许联网', signal), 'public')
   for (const log of logs) assert.equal(log.failed, false, log.text)
   assert.deepEqual(effects, ['web_fetch', 'web_search'])
+  // The same live child must consult the current setting, not its initial permission.
+  online.setWeb(false)
+  logs.length = 0
+  replies.push(web, call('web_search'), 'revoked')
+  assert.equal(await online.run('收回联网权限', signal), 'revoked')
+  assert.deepEqual(logs.map(log => log.failed), [true, true])
+  assert.deepEqual(effects, ['web_fetch', 'web_search'])
   assert.deepEqual(await main.agent.session.readEvents(), seed)
   assert.deepEqual(tools.getAll(main.agent), declarations)
   // A regular parent call still uses the full SDK, with both forks alive. `write` is a counter only.

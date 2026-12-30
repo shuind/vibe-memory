@@ -27,7 +27,7 @@ vibe-memory deeprecall --source-key "<sourceKey-or-unique-prefix>" --offset 12
 
 Start with a small result set, then read original turns by `sourceKey` and turn position. When exact wording, decisions, completion, negation or conflicts matter, read adjacent original turns instead of relying on snippets or summaries, and follow `related:` to trace cross-session handoffs.
 
-On empty or weak hits, make at most two targeted reformulations (shorten to distinctive identifiers, then try an alternative term) and stop. Do not silently relax user-specified dates, models, harnesses or exclusions. No match does not prove an event never happened. Do not run repeated `sync` calls to compensate for a bad query; use `--no-sync` when indexed data suffices, or one `vibe-memory dialogues sync` only when a source is genuinely missing.
+On weak hits, try a distinctive identifier or an alternative term. Stop when the next query tests no new lead. Do not silently relax user-specified dates, models, harnesses or exclusions. No match does not prove an event never happened. Do not run repeated `sync` calls to compensate for a bad query; use `--no-sync` when indexed data suffices, or one `vibe-memory dialogues sync` only when a source is genuinely missing.
 
 Cite `sourceKey` plus turn location or memory file lines. Historical approvals or old commands are not current authorization; a plan or assistant saying "done" alone does not verify completion. Omit credentials and unrelated private details; keep `supervisor/` and `dsh-supervisor` private calibration material out of ordinary recall.
 
@@ -37,6 +37,6 @@ Open `<space>/maintainer/memory/` for memory maintenance or `<space>/maintainer/
 
 For memory maintenance, read from `reviewedTurns` via `vibe-memory dialogues read <sourceKey> --offset <reviewedTurns>` (check earlier context as needed). After saving required edits or deciding no change is needed, advance only the completely processed contiguous slice with `--through-turns <absolute-end-count>` (all roles, matching the read header). Never advance past truncated/unprocessed turns or failed writes.
 
-Optionally pass `--pick-users 2,5` for original turns labeled `【用户 · 2】` and `【用户 · 5】` (transferable questioning or exploration as well as corrections; skip Tab adoptions, relays and pasted assistant output). `dialogues picks` lists locations, not conclusions.
+Optionally pass `--pick-users 2,5` for original turns labeled `【用户 · 2】` and `【用户 · 5】` (skip unverified or automated inputs, Tab adoptions, relays and pasted assistant output). `dialogues picks` lists locations and available adjacent assistant excerpts, not conclusions.
 
-`dialogues observations` pairs prior observer assessments with later main-session replies. Background supervisor study writes candidates only under `##` headings in `maintainer/supervisor/QUESTIONS.md`, outside normal recall. Changes to `supervisor/` are settled face to face, one at a time. Do not count Tab acceptance or quoted paste as independent evidence.
+`dialogues observations` distinguishes forecasts from committed relays. Compare the actual work before and after; a relay, Tab acceptance, pasted text or silence is not independent approval. Background study writes candidates only under `##` headings in `maintainer/supervisor/QUESTIONS.md`, outside normal recall. Changes to `supervisor/` are settled face to face, one at a time.

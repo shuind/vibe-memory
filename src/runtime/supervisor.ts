@@ -7,7 +7,7 @@ import { SUPERVISOR_TEXT_LIMIT, type SupervisorInput, type SupervisorView } from
 import type { SupervisorHost } from './supervisor-host.ts'
 import type { SpacePaths } from '../storage/space-fs.ts'
 import { foldQuotedUserText, quoteLabel } from '../storage/dialogue-provenance.ts'
-import { adoptionLabel, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
+import { adoptionLabel, type DocumentChange, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
 import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
 
 export const emptyView = (): SupervisorView => ({
@@ -25,7 +25,7 @@ interface ObserverOptions {
   store: MemorySqliteStore
   host: SupervisorHost
   web?: boolean | undefined
-  fork: (events: readonly SessionEvent[], web: boolean) => Pick<ObserverAgent, 'run' | 'dispose'>
+  fork: (events: readonly SessionEvent[], web: boolean) => Pick<ObserverAgent, 'run' | 'dispose' | 'setWeb'>
   active: () => boolean
 }
 
@@ -44,6 +44,29 @@ const relay = (text: string) => createUserMessage({ source: { kind: SUPERVISOR_S
   content: [{ type: 'text', text }] })
 const isRelay = (m: UserMessage) => m.source.kind === SUPERVISOR_SOURCE
 
+// Only the last successful document hunk, from result-time metadata. Never reopen a mutable path.
+function documentChange(event: SessionEvent<'tool/result' | 'tool/ptc-dispatch'>): DocumentChange | undefined {
+  if (event.type === 'tool/result' ? event.data.message.isError : event.data.isError) return
+  const meta = event.data.meta as { diffs?: unknown; stopped?: boolean; operation?: string; path?: string } | undefined
+  if (!Array.isArray(meta?.diffs) || meta.stopped) return
+  const document = /\.(?:md|markdown|txt)$/i
+  // Native SDK write stores no diff on creation. Only use the committed text, never the wrapper program.
+  if (event.type === 'tool/ptc-dispatch' && event.data.name === 'write' && meta.operation === 'create'
+    && typeof meta.path === 'string' && document.test(meta.path)) {
+    const text = (event.data.arguments as { content?: unknown } | null)?.content
+    if (typeof text === 'string') return { seq: Number(event.seq), path: meta.path, oldText: null, newText: text.slice(0, 1500) }
+  }
+  for (let i = meta.diffs.length - 1; i >= 0; i--) {
+    const d = meta.diffs[i]
+    if (typeof d?.path !== 'string' || !document.test(d.path)
+      || typeof d.newText !== 'string' || !(d.oldText === null || typeof d.oldText === 'string')) continue
+    let common = 0
+    while (common < d.newText.length && d.oldText?.[common] === d.newText[common]) common++
+    const start = Math.max(0, common - 100)
+    return { seq: Number(event.seq), path: d.path, oldText: d.oldText?.slice(start, start + 1500) ?? null, newText: d.newText.slice(start, start + 1500) }
+  }
+}
+
 /** One event-driven supervisor per live parent. No restored record is executable work. */
 export class Supervisor {
   private readonly options: ObserverOptions
@@ -54,6 +77,11 @@ export class Supervisor {
   private request: AbortController | undefined
   private child: ReturnType<ObserverOptions['fork']> | undefined
   private forecast: Forecast | undefined
+  private autoSend = false
+  private posted: { id: UserMessage['id']; forecast: Forecast } | undefined
+  private sample: ObserverCase | undefined
+  private assistant = ''
+  private change: DocumentChange | undefined
   private tab?: { suggestionAt: number; text: string; messageId?: UserMessage['id'] }
   private note = ''
   private feedback = ''
@@ -149,6 +177,7 @@ export class Supervisor {
 
   async stop(explicit = false) {
     if (!this.view.enabled) return
+    this.finishSample('observer-off')
     this.view.enabled = this.view.canAsk = false
     this.unsubscribe()
     this.cancelRetry()
@@ -200,6 +229,8 @@ export class Supervisor {
         this.note = this.feedback = this.lastBlock = ''
         this.deferredCompact = this.deferredFinal = false
         this.forecast = undefined
+        this.posted = this.sample = this.change = undefined
+        this.assistant = ''
         delete this.tab
         const { enabled, auto, web, drafting } = v
         Object.assign(v, emptyView(), { enabled, auto, web, drafting, canAsk: true, standby: auto })
@@ -215,13 +246,21 @@ export class Supervisor {
         } else if (this.tab && this.tab.suggestionAt === suggestionAt && !this.tab.messageId) delete this.tab
         break
       }
+      case 'web': {
+        if (input.web === undefined || input.web === v.web) break
+        v.web = input.web
+        // A private reply never has web permission, even if the user switches it on mid-reply.
+        if (!v.replying) this.child?.setWeb(v.web)
+        this.save()
+        break
+      }
       case 'auto': {
         this.switchVersion++
         this.setAuto(input.auto === true)
         if (v.auto && v.quotaPause === 'main' && !v.retryAt) this.resume()
         else if (v.auto && !v.busy && !v.quotaPause && !this.yielding) {
           if (host.pending().questions.length) this.blocksChanged(false, true)
-          else if (v.suggestion && parent.status === 'idle' && !v.waitingForUser) this.post(v.suggestion)
+          else if (this.autoSend && v.suggestion && parent.status === 'idle' && !v.waitingForUser) this.post(v.suggestion)
         }
         break
       }
@@ -342,6 +381,15 @@ export class Supervisor {
     this.view.suggestion = ''
   }
 
+  private finishSample(end: string, seq?: number) {
+    const sample = this.sample
+    this.sample = undefined
+    if (!sample || !this.options.active()) return
+    if (seq !== undefined) sample.outcome = { seq, end, assistant: this.assistant, ...(this.change && { change: this.change }) }
+    try { this.options.store.saveObserverCase(sample) }
+    catch { this.view.error = '本次对照未能保存。' }
+  }
+
   event(event: SessionEvent) {
     const v = this.view
     if (!v.enabled) return
@@ -357,6 +405,12 @@ export class Supervisor {
     } else if (event.type === 'user/message') {
       const relay = isRelay(event.data)
       if (!relay && !isHumanUserMessage(event.data)) return
+      const seq = Number(event.seq)
+      this.finishSample(relay ? 'another-relay' : 'user-input', seq)
+      const before = this.assistant
+      const beforeChange = this.change
+      this.assistant = ''
+      this.change = undefined
       this.queued.delete(event.data.id)
       if (!relay) {
         v.drafting = false
@@ -366,13 +420,23 @@ export class Supervisor {
       if (!v.replying) this.release()
       this.view.suggestion = ''
       this.view.activity = relay ? '监督者已代发' : '收到新消息'
-      const prediction = this.forecast
+      const receipt = this.posted?.id === event.data.id ? this.posted.forecast : undefined
+      const prediction = relay ? receipt : this.forecast
+      this.posted = undefined
       this.forecast = undefined
       const tab = this.tab && (!this.tab.messageId || this.tab.messageId === event.data.id) ? this.tab : undefined
       if (tab) delete this.tab
       const reply = extractTextBlocks(event.data.content)
       this.feedback = ''
-      if (!relay && reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
+      if (relay && reply) {
+        // Only committed messages count. A queued, withdrawn or replaced draft never becomes evidence.
+        this.sample = {
+          sourceKey: `dsh:${this.options.parent.session.id}`, throughSeq: seq - 1, observedAt: event.time,
+          scene: before, observation: '', suggestion: '', ...prediction,
+          replySeq: seq, repliedAt: event.time, reply: reply.slice(0, 2000), replySource: 'relay',
+          ...(beforeChange && { beforeChange }),
+        }
+      } else if (reply && !isSyntheticPluginPrompt(reply) && this.options.active()) {
         const adoption = tab ? (reply === tab.text ? 'tab' : 'tab-edited') : undefined
         const ownSourceKey = `dsh:${this.options.parent.session.id}`
         let quoted: ObserverCase['replyQuoted']
@@ -390,9 +454,9 @@ export class Supervisor {
           // A refresh while the user edited may have replaced the displayed forecast.
           if (prediction && (!tab || tab.suggestionAt === this.view.updatedAt)) {
             const replySource: ObserverCase['replySource'] = adoption ?? (quoted && quoted.ratio >= 0.7 ? 'quoted' : 'manual')
-            this.options.store.saveObserverCase({ ...prediction, replySeq: Number(event.seq),
+            this.sample = { ...prediction, replySeq: seq,
               repliedAt: event.time, reply: body, replySource,
-              ...(quoted ? { replyQuoted: quoted } : {}) })
+              ...(beforeChange && { beforeChange }), ...(quoted ? { replyQuoted: quoted } : {}) }
           }
         } catch { this.view.error = '本次对照未能保存。' }
       }
@@ -409,12 +473,17 @@ export class Supervisor {
         this.toolSteps = 0
         this.run('progress')
       }
-    } else if (event.type === 'tool/result' && event.data.message.isError) {
-      this.view.activity = '工具执行失败'
+    } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch') {
+      if (event.type === 'tool/result' && event.data.message.isError) this.view.activity = '工具执行失败'
+      this.change = documentChange(event) ?? this.change
     } else if (event.type === 'assistant/message') {
       const text = extractTextBlocks(event.data.message.content)
-      if (text) this.view.activity = text.slice(-180)
+      if (text) {
+        this.view.activity = text.slice(-180)
+        this.assistant = text.slice(-2000)
+      }
     } else if (event.type === 'turn/end') {
+      this.finishSample(event.data.reason.kind, Number(event.seq))
       // A rejected pre-step can consume a claim without either commit or discard.
       // Reconcile only at turn close: during pre-step an empty inbox is not proof of delivery.
       if (this.queued.size) {
@@ -463,6 +532,7 @@ export class Supervisor {
     if (!text || !active() || this.yielding || this.view.quotaPause || this.compacting || this.pendingMessages.some(isRelay)
       || block.approval || block.questions.length) throw new Error('未投递：请先处理主会话输入、排队或挂起请求。')
     const message = relay(text)
+    this.posted = this.forecast?.suggestion === text ? { id: message.id, forecast: this.forecast } : undefined
     if (steer) parent.steer(message)
     else parent.followup(message)
     this.view.sent++
@@ -563,6 +633,14 @@ export class Supervisor {
       const { session } = parent
       const events = await session.readEvents()
       signal.throwIfAborted()
+      // The observer may have been turned on after the first draft was already written.
+      if (trigger === 'start' && revision === this.revision) {
+        for (let i = events.length - 1; i >= 0 && !this.change; i--) {
+          const e = events[i]!
+          if (e.type === 'user/message') break
+          if (e.type === 'tool/result' || e.type === 'tool/ptc-dispatch') this.change = documentChange(e)
+        }
+      }
       const web = v.web && !privateChat
       const child = this.child = fork(events, web)
       const situation = { trigger, status: parent.status, tokens: host.context(), ...host.pending(),
@@ -602,6 +680,7 @@ export class Supervisor {
       if (!privateChat || suggestion || operation.kind !== 'none' || auto != null) {
         if (privateChat) this.forecast = undefined
         v.updatedAt = Math.max(now, v.updatedAt + 1)
+        this.autoSend = operation.kind === 'send'
         v.suggestion = suggestion
         if (suggestion) this.log('suggestion', suggestion)
       }

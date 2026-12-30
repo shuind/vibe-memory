@@ -6,15 +6,15 @@ import { test, type TestContext } from 'node:test'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { createUserMessage, LlmAdapter, LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { buildSessionHeader, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { createUserMessage, LlmAdapter, LlmRuntime, ReasoningEffortId, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { buildSessionHeader, SessionId, SessionLogOffset, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService, { defineTool } from '@deepseek-ai/dsh-tools'
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
-import { normalizeMemorySettings, readHostUserSettings } from '../src/contracts/settings.ts'
+import { MEMORY_SETTINGS_SCHEMA, normalizeMemorySettings, readHostUserSettings } from '../src/contracts/settings.ts'
 import { buildMemoryWakePrompt, buildSupervisorWakePrompt } from '../src/agent/prompt.ts'
 import { buildMaintainerTools } from '../src/agent/maintainer-tools.ts'
 import { DshSessionMaintainer, acquireWorkerLock } from '../src/agent/session-maintainer.ts'
@@ -28,7 +28,7 @@ import { projectDshEventsToDialogue, syncSingleDshSession } from '../src/sync/ds
 import { MemorySqliteStore, formatDialogueSlice } from '../src/storage/sqlite-store.ts'
 import { draftStage, supervisorChannels, tabDraft } from '../src/client/supervisor-channel.ts'
 import { emptyView } from '../src/runtime/supervisor.ts'
-import { overviewSchema, supervisorInputSchema } from '../src/contracts/remote-schema.ts'
+import { modelCatalogSchema, modelEffortsSchema, overviewSchema, supervisorInputSchema, updateSettingsInputSchema } from '../src/contracts/remote-schema.ts'
 
 function memory(t: TestContext, ctx?: Context) {
   const rootDir = mkdtempSync(join(tmpdir(), 'vibe-memory-'))
@@ -67,7 +67,13 @@ async function offlineHost(ctx: Context, replies: (string | typeof quota | { nam
   for (const plugin of plugins) await plugin
   const removeRoot = ctx.get('tools')!.setRoot(new NativeToolRegistry())
   const removeModel = ctx.get('llm')!.registerAdapter([provider], new class extends LlmAdapter {
-    override async resolveModel(provider: string, id: string) { return { provider, id, name: id } }
+    override async listModels(provider: string) {
+      return ['writer', 'critic', 'desktop'].map(id => ({ id, provider, name: id }))
+    }
+    override async resolveModel(provider: string, id: string) {
+      const efforts = ['low', 'high'].map(name => ({ id: ReasoningEffortId(name), name }))
+      return { provider, id, name: id, reasoning: { efforts } }
+    }
     override async *stream(): AsyncIterable<StreamChunk> {
       const next = replies.shift()
       if (!next) throw new Error('Unexpected model call')
@@ -203,7 +209,7 @@ async function offlineFork(t: TestContext, replies: (string | typeof quota)[], b
 
 test('a real DSH fork can relay a suggestion without impersonating the user or leaking private chat', async t => {
   const { main, runtime, sessionId, view, store } = await offlineFork(t, [
-    '初稿', JSON.stringify({ observation: '缺例子', suggestion: '补个例子', note: '' }), JSON.stringify({ reply: '私聊答复', action: { kind: 'none' } }),
+    '初稿', JSON.stringify({ observation: '缺例子', suggestion: '补个例子', action: { kind: 'send' } }), JSON.stringify({ reply: '私聊答复', action: { kind: 'none' } }),
     '二稿', JSON.stringify({ observation: '已补例子', suggestion: null, note: '' }),
   ])
   await runtime.supervise({ sessionId, action: 'ask', text: '私聊问题' })
@@ -223,7 +229,16 @@ test('a real DSH fork can relay a suggestion without impersonating the user or l
   const { turns } = projectDshEventsToDialogue(session.header, log)
   assert.deepEqual(turns.map(t => t.role), ['user', 'assistant', 'supervisor', 'assistant'])
   assert.equal(turns[2]!.text, '[监督者代发] 补个例子')
-  assert.deepEqual(store.observerCases(), [])
+  const cases = store.observerCases()
+  assert.equal(cases.length, 1)
+  const receipt = cases[0]!
+  assert.equal(receipt.replySource, 'relay')
+  assert.equal(receipt.replySeq, relay.seq)
+  assert.match(receipt.scene, /初稿/)
+  assert.equal(receipt.reply, '补个例子')
+  assert.equal(receipt.outcome?.assistant, '二稿')
+  assert.equal(receipt.outcome?.end, 'completed')
+  assert.doesNotMatch(JSON.stringify(receipt), /私聊/)
 })
 
 test('restoring a live DSH session reloads coaching and switches without replaying a previous command', async t => {
@@ -277,7 +292,7 @@ test('private one-shot stop and correct uses the real DSH cancellation latch wit
 
 test('standby accepts private questions without relaying them or losing the next automatic turn', async t => {
   const silent = JSON.stringify({ observation: '暂无新任务', suggestion: null, note: '' })
-  const advice = JSON.stringify({ observation: '缺例子', suggestion: '补个例子', note: '' })
+  const advice = JSON.stringify({ observation: '缺例子', suggestion: '补个例子', action: { kind: 'send' } })
   const { main, runtime, sessionId, view, prompts } = await offlineFork(t, ['回顾', silent,
     JSON.stringify({ reply: '私下答复', suggestion: null }), '初稿', advice, '二稿', silent])
   const armed = await runtime.supervise({ sessionId, action: 'auto', auto: true })
@@ -310,7 +325,7 @@ test('standby accepts private questions without relaying them or losing the next
 test('an explicit request in supervisor chat can start a chain past six turns; only suggestions reach the parent', async t => {
   const silent = JSON.stringify({ observation: '等用户', suggestion: null, note: '' })
   const privateReply = JSON.stringify({ reply: '私下的答复', action: { kind: 'send' }, suggestion: '发起构思' })
-  const advice = JSON.stringify({ observation: '看过稿子', suggestion: '对照后继续', note: '' })
+  const advice = JSON.stringify({ observation: '看过稿子', suggestion: '对照后继续', action: { kind: 'send' } })
   const replies = ['回顾', silent, privateReply, ...Array.from({ length: 8 }, (_, i) => [`稿${i}`, i < 7 ? advice : silent]).flat()]
   const { main, runtime, sessionId, view, prompts } = await offlineFork(t, replies)
   await runtime.supervise({ sessionId, action: 'auto', auto: true })
@@ -397,7 +412,7 @@ test('the client echoes chat before RPC acknowledgement and swaps the echo for o
 
 test('auto stays armed across silent judgments and a human turn, and counts only actual relays', async t => {
   const silent = JSON.stringify({ observation: '无需代发', suggestion: null, note: '' })
-  const advice = JSON.stringify({ observation: '还缺一处', suggestion: '补个例子', note: '' })
+  const advice = JSON.stringify({ observation: '还缺一处', suggestion: '补个例子', action: { kind: 'send' } })
   const replies = ['回顾', silent, '初稿', silent, '修订', advice, '已补', silent]
   const { main, runtime, sessionId, view } = await offlineFork(t, replies)
   const armed = await runtime.supervise({ sessionId, action: 'auto', auto: true })
@@ -422,7 +437,7 @@ test('auto stays armed across silent judgments and a human turn, and counts only
 async function stoppedRelay(t: TestContext, next: string[]) {
   const started = Promise.withResolvers<void>()
   const hold = Promise.withResolvers<void>()
-  const ctx = await offlineFork(t, ['背景', JSON.stringify({ observation: '初稿', suggestion: '原任务', note: '' }), '进行中', ...next], false, async text => {
+  const ctx = await offlineFork(t, ['背景', JSON.stringify({ observation: '初稿', suggestion: '原任务', action: { kind: 'send' } }), '进行中', ...next], false, async text => {
     if (text === '进行中') { started.resolve(); await hold.promise }
   })
   const { runtime, sessionId, main, view } = ctx
@@ -445,7 +460,7 @@ test('a chat auto-drive command replaces the old suggestion and starts continuou
   const { main, runtime, sessionId, view } = await offlineFork(t, [
     '背景', JSON.stringify({ observation: '等候', suggestion: '过时的任务', note: '' }),
     JSON.stringify({ reply: '按新范围驱动', auto: true, action: { kind: 'send' }, suggestion: '只写黄金三章' }),
-    '新稿', JSON.stringify({ observation: '再推', suggestion: '继续重构', note: '' }),
+    '新稿', JSON.stringify({ observation: '再推', suggestion: '继续重构', action: { kind: 'send' } }),
     '修订稿', JSON.stringify({ observation: '交稿', suggestion: null, note: '' }),
   ])
   assert.equal(view().auto, false)
@@ -461,7 +476,7 @@ test('stop, coach, resend: the revised instruction and subsequent judgments auto
   const { main, runtime, sessionId, view } = await stoppedRelay(t, [
     JSON.stringify({ observation: '已停', reply: '记下了', suggestion: null, note: '' }),
     JSON.stringify({ reply: '按新要求重发', action: { kind: 'send' }, suggestion: '先只写黄金三章' }),
-    '新稿', JSON.stringify({ observation: '再推一轮', suggestion: '继续打磨这三章', note: '' }),
+    '新稿', JSON.stringify({ observation: '再推一轮', suggestion: '继续打磨这三章', action: { kind: 'send' } }),
     '修订稿', JSON.stringify({ observation: '新稿已交', suggestion: null, note: '' }),
   ])
   await runtime.supervise({ sessionId, action: 'ask', text: '只写黄金三章' })
@@ -475,7 +490,7 @@ test('stop, coach, resend: the revised instruction and subsequent judgments auto
   assert.deepEqual(sent, ['原任务', '先只写黄金三章', '继续打磨这三章'].map(text => ({ type: 'text', text })))
 })
 
-test('explicitly disabling after stop keeps private suggestions unsent until re-enabled', async t => {
+test('after stop a private draft stays unsent across auto toggles until explicitly sent', async t => {
   const { runtime, sessionId, view, prompts } = await stoppedRelay(t, [
     JSON.stringify({ observation: '新指点', reply: '好的', suggestion: '改写开头', note: '' }),
     '新稿', JSON.stringify({ observation: '已改', suggestion: null, note: '' }),
@@ -486,12 +501,13 @@ test('explicitly disabling after stop keeps private suggestions unsent until re-
   await t.waitFor(() => assert.equal(view().suggestion, '改写开头'))
   assert.equal(view().auto, false)
   const armed = await runtime.supervise({ sessionId, action: 'auto', auto: true })
-  assert.equal(armed.sent, 1)
+  assert.equal(armed.sent, 0)
+  await runtime.supervise({ sessionId, action: 'send', suggestionAt: armed.updatedAt })
   await t.waitFor(() => assert.ok(view().sent === 1 && view().standby && view().observation === '已改'))
 })
 
 test('a quota error on the first relay pauses without polling, then a human continuation restores the chain', async t => {
-  const advice = JSON.stringify({ observation: '待续', suggestion: '驱动下一轮', note: '' })
+  const advice = JSON.stringify({ observation: '待续', suggestion: '驱动下一轮', action: { kind: 'send' } })
   const replies = ['背景', advice, quota, '首稿', advice, '二稿', JSON.stringify({ observation: '等用户', suggestion: null, note: '' })]
   const { main, runtime, sessionId, view, prompts } = await offlineFork(t, replies)
   await runtime.supervise({ sessionId, action: 'auto', auto: true })
@@ -514,7 +530,7 @@ test('a quota error on the first relay pauses without polling, then a human cont
 })
 
 test('manual disarm during quota pause remains off after the user retries', async t => {
-  const advice = JSON.stringify({ observation: '待续', suggestion: '再试', note: '' })
+  const advice = JSON.stringify({ observation: '待续', suggestion: '再试', action: { kind: 'send' } })
   const { main, runtime, sessionId, view } = await offlineFork(t, ['背景', advice, quota, '首稿', advice])
   await runtime.supervise({ sessionId, action: 'auto', auto: true })
   await main.agent.whenIdle()
@@ -528,7 +544,7 @@ test('manual disarm during quota pause remains off after the user retries', asyn
 })
 
 test('observer quota pause retries only the observation on refresh, not the completed draft', async t => {
-  const advice = JSON.stringify({ observation: '待续', suggestion: '再试', note: '' })
+  const advice = JSON.stringify({ observation: '待续', suggestion: '再试', action: { kind: 'send' } })
   const done = JSON.stringify({ observation: '完成', suggestion: null, note: '' })
   const replies = ['背景', advice, '首稿', quota, advice, '二稿', done]
   const { main, runtime, sessionId, view } = await offlineFork(t, replies)
@@ -625,6 +641,7 @@ test('identical manual wording is not Tab; committed Tab origins survive real DS
   await send(suggestion, true)
   await send(`${suggestion}，标出第一次分叉`, true)
   assert.deepEqual(store.observerCases().map(c => c.replySource), ['tab-edited', 'tab', 'manual'])
+  assert.deepEqual(store.observerCases().map(c => c.outcome?.assistant), ['四稿', '三稿', '二稿'])
   const log = await session.readEvents()
   assert.doesNotMatch(JSON.stringify(log), /Tab 原样采纳|Tab 修改后发送/)
   const query = { listSessions: async () => [], readSession: async () => ({ session: session.header, events: log }) }
@@ -750,7 +767,7 @@ test('memory maintenance and supervisor study use separate sessions and cursors'
   assert.equal(unreviewed(), pending + 1)
   await runtime.studySpace('default', { manual: true })
   assert.equal(unreviewed(), pending + 1)
-  assert.ok(Number(store.getKv('supervisor_seen_at')) > 0)
+  assert.ok(!store.pendingResearch().some(d => d.sourceKey === 'codex:readme'))
 
   const status = runtime.getSpaceStatus()
   assert.equal(status.maintainerSessionId, 'memory-session')
@@ -829,6 +846,163 @@ function isolatedSpace(t: TestContext) {
   })
   return { settings, paths, store }
 }
+
+function hostDefault(ctx: Context, model: string) {
+  ctx.provide('agentDefaultModel')
+  ctx.set('agentDefaultModel', { currentSelection: () => ({ provider: 'offline', model, reasoningEffort: 'high' }) })
+}
+
+test('maintenance inherits the DSH default on creation and resumes a persisted failed wake without replacing the session', async t => {
+  const { settings, paths, store } = isolatedSpace(t)
+  const ctx = new Context()
+  const stop = await offlineHost(ctx, ['研究完成', '维护完成'])
+  const data = ctx.get('sessionData')!
+  const agents = ctx.get('agents')!
+  // Real AgentLoop and projections; only replace the persistence backend and model adapter.
+  Object.assign(data, {
+    async createData(header: SessionHeader) {
+      return new ArraySessionData({ header, events: [], inheritedEventCount: SessionLogOffset(0) }, data)
+    },
+  })
+  const id = SessionId('supervisor-missing-route')
+  const broken = await agents.create({ sessionId: id, meta: { cwd: paths.supervisorMaintainerDir } })
+  const prompt = buildSupervisorWakePrompt({ research: '研究材料' })
+  broken.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] }))
+  await broken.agent.whenIdle()
+  assert.equal(broken.agent.inbox.nextTurn.length, 1) // pre-step failure returned the synthetic wake
+  const { session } = broken.agent
+  const events = await session.readEvents()
+  const end = events.find(e => e.type === 'turn/end')
+  assert.match(JSON.stringify(end?.data), /has no provider\/model/)
+  assert.equal(events.some(e => e.type === 'request/header'), false)
+  await broken.dispose()
+  ctx.provide('sessionPersistence')
+  ctx.set('sessionPersistence', {}) // AgentLoop checks availability before calling sessionData.open.
+  Object.assign(data, {
+    async open(key: SessionId) {
+      assert.equal(key, id)
+      return new ArraySessionData({ header: session.header, events: [...events], inheritedEventCount: SessionLogOffset(0) }, data)
+    },
+  })
+  store.setKv('maintainer_session_id:supervisor', id)
+  hostDefault(ctx, 'desktop')
+  const deps = { ctx, paths, store, getSpace: () => settings.spaces[0]! }
+  const study = new DshSessionMaintainer({ ...deps, role: 'supervisor' })
+  const memory = new DshSessionMaintainer({ ...deps, getSpace: () => ({ ...deps.getSpace(), maintainerEffort: 'low' }) })
+  try {
+    const result = await study.runTurn({ prompt: buildSupervisorWakePrompt({ research: '最新研究材料' }), skipIfQueued: true })
+    assert.deepEqual(result, { sessionId: id, reply: '研究完成' })
+    assert.deepEqual(agents.get(id)?.model.current(), { provider: 'offline', model: 'desktop', reasoningEffort: 'high' })
+    const sent = (await agents.get(id)!.session.readEvents()).filter(e => e.type === 'user/message')
+    assert.equal(sent.length, 1)
+    assert.match(JSON.stringify(sent[0]?.data), /最新研究材料/)
+    const fresh = await memory.runTurn({ prompt: '维护', skipIfQueued: true })
+    assert.equal(fresh.reply, '维护完成')
+    assert.deepEqual(agents.get(SessionId(fresh.sessionId))?.model.current(), { provider: 'offline', model: 'desktop', reasoningEffort: 'low' })
+  } finally {
+    await study.dispose(); await memory.dispose(); await stop()
+  }
+})
+
+test('live maintenance checks for a route before enqueue, preserves selections and reports turn failure', async t => {
+  const { settings, paths, store } = isolatedSpace(t)
+  const ctx = new Context()
+  const stop = await offlineHost(ctx, ['恢复成功', '沿用自选', quota])
+  const header = buildSessionHeader(SessionId('live-maintainer'), { cwd: paths.supervisorMaintainerDir })
+  const data = new ArraySessionData({ header, events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
+  const live = await ctx.get('agents')!.createFromData(data)
+  const config = { ...settings.spaces[0]! }
+  const study = new DshSessionMaintainer({ ctx, paths, store, role: 'supervisor', getSpace: () => config })
+  study.adoptAgent(live.agent)
+  const wake = () => study.runTurn({ prompt: '研究', skipIfQueued: true })
+  try {
+    await assert.rejects(wake(), /maintainerProvider.*maintainerModel/)
+    assert.equal(live.agent.inbox.nextTurn.length, 0)
+    assert.equal((await live.agent.session.readEvents()).some(e => e.type === 'turn/start'), false)
+    // Matching text alone is not evidence of a returned wake: it could be pasted by the user.
+    const pasted = createUserMessage({ source: { kind: 'user' }, content: [
+      { type: 'text', text: buildSupervisorWakePrompt({ research: '引用旧消息' }) },
+    ] })
+    live.agent.inbox.append('next-turn', pasted)
+    assert.equal((await wake()).skipped, true)
+    assert.equal(live.agent.inbox.nextTurn[0]?.id, pasted.id)
+    live.agent.inbox.remove(pasted.id)
+    hostDefault(ctx, 'desktop')
+    config.maintainerProvider = 'offline'
+    await assert.rejects(wake(), /maintainerProvider.*maintainerModel/)
+    config.maintainerModel = 'dedicated'
+    assert.equal((await wake()).reply, '恢复成功')
+    assert.deepEqual(live.agent.model.current(), { provider: 'offline', model: 'dedicated' })
+    live.agent.model.select({ provider: 'offline', model: 'sidebar' })
+    assert.equal((await wake()).reply, '沿用自选')
+    assert.equal(live.agent.model.current()?.model, 'sidebar')
+    await assert.rejects(wake(), /Offline quota exhausted/)
+  } finally {
+    await study.dispose(); await live.dispose(); await stop()
+  }
+})
+
+test('settings pin independent models on existing sessions, survive restart and allow switching back', async t => {
+  const { settings, paths } = isolatedSpace(t)
+  settings.spaces.push({ ...settings.spaces[0]!, id: 'other' })
+  const configFile = join(paths.rootDir, 'models.json')
+  const previous = process.env.VIBE_MEMORY_CONFIG
+  process.env.VIBE_MEMORY_CONFIG = configFile
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBE_MEMORY_CONFIG
+    else process.env.VIBE_MEMORY_CONFIG = previous
+  })
+  const ctx = new Context()
+  const stop = await offlineHost(ctx, ['研究', '维护', '默认', '自选'])
+  hostDefault(ctx, 'desktop')
+  const runtime = new MemoryRuntime({ ctx, getSettings: () => settings })
+  const remote = new DshMemoryRemote(ctx, { runtime })
+  const open = async (id: string, cwd: string) => {
+    const header = buildSessionHeader(SessionId(id), { cwd })
+    const data = new ArraySessionData({ header, events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
+    const live = await ctx.get('agents')!.createFromData(data)
+    live.agent.model.select({ provider: 'offline', model: 'old' })
+    runtime.adoptIfMaintainerAgent(live.agent)
+    return live
+  }
+  const memory = await open('memory-existing', paths.memoryMaintainerDir)
+  const supervisor = await open('supervisor-existing', paths.supervisorMaintainerDir)
+  const study = () => remote.studyNow({ spaceId: 'default', topic: '对照' })
+  try {
+    const catalog = modelCatalogSchema.parse(await remote.modelCatalog())
+    assert.equal(catalog.defaultModel?.model, 'desktop')
+    assert.equal(catalog.providers[0]?.models[1]?.id, 'critic')
+    const selected = { provider: 'offline', model: 'critic', reasoningEffort: 'low' }
+    assert.deepEqual(modelEffortsSchema.parse(await remote.modelEfforts(selected)).map(x => x.id), ['low', 'high'])
+    assert.equal(updateSettingsInputSchema.safeParse({ memoryWakeModel: { model: 'missing-provider' } }).success, false)
+    const patch = { spaceId: 'default', supervisorWakeModel: selected, memoryWakeModel: { provider: 'offline', model: 'writer' } }
+    const ov = overviewSchema.parse(await remote.updateSettings(patch))
+    assert.deepEqual(ov.spaces[0]!.supervisorWakeModel, selected)
+    assert.equal(ov.spaces[1]!.supervisorWakeModel, 'session')
+    await assert.rejects(remote.updateSettings({ ...patch, supervisorWakeModel: { ...selected, reasoningEffort: 'bad' } }))
+    await remote.updateSettings({ spaceId: 'default', memoryTokenLimit: 600 })
+    const reloaded = normalizeMemorySettings(MEMORY_SETTINGS_SCHEMA(JSON.parse(readFileSync(configFile, 'utf8'))))
+    assert.deepEqual(reloaded.spaces[0]?.supervisorWakeModel, selected)
+    assert.deepEqual(reloaded.spaces[0]?.memoryWakeModel, patch.memoryWakeModel)
+    assert.equal(reloaded.spaces[1]?.memoryWakeModel, undefined)
+    assert.equal(supervisor.agent.model.current()?.model, 'old')
+    assert.equal((await study()).sessionId, supervisor.agent.id)
+    assert.deepEqual(supervisor.agent.model.current(), selected)
+    assert.equal(memory.agent.model.current()?.model, 'old')
+    assert.equal((await remote.maintainNow({ spaceId: 'default' })).sessionId, memory.agent.id)
+    assert.deepEqual(memory.agent.model.current(), patch.memoryWakeModel)
+    await remote.updateSettings({ spaceId: 'default', supervisorWakeModel: 'default' })
+    assert.equal((await study()).reply, '默认')
+    assert.equal(supervisor.agent.model.current()?.model, 'desktop')
+    await remote.updateSettings({ spaceId: 'default', supervisorWakeModel: 'session' })
+    supervisor.agent.model.select({ provider: 'offline', model: 'sidebar' })
+    assert.equal((await study()).reply, '自选')
+    assert.equal(supervisor.agent.model.current()?.model, 'sidebar')
+    assert.deepEqual(mergeWithSharedConfig(undefined).spaces[0]?.memoryWakeModel, patch.memoryWakeModel)
+  } finally {
+    await runtime.dispose(); await supervisor.dispose(); await memory.dispose(); await stop()
+  }
+})
 
 test('persistent dual DSH maintainer sessions handle wakes in place, enforce role tools & wake ceilings, and skip when queued', async t => {
   const { settings, paths, store } = isolatedSpace(t)
@@ -1044,15 +1218,32 @@ test('remote RPC overview, updateSettings (autoMaintain off + shared config), an
     assert.ok(savedSup.tokens > 0)
     assert.equal((await remote.readBrief({ spaceId: 'default', target: 'memory' })).content, '- 项目/a.md：入口')
     assert.equal((await remote.readBrief({ spaceId: 'default', target: 'supervisor' })).content, '- 极简口语，直指问题')
+    await assert.rejects(remote.saveBrief({ spaceId: 'default', target: 'memory', content: 'stale edit', expectedContent: '' }), /brief-conflict/)
+    assert.equal((await remote.readBrief({ spaceId: 'default', target: 'memory' })).content, '- 项目/a.md：入口')
     const afterBriefs = overviewSchema.parse(await remote.overview())
     assert.equal(afterBriefs.spaces[0]!.supervisorTokens, savedSup.tokens)
+    const lock = acquireWorkerLock(paths)!
+    try {
+      await assert.rejects(remote.saveBrief({ spaceId: 'default', target: 'memory', content: 'locked' }), /已有维护任务/)
+      await assert.rejects(remote.rollback({ spaceId: 'default', snapshotId: afterBriefs.spaces[0]!.snapshots[0]!.id }), /已有维护任务/)
+      assert.equal((await remote.readBrief({ spaceId: 'default', target: 'memory' })).content, '- 项目/a.md：入口')
+    } finally { lock.close() }
 
     await remote.maintainNow({ spaceId: 'default' })
     await remote.studyNow({ spaceId: 'default', topic: '写文档视角' })
     assert.equal(maintainCalls, 2)
     assert.equal(runtime.getSpaceStatus().maintainerSessionId, 'memory-sid')
     assert.equal(runtime.getSpaceStatus().supervisorMaintainerSessionId, 'supervisor-sid')
+    const reopened = new MemoryRuntime({ getSettings: () => settings })
+    try {
+      const status = overviewSchema.parse(await new DshMemoryRemote(new Context(), { runtime: reopened }).overview())
+      assert.equal(status.settings.defaultSpace, settings.defaultSpace)
+      assert.equal(status.spaces[0]?.lastMemoryRun?.reply, 'ok')
+      assert.equal(status.spaces[0]?.lastSupervisorRun?.reply, 'ok')
+    } finally { await reopened.dispose() }
     await remote.resetSession({ spaceId: 'default', role: 'supervisor' })
+    assert.equal(runtime.getSpaceStatus().lastSupervisorRun, undefined)
+    assert.equal(runtime.getSpaceStatus().lastMemoryRun?.reply, 'ok')
     assert.equal(runtime.getSpaceStatus().maintainerSessionId, 'memory-sid')
     assert.equal(runtime.getSpaceStatus().supervisorMaintainerSessionId, undefined)
   } finally {
