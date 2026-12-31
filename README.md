@@ -1,5 +1,7 @@
 # @shuind/vibe-memory
 
+**中文** | [English](README.en.md)
+
 跨 Harness 的极简长期记忆与实时监督系统——**任意 Harness（DSH、Codex、Claude Code、Antigravity、Pi、Cursor、Freehand 等）都可以既是它的使用者，也是它的维护者**。
 
 ## 什么是 Vibe Memory

@@ -63,6 +63,7 @@
     "locale/*.json",
     "assets/memory.svg",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "scripts": {
