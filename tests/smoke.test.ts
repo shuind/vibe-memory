@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { createUserMessage, LlmAdapter, LlmRuntime, ReasoningEffortId, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, LlmRuntime, ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { buildSessionHeader, SessionId, SessionLogOffset, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -61,7 +61,8 @@ test('memory, local recall and rollback', async t => {
 })
 
 const quota = { code: 'QUOTA', status: 429, message: 'Offline quota exhausted' } as const
-async function offlineHost(ctx: Context, replies: (string | typeof quota | { name: string; args: object })[], provider = 'offline', beforeText?: (text: string) => Promise<void>) {
+type BeforeText = (text: string, request: GenerateOptions) => Promise<void>
+async function offlineHost(ctx: Context, replies: (string | typeof quota | { name: string; args: object })[], provider = 'offline', beforeText?: BeforeText) {
   const plugins = [ctx.plugin(SessionDataService, []), ctx.plugin(SessionStore), ctx.plugin(SessionProjectionRegistry),
     ctx.plugin(AgentRegistry), ctx.plugin(SystemPrompt), ctx.plugin(ToolsService), ctx.plugin(LlmRuntime), ctx.plugin(AgentLoop)]
   for (const plugin of plugins) await plugin
@@ -74,9 +75,19 @@ async function offlineHost(ctx: Context, replies: (string | typeof quota | { nam
       const efforts = ['low', 'high'].map(name => ({ id: ReasoningEffortId(name), name }))
       return { provider, id, name: id, reasoning: { efforts } }
     }
-    override async *stream(): AsyncIterable<StreamChunk> {
-      const next = replies.shift()
+    override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+      let next = replies.shift()
       if (!next) throw new Error('Unexpected model call')
+      // One fixture describes one judgment, delivered over the real tool + natural answer path.
+      if (typeof next === 'string' && /^\{"(?:observation|reply)":/.test(next)) {
+        const { reply, observation, ...fields } = JSON.parse(next)
+        const args = Object.fromEntries(Object.entries(fields).filter(([, value]) => value != null && value !== ''))
+        next = reply || observation
+        if (Object.keys(args).length) {
+          replies.unshift(next as string)
+          next = { name: 'supervisor_action', args }
+        }
+      }
       if (typeof next !== 'string') {
         if ('code' in next) {
           yield { type: 'finish', reason: { kind: 'error', failure: next } }
@@ -86,7 +97,7 @@ async function offlineHost(ctx: Context, replies: (string | typeof quota | { nam
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }
-      if (beforeText) await beforeText(next)
+      if (beforeText) await beforeText(next, request)
       yield { type: 'text-delta', index: 0, text: next }
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
@@ -173,7 +184,7 @@ test('only seeded Codex observers opt into parent cache affinity, with no depend
   }
 })
 
-async function offlineFork(t: TestContext, replies: (string | typeof quota)[], blank = false, beforeText?: (text: string) => Promise<void>) {
+async function offlineFork(t: TestContext, replies: (string | typeof quota)[], blank = false, beforeText?: BeforeText) {
   const ctx = new Context()
   // Node's after hooks run in registration order; release SQLite before removing the temp directory.
   let store: MemorySqliteStore | undefined
@@ -181,11 +192,11 @@ async function offlineFork(t: TestContext, replies: (string | typeof quota)[], b
   const runtime = memory(t, ctx)
   const stop = await offlineHost(ctx, replies, 'offline', beforeText)
   const sessionId = SessionId('main')
-  const data = new ArraySessionData({ header: buildSessionHeader(sessionId), events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
+  const data = new ArraySessionData({ header: buildSessionHeader(sessionId, { cwd: runtime.getStatus().dir + '/work' }), events: [], inheritedEventCount: SessionLogOffset(0) }, ctx.get('sessionData')!)
   const main = await ctx.get('agents')!.createFromData(data, { agentOptions: { provider: 'offline', model: 'test' } })
   const prompts: { id: string; text: string }[] = []
   const off = ctx.on('session/event', (session, event) => {
-    if (session.id !== sessionId && event.type === 'user/message') {
+    if (session.id !== sessionId && event.type === 'user/message' && event.data.source.kind === 'vibe-memory-observation') {
       const block = event.data.content[0]
       if (block?.type === 'text') prompts.push({ id: session.id, text: block.text })
     }
@@ -204,14 +215,51 @@ async function offlineFork(t: TestContext, replies: (string | typeof quota)[], b
   const view = () => runtime.observer(sessionId)!.snapshot()
   await t.waitFor(() => assert.ok(!view().busy && view().canAsk))
   store = new MemorySqliteStore(join(runtime.getStatus().dir, '.meta', 'state.sqlite'))
-  return { main, runtime, sessionId, view, store, prompts }
+  return { main, runtime, sessionId, view, store, prompts, agents: ctx.get('agents')! }
 }
 
+test('the native side session stays live after a turn and its composer replaces the fork, never the parent', async t => {
+  const replies = ['正文', '看过了', '只在这里答', '新判断']
+  const { main, runtime, sessionId, view, agents, store } = await offlineFork(t, replies)
+  const firstId = SessionId(view().forkId!)
+  const first = agents.get(firstId)!
+  assert.equal(first.status, 'idle')
+  assert.equal(first.session.header.origin, 'side')
+  assert.equal(first.session.header.parentSession, sessionId)
+  assert.equal(first.session.header.cwd, main.agent.session.header.cwd)
+  assert.ok(first.ctx.get('tools')!.get('supervisor_action', first))
+  assert.equal(main.agent.ctx.get('tools')!.get('supervisor_action', main.agent), undefined)
+  await assert.rejects(runtime.supervise({ sessionId: firstId, action: 'start' }), /分叉/)
+  const parent = await main.agent.session.readEvents()
+  const input = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '私聊原话' }] })
+  first.followup(input)
+  await t.waitFor(() => assert.equal(view().history.at(-1)?.text, '只在这里答'))
+  const secondId = SessionId(view().forkId!)
+  assert.notEqual(secondId, firstId)
+  await t.waitFor(() => assert.equal(agents.get(firstId), undefined))
+  assert.equal(await syncSingleDshSession({ listSessions: async () => [], readSession: async () => { throw new Error('private fork read') } }, store, secondId).then(r => r.skipped), true)
+  const log = await agents.get(secondId)!.session.readEvents()
+  assert.equal(log.filter(e => e.type === 'user/message' && e.data.id === input.id).length, 1)
+  assert.ok(log.some(e => e.type === 'session/end-seed'))
+  assert.deepEqual(log.filter(e => e.type === 'assistant/message').map(e => e.data.message.content[0]?.text), ['正文', '只在这里答'])
+  assert.deepEqual(await main.agent.session.readEvents(), parent)
+  await runtime.supervise({ sessionId, action: 'refresh' })
+  await t.waitFor(() => assert.equal(view().observation, '新判断'))
+  const thirdId = SessionId(view().forkId!)
+  assert.notEqual(thirdId, secondId)
+  assert.equal(agents.get(secondId), undefined)
+  assert.ok(agents.get(thirdId))
+  await runtime.supervise({ sessionId, action: 'stop' })
+  await t.waitFor(() => assert.equal(agents.get(thirdId), undefined))
+  assert.deepEqual(replies, [])
+})
+
 test('a real DSH fork can relay a suggestion without impersonating the user or leaking private chat', async t => {
+  let received: GenerateOptions['messages'] = []
   const { main, runtime, sessionId, view, store } = await offlineFork(t, [
     '初稿', JSON.stringify({ observation: '缺例子', suggestion: '补个例子', action: { kind: 'send' } }), JSON.stringify({ reply: '私聊答复', action: { kind: 'none' } }),
     '二稿', JSON.stringify({ observation: '已补例子', suggestion: null, note: '' }),
-  ])
+  ], false, async (text, request) => { if (text === '二稿') received = request.messages })
   await runtime.supervise({ sessionId, action: 'ask', text: '私聊问题' })
   await t.waitFor(() => assert.equal(view().history.at(-1)?.text, '私聊答复'))
   await runtime.supervise({ sessionId, action: 'auto', auto: true })
@@ -225,7 +273,9 @@ test('a real DSH fork can relay a suggestion without impersonating the user or l
   const relay = log.findLast(e => e.type === 'user/message')
   assert.equal(relay?.type, 'user/message')
   assert.equal(relay.data.source.kind, 'vibe-memory-supervisor')
-  assert.deepEqual(relay.data.content, [{ type: 'text', text: '补个例子' }])
+  assert.deepEqual(relay.data.content, [{ type: 'text', text: '[监督者]：补个例子' }])
+  assert.deepEqual(received.findLast(m => m.role === 'user')?.content, relay.data.content)
+  assert.doesNotMatch(JSON.stringify(received), /私聊/)
   const { turns } = projectDshEventsToDialogue(session.header, log)
   assert.deepEqual(turns.map(t => t.role), ['user', 'assistant', 'supervisor', 'assistant'])
   assert.equal(turns[2]!.text, '[监督者代发] 补个例子')
@@ -286,7 +336,7 @@ test('private one-shot stop and correct uses the real DSH cancellation latch wit
   const log = await main.agent.session.readEvents()
   assert.ok(log.some(e => e.type === 'turn/end' && e.data.reason.kind === 'aborted'))
   assert.deepEqual(log.filter(e => e.type === 'user/message' && e.data.source.kind === 'vibe-memory-supervisor')
-    .map(e => e.data.content), [[{ type: 'text', text: '只写黄金三章' }]])
+    .map(e => e.data.content), [[{ type: 'text', text: '[监督者]：只写黄金三章' }]])
   assert.equal(view().auto, false)
 })
 
@@ -469,7 +519,7 @@ test('a chat auto-drive command replaces the old suggestion and starts continuou
   await t.waitFor(() => assert.ok(view().sent === 2 && view().standby && view().observation === '交稿'))
   const log = await main.agent.session.readEvents()
   const sent = log.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'vibe-memory-supervisor' ? [e.data.content[0]] : [])
-  assert.deepEqual(sent, ['只写黄金三章', '继续重构'].map(text => ({ type: 'text', text })))
+  assert.deepEqual(sent, ['[监督者]：只写黄金三章', '[监督者]：继续重构'].map(text => ({ type: 'text', text })))
 })
 
 test('stop, coach, resend: the revised instruction and subsequent judgments auto-send without toggling again', async t => {
@@ -487,7 +537,7 @@ test('stop, coach, resend: the revised instruction and subsequent judgments auto
   assert.equal(view().sent, 3)
   const log = await main.agent.session.readEvents()
   const sent = log.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'vibe-memory-supervisor' ? [e.data.content[0]] : [])
-  assert.deepEqual(sent, ['原任务', '先只写黄金三章', '继续打磨这三章'].map(text => ({ type: 'text', text })))
+  assert.deepEqual(sent, ['[监督者]：原任务', '[监督者]：先只写黄金三章', '[监督者]：继续打磨这三章'].map(text => ({ type: 'text', text })))
 })
 
 test('after stop a private draft stays unsent across auto toggles until explicitly sent', async t => {
@@ -578,7 +628,7 @@ test('unchecking while on standby prevents the next suggestion from being sent',
 })
 
 test('a blank session can wait for its first prompt and an observer error awaits input without disarming auto', async t => {
-  const { main, runtime, sessionId, view } = await offlineFork(t, ['初稿', 'not a judgment'], true)
+  const { main, runtime, sessionId, view } = await offlineFork(t, ['初稿', '   '], true)
   await runtime.supervise({ sessionId, action: 'auto', auto: true })
   await t.waitFor(() => assert.ok(view().standby && view().auto))
   assert.equal(view().canAsk, true)
@@ -643,7 +693,7 @@ test('identical manual wording is not Tab; committed Tab origins survive real DS
   assert.deepEqual(store.observerCases().map(c => c.replySource), ['tab-edited', 'tab', 'manual'])
   assert.deepEqual(store.observerCases().map(c => c.outcome?.assistant), ['四稿', '三稿', '二稿'])
   const log = await session.readEvents()
-  assert.doesNotMatch(JSON.stringify(log), /Tab 原样采纳|Tab 修改后发送/)
+  assert.doesNotMatch(JSON.stringify(log), /Tab 原样采纳|Tab 修改后发送|\[监督者\]：/)
   const query = { listSessions: async () => [], readSession: async () => ({ session: session.header, events: log }) }
   await syncSingleDshSession(query, store, sessionId)
   const turns = store.getDialogue(`dsh:${sessionId}`)!.turns

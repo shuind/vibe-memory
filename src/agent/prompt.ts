@@ -62,7 +62,7 @@ export function buildMemoryMaintainerGuide({ paths, tokenLimit }: GuideOptions):
   ].join('\n')
 }
 
-const supervisorMaintainerRole = '你是监督记忆的维护者，任务是维护监督者需要的记忆，可以查看对监督者的要求来维护相应的记忆。'
+const supervisorMaintainerRole = '你是监督记忆的维护者，任务是维护监督者需要的记忆，以对监督者的要求来维护相应的记忆。'
 
 export function buildSupervisorMaintainerGuide({ paths, tokenLimit }: GuideOptions): string {
   return [

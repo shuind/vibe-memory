@@ -5,6 +5,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { memoryRemoteContribution, type SupervisorInput, type SupervisorView } from '../contracts/remote-schema.ts'
 import { SupervisorEntry, SupervisorPanel } from './supervisor.tsx'
+import { forkBindings, ForkConversation, forkSlot } from './supervisor-session.tsx'
 import { supervisorChannels } from './supervisor-channel.ts'
 import { SupervisorOverlay } from './supervisor-overlay.tsx'
 import { en, zh } from './locales.ts'
@@ -109,12 +110,16 @@ export function applyMemoryClient(ctx: Context): void {
   const id = '@shuind/vibe-memory/supervisor'
   const kind = 'vibe-memory-supervisor'
   const injectSupervisor = supervisorChannels(supervise)
+  const native = forkBindings(ctx as unknown as Parameters<typeof forkBindings>[0])
   // Register a page, not a replacement for the frame's occupied `rightbar` seat.
   ctx.effect(() => ctx.sidebarRightTabs.register({ id, kind, title: () => t('supervisor') }), 'dsh-memory: supervisor tab')
   disposers.push(
     slots.inject(panelSlot, () => slots.register({
-      name: panelSlot, key: id, locale: NS, inject: injectSupervisor,
+      name: panelSlot, key: id, locale: NS,
+      children: { [forkSlot]: { kind: 'single', scope: 'session' } },
+      inject: (sessionId: SessionId) => ({ ...injectSupervisor(sessionId), ...native }),
     }, SupervisorPanel)),
+    slots.inject(forkSlot, () => slots.register({ name: forkSlot }, ForkConversation)),
     slots.inject(headerSlot, () =>
       slots.register({
         name: headerSlot,

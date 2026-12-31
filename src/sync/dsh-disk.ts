@@ -9,7 +9,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import type { MemorySqliteStore } from '../storage/sqlite-store.ts'
-import { collectDshSessionFiles, dshDiskWatermark, projectDshEventsToDialogue, type DshSyncResult } from './dsh-dialogue.ts'
+import { collectDshSessionFiles, dshDiskWatermark, isObserverSession, projectDshEventsToDialogue, type DshSyncResult } from './dsh-dialogue.ts'
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
@@ -113,7 +113,7 @@ export function syncDshSessionsFromDisk(
         origin?: string
       }
       const sessionId = String(headerObj.id || dirId)
-      if (headerObj.origin === 'subagent') {
+      if (headerObj.origin === 'subagent' || isObserverSession(sessionId)) {
         store.setKv(`empty_wm:${quickKey}`, quickWatermark)
         skipped++
         continue

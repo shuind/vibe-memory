@@ -8,6 +8,7 @@ interface OverlayProps extends SupervisorChannel {
 }
 
 export function SupervisorOverlay(props: OverlayProps) {
+  if (props.sessionId.startsWith('vibe-observer-')) return null
   return <Composer key={props.sessionId} {...props} />
 }
 

@@ -33,7 +33,7 @@ export function resolveSharedConfigPath(): string {
 
 export function resolveDefaultMemoriesRoot(): string {
   const envRoot = process.env.VIBE_MEMORY_ROOT?.trim()
-  return envRoot ? path.resolve(expandHome(envRoot)) : path.join(resolveVibeMemoryHomeDir(), 'memory')
+  return envRoot ? path.resolve(expandHome(envRoot)) : resolveVibeMemoryHomeDir()
 }
 
 export function readSharedConfigRaw(configPath = resolveSharedConfigPath()): Partial<MemorySettings> | undefined {

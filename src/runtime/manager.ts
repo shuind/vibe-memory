@@ -63,7 +63,7 @@ import {
 } from '../storage/sqlite-store.ts'
 import { estimateTokens } from '../storage/tokens.ts'
 import type { DialogueFilters } from '../contracts/types.ts'
-import { projectDshEventsToDialogue, syncSingleDshSession, type SessionQueryLike } from '../sync/dsh-dialogue.ts'
+import { isObserverSession, projectDshEventsToDialogue, syncSingleDshSession, type SessionQueryLike } from '../sync/dsh-dialogue.ts'
 import { syncDialogues, type SyncSummary } from '../sync/sync-service.ts'
 
 export interface RecallResult {
@@ -377,13 +377,17 @@ export class MemoryRuntime {
   }
 
   restoreObserver(agent: Agent): void {
-    if (agent.session?.header.origin === 'subagent' || this.observers.has(agent.id)) return
+    if (agent.session?.header.origin === 'subagent' || isObserverSession(String(agent.id)) || this.observers.has(agent.id)) return
     // Reattach before the next turn, even when the right panel is collapsed.
     void this.supervise({ sessionId: agent.id, action: 'read' }).catch(() => {})
   }
 
   async supervise(input: SupervisorInput): Promise<SupervisorView> {
     const { sessionId, action } = input
+    if (isObserverSession(sessionId)) {
+      if (action === 'read' || action === 'draft') return emptyView()
+      throw new Error('不能在监督者分叉中开启监督。')
+    }
     if (action === 'stop') { this.stopObserver(sessionId, true); return emptyView() }
     const existing = this.observers.get(sessionId)
     if (existing) return action === 'start' ? existing.snapshot() : existing.act(input)
@@ -510,7 +514,7 @@ export class MemoryRuntime {
     const header = (agent as unknown as {
       session?: { header?: { origin?: unknown } }
     }).session?.header
-    if (header?.origin === 'subagent') return
+    if (header?.origin === 'subagent' || isObserverSession(String(agent.id))) return
     const sessionId = String(agent.id)
     const existing = this.sessionSyncTimers.get(sessionId)
     if (existing !== undefined) clearTimeout(existing)
@@ -873,6 +877,7 @@ export class MemoryRuntime {
   }
 
   async exportLiveDshSession(sessionId: string): Promise<ExportDialogueResult> {
+    if (isObserverSession(sessionId)) throw new Error('不能导出监督者的私有分叉。')
     const { handle, settings } = this.getHandle()
     const sessionQuery = this.getSessionQuery()
     if (sessionQuery === undefined) {
@@ -965,7 +970,7 @@ export class MemoryRuntime {
     const header = (agent as unknown as {
       session?: { header?: { cwd?: unknown; origin?: unknown } }
     }).session?.header
-    if (header?.origin === 'subagent') return false
+    if (header?.origin === 'subagent' || isObserverSession(String(agent.id))) return false
     const agentId = String(agent.id)
     const agentCwd = typeof header?.cwd === 'string' && header.cwd.length > 0
       ? normalizeComparePath(header.cwd)

@@ -83,7 +83,7 @@ export function supervisorChannels(supervise: (input: SupervisorInput) => Promis
         if (requests.delete(id)) {
           publish()
           if (!requests.size && listeners.size && !document.hidden) {
-            const delay = view?.busy || view?.auto || view?.replying ? 900 : view?.enabled ? 2500 : 5000
+            const delay = view?.busy && !view.forkId ? 120 : view?.busy || view?.auto || view?.replying ? 700 : view?.enabled ? 1500 : 5000
             timer = setTimeout(() => void run('read'), delay)
           }
         }

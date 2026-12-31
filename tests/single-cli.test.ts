@@ -39,7 +39,7 @@ test('removed CLI options fail before opening or initializing a library', async 
 test('no-sync and init agree on the default library without implicit writes', async t => {
   const { home, cli } = fixture(t)
   const before = JSON.parse(await cli('recall', '--no-sync', '--json'))
-  assert.equal(before.rootDir, join(home, 'memory'))
+  assert.equal(before.rootDir, home)
   assert.deepEqual(fs.readdirSync(home), [])
   const init = JSON.parse(await cli('init', '--json'))
   assert.equal(init.createdConfig, true)

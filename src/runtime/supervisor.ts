@@ -8,7 +8,7 @@ import type { SupervisorHost } from './supervisor-host.ts'
 import type { MemoryPaths } from '../storage/space-fs.ts'
 import { foldQuotedUserText, quoteLabel } from '../storage/dialogue-provenance.ts'
 import { adoptionLabel, type DocumentChange, type MemorySqliteStore, type ObserverCase } from '../storage/sqlite-store.ts'
-import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
+import { extractTextBlocks, isHumanUserMessage, isSyntheticPluginPrompt, supervisorBody, SUPERVISOR_PREFIX, SUPERVISOR_SOURCE } from '../sync/dsh-dialogue.ts'
 
 export const emptyView = (): SupervisorView => ({
   enabled: false, busy: false, auto: false, standby: false, sent: 0, replying: false, canAsk: false,
@@ -19,12 +19,13 @@ export const emptyView = (): SupervisorView => ({
 type Entry = SupervisorView['timeline'][number]
 type Trigger = 'start' | 'final' | 'progress' | 'ask' | 'refresh' | 'questions' | 'compacted'
 type Forecast = Omit<ObserverCase, 'replySeq' | 'reply' | 'repliedAt' | 'replySource'>
+type Fork = Pick<ObserverAgent, 'run' | 'dispose'> & Partial<Pick<ObserverAgent, 'open' | 'runWithActions'>>
 interface ObserverOptions {
   parent: Agent
   paths: MemoryPaths
   store: MemorySqliteStore
   host: SupervisorHost
-  fork: (events: readonly SessionEvent[]) => Pick<ObserverAgent, 'run' | 'dispose'>
+  fork: (events: readonly SessionEvent[]) => Fork
   active: () => boolean
 }
 
@@ -40,8 +41,9 @@ function retryDelay(error: unknown, failures: number): number | undefined {
 }
 
 const relay = (text: string) => createUserMessage({ source: { kind: SUPERVISOR_SOURCE, form: 'relay' },
-  content: [{ type: 'text', text }] })
+  content: [{ type: 'text', text: SUPERVISOR_PREFIX + text }] })
 const isRelay = (m: UserMessage) => m.source.kind === SUPERVISOR_SOURCE
+const relayBody = (m: UserMessage) => supervisorBody(extractTextBlocks(m.content))
 
 // Only the last successful document hunk, from result-time metadata. Never reopen a mutable path.
 function documentChange(event: SessionEvent<'tool/result' | 'tool/ptc-dispatch'>): DocumentChange | undefined {
@@ -74,7 +76,9 @@ export class Supervisor {
   private readonly retiring = new Set<Promise<void>>()
   private readonly queued = new Set<UserMessage['id']>()
   private request: AbortController | undefined
-  private child: ReturnType<ObserverOptions['fork']> | undefined
+  private child: Fork | undefined
+  private displayed: Fork | undefined
+  private pendingInput: UserMessage[] = []
   private forecast: Forecast | undefined
   private autoSend = false
   private posted: { id: UserMessage['id']; forecast: Forecast } | undefined
@@ -153,23 +157,41 @@ export class Supervisor {
   }
   private get yielding() { return this.view.drafting || this.queued.size > 0 || this.pendingMessages.some(isHumanUserMessage) }
 
-  private release() {
+  private retire(child: Fork) {
+    const pending = child.dispose().catch(() => { this.view.error = '释放旁观分叉失败。' })
+    this.retiring.add(pending)
+    void pending.then(() => this.retiring.delete(pending))
+  }
+
+  // Ending a turn releases its driver, not the Session currently read by the right pane.
+  private release(close = false) {
     const request = this.request
     this.request = undefined
     request?.abort()
     this.view.busy = this.view.replying = false
     this.view.research = ''
-    if (this.child) {
-      const pending = this.child.dispose().catch(() => { this.view.error = '释放旁观分叉失败。' })
-      this.retiring.add(pending)
-      void pending.then(() => this.retiring.delete(pending))
-      this.child = undefined
+    if (this.child && this.child !== this.displayed) this.retire(this.child)
+    this.child = undefined
+    if (close) {
+      if (this.displayed) this.retire(this.displayed)
+      this.displayed = undefined
+      delete this.view.forkId
+      this.pendingChat = []
+      this.pendingInput = []
     }
+  }
+
+  private ask(message: UserMessage) {
+    const text = extractTextBlocks(message.content) || '（附件）'
+    this.pendingInput.push(message)
+    this.pendingChat.push(text)
+    this.log('user', text)
+    this.run('ask')
   }
 
   private withdraw() {
     for (const msg of this.pendingMessages.filter(isRelay)) {
-      if (this.options.parent.inbox.remove(msg.id)) this.log('action', `已撤回：${extractTextBlocks(msg.content)}`)
+      if (this.options.parent.inbox.remove(msg.id)) this.log('action', `已撤回：${relayBody(msg)}`)
     }
   }
 
@@ -179,7 +201,7 @@ export class Supervisor {
     this.view.enabled = this.view.canAsk = false
     this.unsubscribe()
     this.cancelRetry()
-    this.release()
+    this.release(true)
     if (explicit) { this.withdraw(); this.save() }
     await Promise.all(this.retiring)
   }
@@ -219,11 +241,10 @@ export class Supervisor {
     }
     switch (input.action) {
       case 'clear': {
-        this.release()
+        this.release(true)
         this.cancelRetry()
         this.withdraw()
         this.revision++
-        this.pendingChat = []
         this.note = this.feedback = this.lastBlock = ''
         this.deferredCompact = this.deferredFinal = false
         this.forecast = undefined
@@ -261,11 +282,12 @@ export class Supervisor {
       case 'ask': {
         const question = input.text?.trim()
         if (!question) throw new Error('请输入想和监督者讨论的内容。')
-        this.pendingChat.push(question)
-        this.log('user', question)
-        this.run('ask')
+        this.ask(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: question }] }))
         break
       }
+      case 'attach':
+        if (!this.displayed && !this.request) this.run('attach')
+        break
       case 'start':
         if (host.pending().questions.length) this.blocksChanged(false, true)
         else if (parent.status === 'idle' && !v.auto) this.run('start')
@@ -416,7 +438,7 @@ export class Supervisor {
       this.forecast = undefined
       const tab = this.tab && (!this.tab.messageId || this.tab.messageId === event.data.id) ? this.tab : undefined
       if (tab) delete this.tab
-      const reply = extractTextBlocks(event.data.content)
+      const reply = relay ? relayBody(event.data) : extractTextBlocks(event.data.content)
       this.feedback = ''
       if (relay && reply) {
         // Only committed messages count. A queued, withdrawn or replaced draft never becomes evidence.
@@ -580,7 +602,7 @@ export class Supervisor {
       const changed = replace ? parent.inbox.replace(pending.id, relay(text)) : parent.inbox.remove(pending.id)
       if (changed) {
         v.suggestion = ''
-        this.log('action', replace ? `已替换待发：${text}` : `已撤回：${extractTextBlocks(pending.content)}`)
+        this.log('action', replace ? `已替换待发：${text}` : `已撤回：${relayBody(pending)}`)
       }
       return
     }
@@ -604,12 +626,12 @@ export class Supervisor {
     else if (action.kind === 'send' && (trigger === 'ask' || parent.status === 'idle')) this.post(text)
   }
 
-  private run(trigger: Trigger) {
+  private run(trigger: Trigger | 'attach') {
     const v = this.view
     const { parent, paths, active, fork, store, host } = this.options
     if (!v.enabled || !active()) return
     const privateChat = trigger === 'ask'
-    if (!privateChat && (this.yielding || v.replying || v.quotaPause || host.pending().approval)) return
+    if (trigger !== 'attach' && !privateChat && (this.yielding || v.replying || v.quotaPause || host.pending().approval)) return
     this.release()
     const revision = this.revision
     const switchVersion = this.switchVersion
@@ -618,7 +640,7 @@ export class Supervisor {
     v.busy = true
     v.replying = privateChat
     v.error = ''
-    if (!privateChat) v.suggestion = ''
+    if (!privateChat && trigger !== 'attach') v.suggestion = ''
     const check = async () => {
       const { session } = parent
       const events = await session.readEvents()
@@ -632,16 +654,29 @@ export class Supervisor {
         }
       }
       const child = this.child = fork(events)
+      if (child.open) {
+        const id = await child.open(signal, message => {
+          if (this.displayed === child && v.enabled && active()) this.ask(message)
+        })
+        signal.throwIfAborted()
+        if (this.displayed) this.retire(this.displayed)
+        this.displayed = child
+        v.forkId = id
+      }
+      if (trigger === 'attach') return
+      const progress = (tool: string) => { if (this.request === current) v.research = tool }
       const situation = { trigger, status: parent.status, tokens: host.context(), ...host.pending(),
         drafting: v.drafting, humanQueued: this.queued.size > 0,
-        queued: this.pendingMessages.filter(isRelay).map(m => ({ id: m.id, text: extractTextBlocks(m.content) })),
+        queued: this.pendingMessages.filter(isRelay).map(m => ({ id: m.id, text: relayBody(m) })),
         recentActions: v.timeline.filter(e => e.kind === 'action').slice(-4),
       }
       const result = await observe({ paths, header: session.header, events, note: this.note, feedback: this.feedback,
         adoptions: store.tabAdoptions(session.id),
         annotateQuotes: (turns, sourceKey, updatedAt) => store.annotateTurnQuotes(turns, sourceKey, updatedAt),
         state: v, pendingChat: privateChat ? this.pendingChat : [], situation,
-        generate: prompt => child.run(prompt, signal, tool => { if (this.request === current) v.research = tool }),
+        generate: prompt => child.runWithActions
+          ? child.runWithActions(prompt, signal, progress, privateChat ? [...this.pendingInput] : [])
+          : child.run(prompt, signal, progress),
       })
       signal.throwIfAborted()
       if ((trigger === 'final' || this.deferredFinal) && parent.status !== 'idle') await parent.whenIdle()
@@ -653,6 +688,7 @@ export class Supervisor {
       this.note = note
       if (reply) {
         this.pendingChat = []
+        this.pendingInput = []
         this.log('reply', reply)
         if (typeof auto === 'boolean' && switchVersion === this.switchVersion) this.setAuto(auto)
       }
@@ -678,8 +714,11 @@ export class Supervisor {
     void check().catch(error => {
       if (this.request !== current || !active()) return
       const delay = retryDelay(signal.aborted ? { code: 'TIMEOUT' } : error, this.failures)
-      if (delay !== undefined) this.pause('observer', delay, trigger)
-      else { this.pendingChat = []; this.fail(error) }
+      if (delay !== undefined && trigger !== 'attach') this.pause('observer', delay, trigger)
+      else {
+        if (privateChat) { this.pendingChat = []; this.pendingInput = [] }
+        this.fail(error)
+      }
     }).finally(() => {
       if (this.request !== current) return
       this.release()

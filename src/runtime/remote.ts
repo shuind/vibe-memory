@@ -140,7 +140,9 @@ export class DshMemoryRemote extends TypertRemoteService {
   }
 
   async supervise(input: SupervisorInput): Promise<SupervisorView> {
-    return this.runtime.supervise(input)
+    // The embedded Conversation subscribes to the actual fork. History stays on the host.
+    const view = await this.runtime.supervise(input)
+    return { ...view, history: [], timeline: [] }
   }
 }
 

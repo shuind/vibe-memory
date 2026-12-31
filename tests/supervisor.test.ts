@@ -96,7 +96,7 @@ for (const kind of ['stop', 'stop_send', 'steer']) {
     assert.equal(messages.length, kind === 'stop' ? 0 : 1)
     for (const m of messages) {
       assert.equal(m.source.kind, SUPERVISOR_SOURCE)
-      assert.equal(extractTextBlocks(m.content), '只写前三章')
+      assert.equal(extractTextBlocks(m.content), '[监督者]：只写前三章')
     }
     for (let i = 6; i <= 20; i++) f.step(i, 50_000)
     await tick()
@@ -115,8 +115,8 @@ test('运行中替换和撤回只影响未消费的代发；真人打字撤回�
   const id = f.nextTurn[0]!.id
   f.responses.push({ reply: '好的', action: { kind: 'replace', id }, suggestion: '先给提纲' })
   f.ask('改成先写提纲'); await tick()
-  assert.equal(f.calls.at(-1)!.prompt.situation.queued[0].id, id)
-  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '先给提纲')
+  assert.deepEqual(f.calls.at(-1)!.prompt.situation.queued[0], { id, text: '先拟稿' })
+  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '[监督者]：先给提纲')
   f.responses.push({ reply: '好', action: { kind: 'withdraw', id: f.nextTurn[0]!.id } })
   f.ask('先撤了'); await tick()
   assert.equal(f.nextTurn.length, 0)
@@ -132,7 +132,7 @@ test('运行中替换和撤回只影响未消费的代发；真人打字撤回�
   f.end(); await tick()
   assert.equal(f.calls.at(-1)!.prompt.feedback, '这轮我来')
   assert.equal(f.view().auto, true)
-  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '再写第二章')
+  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '[监督者]：再写第二章')
   assert.equal(f.cancels.length, 0)
 })
 
@@ -170,7 +170,7 @@ test('读取 token 压力，运行中安排原生压缩，完成后再继续判�
   assert.equal(f.calls.length, 1)
   compacted.resolve(); await tick()
   assert.equal(f.calls[1]!.prompt.situation.trigger, 'compacted')
-  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '下一步')
+  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '[监督者]：下一步')
   assert.equal(f.view().timeline.filter(e => e.text.includes('/compact')).length, 2)
 })
 
@@ -209,7 +209,7 @@ test('主会话按 providerRetryAfterMs 自动继续；冷却时副驾仍可对�
   f.ask('为什么停了？'); await tick()
   assert.equal(f.view().history.at(-1)?.text, '还在冷却')
   await t.waitFor(() => assert.equal(f.nextTurn.length, 1))
-  assert.equal(extractTextBlocks(f.nextTurn.shift()!.content), '继续')
+  assert.equal(extractTextBlocks(f.nextTurn.shift()!.content), '[监督者]：继续')
   assert.equal(f.view().quotaPause, null)
   f.run(); f.end(failure)
   f.watcher.act({ sessionId, action: 'resume' })
@@ -273,19 +273,32 @@ test('代发只按实际入场记账，保留当时文稿差异，真人接管�
   assert.deepEqual(f.store.observerCases(), [])
 })
 
-test('建议按版本一键发送，无署名、不误计真人或复发旧卡片', async t => {
+test('建议卡只展示正文，一键发送时只署名一次，不误计真人或复发旧卡片', async t => {
   const f = fixture(t)
   f.responses.push({ observation: '检查原件', suggestion: '[监督者代发] 拿原稿并排看', action: { kind: 'none' } })
   f.watcher.act({ sessionId, action: 'refresh' }); await tick()
+  assert.equal(f.view().suggestion, '拿原稿并排看')
   const card = { sessionId, action: 'send' as const, suggestionAt: f.view().updatedAt }
   assert.throws(() => f.watcher.act({ ...card, suggestionAt: card.suggestionAt - 1 }), /已更新/)
   f.watcher.act(card)
   assert.throws(() => f.watcher.act(card), /已更新/)
   assert.equal(f.nextTurn.length, 1)
-  assert.deepEqual(f.nextTurn[0]!.content, [{ type: 'text', text: '拿原稿并排看' }])
+  assert.deepEqual(f.nextTurn[0]!.content, [{ type: 'text', text: '[监督者]：拿原稿并排看' }])
   assert.equal(f.nextTurn[0]!.source.kind, SUPERVISOR_SOURCE)
   assert.equal(f.view().auto, false)
   assert.deepEqual(f.store.observerCases(), [])
+})
+
+test('只有署名不代发，真人引用相同前缀仍按真人原话处理', async t => {
+  const f = fixture(t)
+  f.responses.push({ observation: '缺正文', suggestion: '[监督者]：', action: { kind: 'send' } })
+  f.auto(); f.watcher.act({ sessionId, action: 'refresh' }); await tick()
+  assert.equal(f.nextTurn.length, 0)
+  const quote = '[监督者]：这个前缀是我自己写的'
+  f.event('user/message', human(quote))
+  f.responses.push(silent)
+  f.end(); await tick()
+  assert.equal(f.calls.at(-1)!.prompt.feedback, quote)
 })
 
 test('私人指令跨越主回合自然结束仍只执行一次', async t => {
@@ -294,9 +307,9 @@ test('私人指令跨越主回合自然结束仍只执行一次', async t => {
   f.responses.push(slow.promise)
   f.run(); f.ask('让它补一份原稿'); await tick()
   f.end()
-  slow.resolve({ reply: '好', action: { kind: 'send' }, suggestion: '补一份原稿' }); await tick()
+  slow.resolve({ reply: '好', action: { kind: 'send' }, suggestion: '[监督者]：补一份原稿' }); await tick()
   assert.equal(f.calls.length, 1)
-  assert.deepEqual(f.nextTurn.map(m => extractTextBlocks(m.content)), ['补一份原稿'])
+  assert.deepEqual(f.nextTurn.map(m => extractTextBlocks(m.content)), ['[监督者]：补一份原稿'])
 })
 
 test('真人打字中断即将发出的代发，过期判断返回也不执行', async t => {
@@ -325,6 +338,6 @@ test('冷却到期时如正私聊，等答完自动接续，不重发私聊', as
   assert.equal(f.nextTurn.length, 0)
   slow.resolve({ reply: '刚刚恢复' }); await tick()
   assert.equal(f.calls.length, 1)
-  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '继续')
+  assert.equal(extractTextBlocks(f.nextTurn[0]!.content), '[监督者]：继续')
   assert.equal(f.view().quotaPause, null)
 })

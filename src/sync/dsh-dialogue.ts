@@ -10,7 +10,16 @@ import { resolveDshHomeDir } from '../storage/shared-config.ts'
 import { normalizeDialogueModel, type MemorySqliteStore } from '../storage/sqlite-store.ts'
 
 export const SUPERVISOR_SOURCE = 'vibe-memory-supervisor' as const
+export const SUPERVISOR_PREFIX = '[监督者]：'
 export const SUPERVISOR_LABEL = '[监督者代发]'
+
+/** Native side Sessions are visible in the host catalog, but these private forks are never dialogue sources. */
+export const isObserverSession = (id: string) => id.startsWith('vibe-observer-') || id.startsWith('vibe-exam-')
+
+/** Strip copied chat or replay labels only from known supervisor text. Authorship comes from source.kind. */
+export function supervisorBody(text: string): string {
+  return text.replace(/^(?:\[监督者(?:代发)?\][：:]?\s*)+/, '')
+}
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -193,7 +202,8 @@ export function projectDshEventsToDialogue(
       const msg = data?.message !== undefined && typeof data.message === 'object' ? data.message : data
       const relay = msg?.source?.kind === SUPERVISOR_SOURCE
       if (!relay && !isHumanUserMessage(msg)) continue
-      const text = extractTextBlocks(msg?.content)
+      const content = extractTextBlocks(msg?.content)
+      const text = relay ? supervisorBody(content) : content
       if (text.length === 0) continue
       if (!relay && isSyntheticPluginPrompt(text)) {
         skipSyntheticReply = true
@@ -204,7 +214,7 @@ export function projectDshEventsToDialogue(
       const adoption = !relay && msg?.id ? adoptions?.get(msg.id) : undefined
       turns.push({
         role: relay ? 'supervisor' : 'user',
-        text: relay && !text.startsWith(SUPERVISOR_LABEL) ? `${SUPERVISOR_LABEL} ${text}` : text,
+        text: relay ? `${SUPERVISOR_LABEL} ${text}` : text,
         ...(adoption ? { adoption } : {}),
         ...(evTime !== undefined ? { timestamp: evTime } : {}),
       })
@@ -278,7 +288,7 @@ export async function syncDshSessions(
     if (options?.signal?.aborted) break
     const header = rec.header
     const sessionId = String(header.id)
-    if (header.origin === 'subagent' || store.isSessionExcluded(sessionId)) {
+    if (header.origin === 'subagent' || isObserverSession(sessionId) || store.isSessionExcluded(sessionId)) {
       skipped++
       continue
     }
@@ -352,7 +362,7 @@ export async function syncSingleDshSession(
   },
 ): Promise<{ ingested: boolean; skipped: boolean }> {
   const idStr = String(sessionId)
-  if (store.isSessionExcluded(idStr)) return { ingested: false, skipped: true }
+  if (isObserverSession(idStr) || store.isSessionExcluded(idStr)) return { ingested: false, skipped: true }
   const snapshot = await sessionQuery.readSession(sessionId)
   const header = snapshot.session
   if (header.origin === 'subagent') return { ingested: false, skipped: true }

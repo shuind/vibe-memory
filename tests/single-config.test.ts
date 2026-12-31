@@ -49,7 +49,7 @@ test('dir selects the library itself; environment overrides are not pinned by in
   process.env.VIBE_MEMORY_HOME = join(dir, 'home')
   put('dsh/memories/default/memory/MEMORY.md', 'other')
   const paths = () => resolveMemoryPaths(loadStandaloneSettings())
-  assert.equal(paths().rootDir, join(dir, 'home', 'memory'))
+  assert.equal(paths().rootDir, join(dir, 'home'))
   assert.equal(resolveSharedConfigPath(), join(dir, 'home', 'config.json'))
   const fromEnv = join(dir, 'env')
   process.env.VIBE_MEMORY_ROOT = fromEnv
@@ -60,7 +60,7 @@ test('dir selects the library itself; environment overrides are not pinned by in
   assert.deepEqual(readSharedConfigRaw(), { memoryTokenLimit: MEMORY_SETTINGS_DEFAULTS.memoryTokenLimit })
   assert.equal(writeSharedConfigIfMissing(), false)
   delete process.env.VIBE_MEMORY_ROOT
-  assert.equal(paths().rootDir, join(dir, 'home', 'memory'))
+  assert.equal(paths().rootDir, join(dir, 'home'))
   process.env.VIBE_MEMORY_ROOT = fromEnv
   const shared = join(dir, 'shared')
   process.env.VIBE_MEMORY_CONFIG = put('custom.json', JSON.stringify({ dir: shared }))

@@ -494,7 +494,7 @@ test('a late brief reply cannot replace the newly selected file or its draft', a
   assert.equal(document.querySelector('textarea')?.value, 'supervisor brief')
 })
 
-test('rc.1 session slots: dock, live human decision, chat while busy, draft yield, Tab and suggestion actions', async t => {
+test('embedded fork retains one real Session target, switches on refresh and keeps parent controls separate', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
   const dom = new JSDOM('<main></main>', { pretendToBeVisual: true })
   const { window } = dom
@@ -513,8 +513,8 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
     restore()
   })
   const calls: SupervisorInput[] = []
-  const askReceipt = Promise.withResolvers<void>()
-  const snapshot = { ...view(),
+  const released: string[] = []
+  const snapshot = { ...view(), forkId: 'vibe-observer-1',
     waitingForUser: '请确认是否批准', quotaPause: 'main', retryAt: Date.now() + 65_000, suggestion: '补一条例子', updatedAt: 12,
     timeline: [
       { kind: 'observation', text: '首次观察\n二\n三\n四', at: 5 }, { kind: 'user', text: '私下问问', at: 6 },
@@ -528,10 +528,7 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
     if (input.drafting !== undefined) snapshot.drafting = input.drafting
     if (input.auto !== undefined) snapshot.auto = input.auto
     if (input.action === 'stop' || input.action === 'start') snapshot.enabled = input.action === 'start'
-    if (input.action === 'ask' && input.text === '待发送') {
-      await askReceipt.promise
-      snapshot.timeline.push({ kind: 'user', text: input.text, at: Date.now() })
-    }
+    if (input.action === 'refresh') snapshot.forkId = 'vibe-observer-2'
     if (input.action === 'clear') snapshot.timeline = []
     return { ok: true, value: structuredClone(snapshot) }
   } }
@@ -540,8 +537,27 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   let type, shown = false
   const sid = 'test-session'
   const remote = { dshMemoryRemote: api, $mount: async () => () => {} }
+  const drafts = new Map([['vibe-observer-1', '私聊草稿']])
+  assert.ok(client.inject.includes('sessions'))
+  const sessions = {
+    list: { getSnapshot: () => ({ byId: { [snapshot.forkId]: {} } }) },
+    retain(id, options) {
+      assert.equal(options.facets.conversation, true)
+      assert.equal(id, snapshot.forkId)
+      return { sessionId: id, release: () => released.push(id),
+        ready: Promise.resolve({ session: { getSnapshot: () => ({ openState: 'open' }) } }) }
+    },
+    scope: id => id,
+  }
+  const conversation = { input: { for: id => ({
+    state: { getSnapshot: () => ({ phase: 'plain', draft: drafts.get(id), attachmentIds: [] }) },
+    setDraft: text => drafts.set(id, text),
+  }) } }
   client.apply({
     remote, inject: (_, fn) => fn({ remote }), effect: fn => { cleanup.push(fn()) },
+    get: key => key === 'sessions' ? sessions : key === 'conversation' ? conversation : undefined,
+    get sessions() { throw new Error('use get() or declare in client.inject') },
+    get conversation() { throw new Error('cannot get property "conversation" without inject') },
     slots: { inject: (_, fn) => fn(), register(meta, component) {
       slots.set(meta.name, { ...meta, component })
       return () => slots.delete(meta.name)
@@ -570,6 +586,16 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   const header = fixture(slots.get('conversation.session.header.utilities'))
   const overlay = fixture(slots.get('conversation.input.overlay'))
   const panel = fixture(page)
+  panel.SessionProvider = ({ session, children }) => h('div', { 'data-fork': session.sessionId }, children)
+  panel.renderSlot = name => {
+    assert.equal(page.children[name].scope, 'session')
+    return h(slots.get(name).component, { renderFactorySlot(factory, options) {
+      assert.equal(factory, 'conversation.content')
+      assert.equal(options.hero, false)
+      assert.equal(options.variant, 'embedded')
+      return h('div', { 'data-native': factory })
+    } })
+  }
   async function render() {
     await act(async () => root.render(h('div', {}, h(header.component, header),
       h('div', { 'data-composer-card': '' }, h(overlay.component, overlay),
@@ -585,17 +611,19 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   assert.equal(tabs.length, 1)
   assert.equal(tabs[0].kind, type.kind)
   await render()
-  assert.equal(document.querySelector('[role=log] article')!.dataset.kind, 'observation')
+  assert.ok(document.querySelector('[data-fork="vibe-observer-1"] [data-native]'))
+  assert.doesNotMatch(document.querySelector('section')!.textContent!, /首次观察|私下回复|旧建议/)
+  assert.equal(document.querySelector('textarea'), null)
   assert.equal(document.querySelectorAll('.sv-suggestion').length, 1)
   assert.equal(document.querySelector('.dsh-mem-ghost'), null)
   const click = (label: string) => act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === label)!.click())
   assert.equal(document.querySelectorAll('[role=switch]').length, 1)
-  assert.equal(document.querySelectorAll('.sv-meta span').length, 2, 'both sides of the private chat are marked')
-  assert.equal(document.querySelectorAll('[data-older=true]').length, 1)
-  assert.equal(document.querySelectorAll('[data-kind=observation] button').length, 1)
-  await click('svShow')
-  assert.equal(document.querySelector('.sv-observation')!.getAttribute('data-folded'), 'false')
-  await click('svHide')
+  await click('checkNow')
+  assert.equal(document.querySelectorAll('[data-fork]').length, 1)
+  assert.ok(document.querySelector('[data-fork="vibe-observer-2"] [data-native]'))
+  assert.deepEqual(released, ['vibe-observer-1'])
+  assert.equal(drafts.get('vibe-observer-2'), '私聊草稿')
+  assert.equal(input.draft, '')
   assert.equal(document.querySelector('[role=timer]')!.textContent, 'retryTime 01:05')
   await act(async () => t.mock.timers.tick(1000))
   assert.equal(document.querySelector('[role=timer]')!.textContent, 'retryTime 01:04')
@@ -615,33 +643,7 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   await render()
   assert.equal(calls.filter(c => c.action === 'draft').length, 1)
   assert.equal(calls.some(c => c.action === 'auto'), false)
-  const box = document.querySelector('textarea')!
-  assert.equal(box.disabled, false)
-  const writeDraft = (text: string) => act(async () => {
-    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!.call(box, text)
-    box.dispatchEvent(new window.Event('input', { bubbles: true }))
-  })
-  assert.equal(box.rows, 1)
-  await writeDraft('一\n二\n三\n四\n五\n六')
-  assert.equal(box.rows, 5)
-  await writeDraft('待发送')
-  assert.equal(box.rows, 1)
-  const enter = (options = {}) => box.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options }))
-  await act(async () => {
-    assert.equal(enter({ isComposing: true }), true)
-    assert.equal(enter({ keyCode: 229 }), true)
-    assert.equal(enter({ shiftKey: true }), true)
-  })
   assert.equal(calls.some(c => c.action === 'ask'), false)
-  await act(async () => { assert.equal(enter(), false) })
-  assert.equal(box.value, '')
-  assert.match(document.querySelector('article[aria-busy=true]')!.textContent!, /待发送/)
-  await act(async () => { askReceipt.resolve() })
-  assert.equal(document.querySelector('article[aria-busy=true]'), null)
-  assert.equal(document.querySelector('article:last-child .sv-text')!.textContent, '待发送')
-  await writeDraft('直接说')
-  await click('ask')
-  assert.deepEqual(calls.at(-1), { sessionId: sid, action: 'ask', text: '直接说' })
   await act(async () => document.querySelector('[role=switch]')!.click())
   assert.equal(snapshot.auto, false)
   input.draft = ''
@@ -669,11 +671,11 @@ test('rc.1 session slots: dock, live human decision, chat while busy, draft yiel
   await click('clearYes')
   assert.equal(calls.at(-1)?.action, 'clear')
   assert.equal(input.draft, snapshot.suggestion)
-  await writeDraft('未发送的私聊')
   await click('stop')
+  assert.deepEqual(released, ['vibe-observer-1', 'vibe-observer-2'])
   assert.equal(document.querySelectorAll('.sv-intro li').length, 3)
   assert.equal(document.querySelector('.sv-intro [role=switch]'), null)
   await click('start')
   assert.equal(calls.at(-1)?.action, 'start')
-  assert.equal(document.querySelector('textarea')!.value, '未发送的私聊')
+  assert.ok(document.querySelector('[data-fork="vibe-observer-2"] [data-native]'))
 })

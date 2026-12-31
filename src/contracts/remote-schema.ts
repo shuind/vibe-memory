@@ -337,7 +337,7 @@ export const SUPERVISOR_TEXT_LIMIT = 4000
 
 export const supervisorInputSchema = z.strictObject({
   sessionId: z.string().min(1).max(512),
-  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'tab', 'draft', 'send', 'clear', 'resume']),
+  action: z.enum(['read', 'start', 'stop', 'ask', 'refresh', 'auto', 'tab', 'draft', 'send', 'clear', 'resume', 'attach']),
   drafting: z.boolean().optional(),
   suggestionAt: z.number().int().positive().optional(),
   auto: z.boolean().optional(),
@@ -345,6 +345,7 @@ export const supervisorInputSchema = z.strictObject({
 })
 
 export const supervisorViewSchema = z.object({
+  forkId: z.string().optional(),
   enabled: z.boolean(),
   busy: z.boolean(),
   auto: z.boolean(),

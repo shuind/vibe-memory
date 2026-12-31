@@ -1,12 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { buildForkSeed, buildSessionHeader, checkSessionLog, SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc'
-import { extractTextBlocks } from '../sync/dsh-dialogue.ts'
+import { extractTextBlocks, isHumanUserMessage } from '../sync/dsh-dialogue.ts'
+import { installObserverActions, type ObserverActions } from './observer-actions.ts'
 import { restrictObserverTools, sdkHint } from './observer-tools.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'vibe-memory-observation': { kind: 'vibe-memory-observation'; form: 'notice'; summary: string }
+  }
+}
 
 /** Optional host service: the adapter owns transport affinity, never the DSH log or the fork's tool scope. */
 interface CodexForkHost {
@@ -20,6 +27,9 @@ export class ObserverAgent {
   private pending: Promise<unknown> = Promise.resolve()
   private steps = 0
   private progress: ((tool: string) => void) | undefined
+  private actions?: ObserverActions
+  private sending = false
+  private driving = false
   private readonly ctx: Context
   private readonly parent: Agent
   private readonly seed: readonly SessionEvent[] | 'exam'
@@ -39,7 +49,17 @@ export class ObserverAgent {
     return next
   }
 
-  private async turn(prompt: string, signal: AbortSignal, progress?: (tool: string) => void) {
+  async runWithActions(prompt: string, signal: AbortSignal, progress: (tool: string) => void, input: readonly UserMessage[]) {
+    const next = this.pending.then(async () => {
+      const text = await this.turn(prompt, signal, progress, input)
+      return this.actions!.finish(text)
+    })
+    this.pending = next.catch(() => {})
+    return next
+  }
+
+  /** Attach a real, non-persisted side Session without spending a model turn. */
+  async open(signal: AbortSignal, receive?: (message: UserMessage) => void): Promise<SessionId> {
     signal.throwIfAborted()
     const agents = this.ctx.get('agents')
     const service = this.ctx.get('sessionData')
@@ -62,7 +82,7 @@ export class ObserverAgent {
       } | undefined }).get('agentPresets')
       const agentPreset = blind ? undefined : presets?.composedPreset?.(parent.ctx) ?? parent.session.header.agentPreset
       const header = buildSessionHeader(id, {
-        origin: 'subagent', parentSession: parent.id, delegationDepth: (delegationDepth ?? 0) + 1,
+        origin: blind ? 'subagent' : 'side', parentSession: parent.id, delegationDepth: (delegationDepth ?? 0) + 1,
         isSeeded: boundary !== undefined,
         ...(!blind && cwd !== undefined ? { cwd } : {}), ...(agentPreset ? { agentPreset } : {}),
       })
@@ -80,13 +100,20 @@ export class ObserverAgent {
               register: () => { throw new Error('盲测会话禁用工具。') } })
             tools.guard(() => '盲测会话禁用工具。')
           } else {
-            // Keep the parent's native/PTC root and exact tool declarations for prefix reuse.
             presets?.composeFrom(child, parent.ctx)
+            if (receive) this.actions = installObserverActions(child)
             restrictObserverTools(child)
+            // The embedded composer targets this child, never the parent. Transfer the
+            // admitted blocks to a new fork before the old driver can claim them.
+            child.on('agent/inbox/inserted', ({ agent, message }) => {
+              if (agent.id !== id || this.sending || !isHumanUserMessage(message)) return
+              if (!agent.inbox.remove(message.id)) return
+              queueMicrotask(() => { if (live()) receive?.(message) })
+            })
           }
           child.on('agent/pre-step', async ({ agent }, next) => {
             const decision = await next()
-            if (agent.id === id && (!live() || ++this.steps > (blind ? 1 : 8))) return { kind: 'reject' as const }
+            if (agent.id === id && (!live() || !this.driving || ++this.steps > (blind ? 1 : 8))) return { kind: 'reject' as const }
             return decision
           })
           child.on('session/event', (session, event) => {
@@ -115,6 +142,15 @@ export class ObserverAgent {
       const { inbox } = handle.agent
       for (const msg of [...inbox.nextStep, ...inbox.nextTurn]) inbox.remove(msg.id)
     }
+    return this.handle.agent.id
+  }
+
+  private async turn(prompt: string, signal: AbortSignal, progress?: (tool: string) => void, input: readonly UserMessage[] = []) {
+    await this.open(signal)
+    signal.throwIfAborted()
+    const route = this.parent.model.current()
+    const agents = this.ctx.get('agents')
+    if (!this.handle || !route || !agents) throw new Error('监督者已停止。')
     const { agent } = this.handle
     if (this.seed === 'exam' && this.steps > 0) throw new Error('每份考卷必须启用全新的子会话。')
     if (agents.get(agent.id) !== agent || agent.status !== 'idle') throw new Error('旁观会话已不可用，请重新开启。')
@@ -129,7 +165,18 @@ export class ObserverAgent {
     try {
       signal.throwIfAborted()
       const text = this.seed === 'exam' ? prompt : sdkHint(agent) + prompt
-      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+      this.actions?.reset()
+      this.driving = this.sending = true
+      try {
+        const context = createUserMessage({ source: this.seed === 'exam' ? { kind: 'user' } : {
+          kind: 'vibe-memory-observation', form: 'notice', summary: input.length ? '监督者 · 私聊上下文' : '监督者 · 查看主会话',
+        }, content: [{ type: 'text', text }] })
+        if (input.length) {
+          agent.inject(context)
+          for (const earlier of input.slice(0, -1)) agent.inject(earlier)
+          agent.followup(input.at(-1)!)
+        } else agent.followup(context)
+      } finally { this.sending = false }
       await agent.whenIdle()
       signal.throwIfAborted()
       const events = await agent.session.readEvents(start)
@@ -148,6 +195,7 @@ export class ObserverAgent {
         throw new Error(`监督者未完成这一轮：${end?.data.reason.kind ?? '缺少结束事件'}`)
       return extractTextBlocks(last.data.message.content)
     } finally {
+      this.driving = false
       this.progress = undefined
       signal.removeEventListener('abort', cancel)
     }
