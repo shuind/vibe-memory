@@ -1,7 +1,7 @@
 {
   "name": "@shuind/vibe-memory",
   "displayName": "Vibe Memory",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "packageManager": "pnpm@11.22.0",
   "description": "Cross-harness Vibe Memory: two-track working memory and hot-forked supervisor judgment without anchoring generation, maintained directly through real Agent sessions with zero-injection recall()/deeprecall() and zstd-compressed cross-harness dialogues.",
   "type": "module",

@@ -130,13 +130,15 @@ After a batch, the supervisor maintainer can test candidate edits on an isolated
 
 ## Installation
 
+**Upgrading from 0.6.0**: the default library root changed from `~/.vibe-memory/memory` to `~/.vibe-memory`. If your database is at `~/.vibe-memory/memory/.meta/state.sqlite`, set `"dir": "~/.vibe-memory/memory"` in the shared config before upgrading to keep using it. No files are moved. An explicit `dir` or `VIBE_MEMORY_ROOT` still takes precedence over the default.
+
 **Upgrading from 0.4.x**: opening a library for writing in 0.5.0+ upgrades the minimum writer format version to `3`. Upgrade DSH plugin and global CLI together when sharing a library, and restart any resident MCP processes.
 
 ### 1. Install the Unified CLI (for Any Harness)
 
 ```powershell
 # Download shuind-vibe-memory-<version>.tgz from GitHub Releases and install globally (requires Node >= 24.9)
-npm install -g ./shuind-vibe-memory-0.6.0.tgz
+npm install -g ./shuind-vibe-memory-0.7.0.tgz
 
 # Initialize shared config and maintainer/memory/AGENTS.md + maintainer/supervisor/AGENTS.md
 vibe-memory init
@@ -155,10 +157,10 @@ Supports DSH `0.4.0-rc.1` and `0.4.0-rc.2`. Install into the profile you actuall
 
 ```powershell
 # DSH CLI (using the `web` profile as an example)
-dsh plugin --profile web add ./shuind-vibe-memory-0.6.0.tgz
+dsh plugin --profile web add ./shuind-vibe-memory-0.7.0.tgz
 
 # DSH Desktop (Windows): launch Desktop once to finish first-time initialization, quit completely, then run:
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.6.0.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.7.0.tgz
 ```
 
 ## Development & Verification

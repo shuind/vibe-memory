@@ -135,13 +135,15 @@ CLI 从宿主实际传入的 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`CLAUDE_CODE
 
 ## 安装
 
+**从 0.6.0 升级**：默认库根目录从 `~/.vibe-memory/memory` 改为 `~/.vibe-memory`。如果数据库在 `~/.vibe-memory/memory/.meta/state.sqlite`，请在升级前将共享配置中的 `"dir"` 设为 `"~/.vibe-memory/memory"`，即可继续使用原库。升级不会搬迁文件。已显式设置 `dir` 或 `VIBE_MEMORY_ROOT` 的用户不受默认值变化影响。
+
 **从 0.4.x 升级**：0.5.0 首次以可写方式打开记忆库时，会将最低写入版本升到 3。共用同一个库的 DSH 插件和 CLI 请同步升级，并重启常驻的 MCP 进程。
 
 ### 1. 安装统一 CLI（供任意 Harness 使用）
 
 ```powershell
 # 从 GitHub Release 下载 shuind-vibe-memory-<version>.tgz 后全局安装（需 Node >= 24.9）
-npm install -g ./shuind-vibe-memory-0.6.0.tgz
+npm install -g ./shuind-vibe-memory-0.7.0.tgz
 
 # 初始化共享配置和 maintainer/memory/AGENTS.md、maintainer/supervisor/AGENTS.md
 vibe-memory init
@@ -160,10 +162,10 @@ vibe-memory doctor
 
 ```powershell
 # CLI（以 web profile 为例）
-dsh plugin --profile web add ./shuind-vibe-memory-0.6.0.tgz
+dsh plugin --profile web add ./shuind-vibe-memory-0.7.0.tgz
 
 # DSH Desktop（Windows）：首次启动桌面端完成初始化，完全退出后再在外部终端执行
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.6.0.tgz
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add ./shuind-vibe-memory-0.7.0.tgz
 ```
 
 ## 开发与验证
